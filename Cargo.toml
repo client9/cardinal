@@ -1,0 +1,8 @@
+[package]
+name = "cardinal-core"
+version = "0.1.0"
+edition = "2021"
+description = "Core DAG arena, numeric tower, and canonicalizer for the Cardinal symbolic computation language"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
