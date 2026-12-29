@@ -1,13 +1,29 @@
-//! `cardinal-core`: Step 1 Core Symbolic Engine for the Cardinal Language (v0.1).
+//! `cardinal-core`: Stages 1 & 2 Symbolic Engine for the Cardinal Language (v0.1).
 //!
 //! Implements:
 //! - Exact numeric tower (`Int` + reduced `Rational`) strictly separated from inexact `Float(f64)`
 //! - Strict `0` vs `0.0` canonicalization policy (`0 * x -> 0`, while `0.0 * x -> Mul(0.0, x)`)
 //! - Hash-consed Directed Acyclic Graph (`DagArena`) with `O(1)` structural equality
 //! - 64-bit symbol bloom filters and node size/depth tracking
-//! - Deterministic Total Term Ordering (`Value::total_cmp`)
+//! - Deterministic Total Term Ordering (`DagArena::total_cmp`)
 //! - Associative/Commutative canonicalization for `Add`, `Mul`, `Pow`, and symbolic relations (`Eq`, `Lt`, `Le`, etc.)
-//! - 1-based list and expression indexing with `ListBuffer` dual representation
+//! - 1-based list and expression indexing with `ListBuffer` dual representation & `NodeView`
+//! - Bytecode pattern compiler, `^pin` & `..rest` AC multiset matcher, discrimination-tree `RuleSet`,
+//!   and budget-bounded DAG rewriter with cycle/blowup diagnostics, diff tracing, and rule profiling
+
+pub mod matcher;
+pub mod pattern;
+pub mod rewrite;
+
+pub use matcher::{MatchHit, MatchStats, RuleSet};
+pub use pattern::{
+    BoundVars, CmpOp, Guard, Pat, PatternCompileError, Rhs, Rule, RuleId, Slot, MAX_SLOTS,
+};
+pub use rewrite::{
+    rewrite_bottom_up, rewrite_fixpoint, rewrite_fixpoint_with, rewrite_once, rewrite_top_down,
+    CycleStep, RewriteBudget, RewriteConfig, RewriteError, RewriteReport, RuleProfileStats,
+    TraceEvent, TraceFilter,
+};
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -566,7 +582,7 @@ impl ListBuffer {
     }
 
     #[inline]
-    fn get_0based_unchecked(&self, idx0: usize) -> Value {
+    pub(crate) fn get_0based_unchecked(&self, idx0: usize) -> Value {
         match self {
             Self::DenseFloat(v) => Value::float(v[idx0]),
             Self::DenseInt(v) => Value::Int(v[idx0]),
@@ -903,6 +919,21 @@ impl DagArena {
             }
             _ => (0, 0, 1),
         }
+    }
+
+    #[inline]
+    pub fn value_bloom(&self, v: Value) -> u64 {
+        self.value_metadata(v).0
+    }
+
+    #[inline]
+    pub fn value_depth(&self, v: Value) -> u16 {
+        self.value_metadata(v).1
+    }
+
+    #[inline]
+    pub fn value_size(&self, v: Value) -> u32 {
+        self.value_metadata(v).2
     }
 
     /// Fast bloom-accelerated, stack-safe, memoized symbol occurrence check (`!contains(expr, sym)`).
