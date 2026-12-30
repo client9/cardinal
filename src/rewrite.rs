@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::matcher::CompiledRuleSet;
-use crate::{DagArena, EvalError, ListBuffer, RuleId, Value};
+use crate::{DagArena, EvalError, RuleId, Value};
 
 // ============================================================================
 // 1. Strategies, Budgets, Trace Configuration & Diagnostics Types
@@ -326,11 +326,15 @@ fn resolve_ruleset_value(
             &arena.rules,
             vec![rid],
         )))),
-        Value::List(lid) => match arena.list_buffer(lid) {
-            ListBuffer::RuleSet(rs) => Ok(Some(rs.clone())),
-            buf if buf.is_empty() => Ok(None),
-            _ => Err(RewriteError::Eval(EvalError::NotCallable)),
-        },
+        Value::List(lid) => {
+            if let Some(rs) = arena.list_ruleset(lid) {
+                Ok(Some(rs))
+            } else if arena.list_buffer(lid).is_empty() {
+                Ok(None)
+            } else {
+                Err(RewriteError::Eval(EvalError::NotCallable))
+            }
+        }
         _ => Err(RewriteError::Eval(EvalError::NotCallable)),
     }
 }
@@ -476,41 +480,64 @@ impl<'a> RewriteSession<'a> {
     ) -> Result<(Value, Option<RuleId>), RewriteError> {
         self.check_value_bounds(arena, root)?;
 
+        enum BuFrame {
+            Visit(Value, u16),
+            PostExpr(Value, crate::ExprId, u16),
+            PostList(Value, Vec<Value>, u16),
+        }
+
         let mut memo: HashMap<Value, Value> = HashMap::new();
-        let mut worklist: Vec<(Value, u16, bool)> = vec![(root, 0, false)];
+        let mut worklist: Vec<BuFrame> = vec![BuFrame::Visit(root, 0)];
         let mut last_rule: Option<RuleId> = None;
 
-        while let Some((curr, depth, expanded)) = worklist.pop() {
-            if memo.contains_key(&curr) {
-                continue;
-            }
-
-            match curr {
-                Value::Expr(id) if !expanded => {
-                    worklist.push((curr, depth, true));
-                    let kwargs = arena.kwargs_of(id).to_vec();
-                    for (_, kv) in kwargs.into_iter().rev() {
-                        if !memo.contains_key(&kv) {
-                            worklist.push((kv, depth.saturating_add(1), false));
-                        }
+        while let Some(frame) = worklist.pop() {
+            match frame {
+                BuFrame::Visit(curr, depth) => {
+                    if memo.contains_key(&curr) {
+                        continue;
                     }
-                    let args = arena.args_of(id).to_vec();
-                    for child in args.into_iter().rev() {
-                        if !memo.contains_key(&child) {
-                            worklist.push((child, depth.saturating_add(1), false));
+                    match curr {
+                        Value::Expr(id) => {
+                            worklist.push(BuFrame::PostExpr(curr, id, depth));
+                            let kwargs = arena.kwargs_of(id).to_vec();
+                            for (_, kv) in kwargs.into_iter().rev() {
+                                if !memo.contains_key(&kv) {
+                                    worklist.push(BuFrame::Visit(kv, depth.saturating_add(1)));
+                                }
+                            }
+                            let args = arena.args_of(id).to_vec();
+                            for child in args.into_iter().rev() {
+                                if !memo.contains_key(&child) {
+                                    worklist.push(BuFrame::Visit(child, depth.saturating_add(1)));
+                                }
+                            }
+                        }
+                        Value::List(lid) => {
+                            let children = arena.list_children_values(lid);
+                            worklist.push(BuFrame::PostList(curr, children.clone(), depth));
+                            for child in children.into_iter().rev() {
+                                if !memo.contains_key(&child) {
+                                    worklist.push(BuFrame::Visit(child, depth.saturating_add(1)));
+                                }
+                            }
+                        }
+                        atom => {
+                            let final_val = if let Some((rewritten, rid)) =
+                                self.apply_once_at(arena, atom, depth)?
+                            {
+                                last_rule = Some(rid);
+                                rewritten
+                            } else {
+                                atom
+                            };
+                            memo.insert(atom, final_val);
                         }
                     }
                 }
-                Value::List(lid) if !expanded => {
-                    worklist.push((curr, depth, true));
-                    let children = arena.list_buffer(lid).to_values();
-                    for child in children.into_iter().rev() {
-                        if !memo.contains_key(&child) {
-                            worklist.push((child, depth.saturating_add(1), false));
-                        }
+                BuFrame::PostExpr(curr, id, depth) => {
+                    if memo.contains_key(&curr) {
+                        continue;
                     }
-                }
-                Value::Expr(id) => {
                     let head = arena.node(id).head;
                     let orig_args = arena.args_of(id).to_vec();
                     let orig_kwargs = arena.kwargs_of(id).to_vec();
@@ -519,7 +546,7 @@ impl<'a> RewriteSession<'a> {
                     let mut new_args = Vec::with_capacity(orig_args.len());
                     for orig_c in orig_args {
                         let mapped_c = *memo.get(&orig_c).unwrap_or(&orig_c);
-                        if mapped_c != orig_c {
+                        if !arena.logical_eq(mapped_c, orig_c) {
                             changed = true;
                         }
                         new_args.push(mapped_c);
@@ -528,7 +555,7 @@ impl<'a> RewriteSession<'a> {
                     let mut new_kwargs = Vec::with_capacity(orig_kwargs.len());
                     for (k, orig_kv) in orig_kwargs {
                         let mapped_kv = *memo.get(&orig_kv).unwrap_or(&orig_kv);
-                        if mapped_kv != orig_kv {
+                        if !arena.logical_eq(mapped_kv, orig_kv) {
                             changed = true;
                         }
                         new_kwargs.push((k, mapped_kv));
@@ -553,13 +580,15 @@ impl<'a> RewriteSession<'a> {
 
                     memo.insert(curr, final_val);
                 }
-                Value::List(lid) => {
-                    let orig_items = arena.list_buffer(lid).to_values();
+                BuFrame::PostList(curr, orig_items, depth) => {
+                    if memo.contains_key(&curr) {
+                        continue;
+                    }
                     let mut changed = false;
                     let mut new_items = Vec::with_capacity(orig_items.len());
                     for orig_c in orig_items {
                         let mapped_c = *memo.get(&orig_c).unwrap_or(&orig_c);
-                        if mapped_c != orig_c {
+                        if !arena.logical_eq(mapped_c, orig_c) {
                             changed = true;
                         }
                         new_items.push(mapped_c);
@@ -584,16 +613,6 @@ impl<'a> RewriteSession<'a> {
 
                     memo.insert(curr, final_val);
                 }
-                atom => {
-                    let final_val =
-                        if let Some((rewritten, rid)) = self.apply_once_at(arena, atom, depth)? {
-                            last_rule = Some(rid);
-                            rewritten
-                        } else {
-                            atom
-                        };
-                    memo.insert(atom, final_val);
-                }
             }
         }
 
@@ -612,7 +631,8 @@ impl<'a> RewriteSession<'a> {
 
         enum Frame {
             Pre(Value, u16),
-            Post(Value, Value),
+            PostExpr(Value, Value, crate::ExprId),
+            PostList(Value, Value, Vec<Value>),
         }
 
         let mut memo: HashMap<Value, Value> = HashMap::new();
@@ -635,7 +655,7 @@ impl<'a> RewriteSession<'a> {
 
                     match after_top {
                         Value::Expr(id) => {
-                            stack.push(Frame::Post(orig, after_top));
+                            stack.push(Frame::PostExpr(orig, after_top, id));
                             let kwargs = arena.kwargs_of(id).to_vec();
                             for (_, kv) in kwargs.into_iter().rev() {
                                 if !memo.contains_key(&kv) {
@@ -650,8 +670,8 @@ impl<'a> RewriteSession<'a> {
                             }
                         }
                         Value::List(lid) => {
-                            stack.push(Frame::Post(orig, after_top));
-                            let items = arena.list_buffer(lid).to_values();
+                            let items = arena.list_children_values(lid);
+                            stack.push(Frame::PostList(orig, after_top, items.clone()));
                             for child in items.into_iter().rev() {
                                 if !memo.contains_key(&child) {
                                     stack.push(Frame::Pre(child, depth.saturating_add(1)));
@@ -663,63 +683,61 @@ impl<'a> RewriteSession<'a> {
                         }
                     }
                 }
-                Frame::Post(orig, top_val) => {
+                Frame::PostExpr(orig, top_val, id) => {
                     if memo.contains_key(&orig) {
                         continue;
                     }
-                    let rebuilt = match top_val {
-                        Value::Expr(id) => {
-                            let head = arena.node(id).head;
-                            let args = arena.args_of(id).to_vec();
-                            let kwargs = arena.kwargs_of(id).to_vec();
-                            let mut changed = false;
+                    let head = arena.node(id).head;
+                    let args = arena.args_of(id).to_vec();
+                    let kwargs = arena.kwargs_of(id).to_vec();
+                    let mut changed = false;
 
-                            let mut new_args = Vec::with_capacity(args.len());
-                            for c in args {
-                                let mc = *memo.get(&c).unwrap_or(&c);
-                                if mc != c {
-                                    changed = true;
-                                }
-                                new_args.push(mc);
-                            }
-
-                            let mut new_kwargs = Vec::with_capacity(kwargs.len());
-                            for (k, kv) in kwargs {
-                                let mkv = *memo.get(&kv).unwrap_or(&kv);
-                                if mkv != kv {
-                                    changed = true;
-                                }
-                                new_kwargs.push((k, mkv));
-                            }
-
-                            if changed {
-                                let v = arena.app_with_kwargs(head, new_args, new_kwargs)?;
-                                self.check_value_bounds(arena, v)?;
-                                v
-                            } else {
-                                top_val
-                            }
+                    let mut new_args = Vec::with_capacity(args.len());
+                    for c in args {
+                        let mc = *memo.get(&c).unwrap_or(&c);
+                        if !arena.logical_eq(mc, c) {
+                            changed = true;
                         }
-                        Value::List(lid) => {
-                            let items = arena.list_buffer(lid).to_values();
-                            let mut changed = false;
-                            let mut new_items = Vec::with_capacity(items.len());
-                            for c in items {
-                                let mc = *memo.get(&c).unwrap_or(&c);
-                                if mc != c {
-                                    changed = true;
-                                }
-                                new_items.push(mc);
-                            }
-                            if changed {
-                                let v = arena.make_list(new_items);
-                                self.check_value_bounds(arena, v)?;
-                                v
-                            } else {
-                                top_val
-                            }
+                        new_args.push(mc);
+                    }
+
+                    let mut new_kwargs = Vec::with_capacity(kwargs.len());
+                    for (k, kv) in kwargs {
+                        let mkv = *memo.get(&kv).unwrap_or(&kv);
+                        if !arena.logical_eq(mkv, kv) {
+                            changed = true;
                         }
-                        other => other,
+                        new_kwargs.push((k, mkv));
+                    }
+
+                    let rebuilt = if changed {
+                        let v = arena.app_with_kwargs(head, new_args, new_kwargs)?;
+                        self.check_value_bounds(arena, v)?;
+                        v
+                    } else {
+                        top_val
+                    };
+                    memo.insert(orig, rebuilt);
+                }
+                Frame::PostList(orig, top_val, items) => {
+                    if memo.contains_key(&orig) {
+                        continue;
+                    }
+                    let mut changed = false;
+                    let mut new_items = Vec::with_capacity(items.len());
+                    for c in items {
+                        let mc = *memo.get(&c).unwrap_or(&c);
+                        if !arena.logical_eq(mc, c) {
+                            changed = true;
+                        }
+                        new_items.push(mc);
+                    }
+                    let rebuilt = if changed {
+                        let v = arena.make_list(new_items);
+                        self.check_value_bounds(arena, v)?;
+                        v
+                    } else {
+                        top_val
                     };
                     memo.insert(orig, rebuilt);
                 }
@@ -845,7 +863,19 @@ pub fn rewrite_fixpoint_with(
 
         let last_rid = pass_rule_opt.expect("steps increased so at least one rule fired");
 
-        if let Some(&cycle_start) = visited.get(&next) {
+        let found_cycle = visited.get(&next).copied().or_else(|| {
+            let next_has_list = matches!(next, Value::List(_))
+                || matches!(next, Value::Expr(eid) if arena.node(eid).has_list);
+            if next_has_list {
+                states
+                    .iter()
+                    .position(|&prev| arena.logical_eq(prev, next))
+            } else {
+                None
+            }
+        });
+
+        if let Some(cycle_start) = found_cycle {
             edge_rules.push(last_rid);
             let mut cycle = Vec::with_capacity(states.len() - cycle_start);
             let mut rendered_parts = Vec::with_capacity(states.len() - cycle_start + 1);
@@ -1092,7 +1122,7 @@ mod tests {
         };
         assert!(matches!(
             arena.list_buffer(diff_lid),
-            ListBuffer::RuleSet(_)
+            crate::ListBuffer::RuleSet(..)
         ));
         assert_eq!(arena.list_buffer(diff_lid).len(), 7);
         assert!(matches!(
@@ -1105,7 +1135,7 @@ mod tests {
         };
         assert!(matches!(
             arena.list_buffer(sliced_lid),
-            ListBuffer::RuleSet(_)
+            crate::ListBuffer::RuleSet(..)
         ));
 
         // 2. Direct call `diff(sin(3*x)^2, x)` -> `6 * cos(3*x) * sin(3*x)`!
@@ -1465,7 +1495,10 @@ mod tests {
         let Value::List(dlid) = diff_rules else {
             unreachable!()
         };
-        assert!(matches!(arena.list_buffer(dlid), ListBuffer::RuleSet(_)));
+        assert!(matches!(
+            arena.list_buffer(dlid),
+            crate::ListBuffer::RuleSet(..)
+        ));
 
         // Differentiate `sin(x^2) * x^3` -> `2 * x^4 * cos(x^2) + 3 * x^2 * sin(x^2)`
         let x2 = arena.pow(x, Value::int(2)).unwrap();
@@ -1598,10 +1631,9 @@ mod tests {
             Value::int(4),
         ]);
         let mid_expected = arena.make_list(vec![Value::int(2), Value::int(3)]);
-        assert_eq!(
-            arena.call_callable(swap_ends, &[xs], &[]).unwrap(),
-            arena.make_list(vec![Value::int(4), mid_expected, Value::int(1)])
-        );
+        let swapped = arena.call_callable(swap_ends, &[xs], &[]).unwrap();
+        let expected_swapped = arena.make_list(vec![Value::int(4), mid_expected, Value::int(1)]);
+        assert!(arena.structural_eq(swapped, expected_swapped));
 
         // 4. Node budget blowup protection blames highest-growth rule
         let dup = arena.intern_head("dup");

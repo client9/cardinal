@@ -10,7 +10,7 @@ use crate::pattern::{
     BoundVars, CmpOp, CustomGuardFn, Guard, Param, Pat, PatternCompileError, Rhs, Rule, RuleLhs,
     Slot, MAX_SLOTS,
 };
-use crate::{DagArena, EvalError, FnSlotId, HeadId, KeyId, ListBuffer, RuleId, Value};
+use crate::{DagArena, EvalError, FnSlotId, HeadId, KeyId, RuleId, Value};
 
 /// Stack-allocated register bank for bound pattern slots (zero heap allocation during matching).
 pub type SlotValues = [Option<Value>; MAX_SLOTS];
@@ -1518,7 +1518,7 @@ fn exec_program(
                 }
             }
             MatchOp::CheckLit(v) => {
-                if cur != v {
+                if !arena.logical_eq(cur, v) {
                     return Ok(false);
                 }
             }
@@ -1584,7 +1584,7 @@ fn exec_program(
             MatchOp::PushChild { idx0 } => {
                 let child = match cur {
                     Value::Expr(id) => arena.args_of(id)[idx0 as usize],
-                    Value::List(lid) => arena.list_buffer(lid).get_0based_unchecked(idx0 as usize),
+                    Value::List(lid) => arena.list_elem_0based(lid, idx0 as usize),
                     _ => return Ok(false),
                 };
                 cursors.push(child);
@@ -1600,9 +1600,10 @@ fn exec_program(
                 let Value::List(lid) = cur else {
                     return Ok(false);
                 };
-                let buf = arena.list_buffer(lid);
-                let idx0 = buf.len() - (from_end as usize);
-                cursors.push(buf.get_0based_unchecked(idx0));
+                let len = arena.list_buffer(lid).len();
+                let idx0 = len - (from_end as usize);
+                let elem = arena.list_elem_0based(lid, idx0);
+                cursors.push(elem);
             }
             MatchOp::PopParent => {
                 cursors.pop();
@@ -2520,9 +2521,8 @@ pub(crate) fn call_callable_impl(
             }
         }
         Value::List(lid) => {
-            let rs = match arena.list_buffer(lid) {
-                ListBuffer::RuleSet(rs) => rs.clone(),
-                _ => return Err(EvalError::NotCallable),
+            let Some(rs) = arena.list_ruleset(lid) else {
+                return Err(EvalError::NotCallable);
             };
 
             // Validate keyword names across all clauses in the ruleset.

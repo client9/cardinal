@@ -1,19 +1,23 @@
-//! `cardinal-core`: Stages 1 & 2 Symbolic Engine for the Cardinal Language (v0.2).
+//! `cardinal-core`: Stages 1, 2 & 2.5 Symbolic & Tensor Engine for the Cardinal Language (v0.3).
 //!
 //! Implements:
 //! - Exact numeric tower (`Int` + reduced `Rational`) strictly separated from inexact `Float(f64)`
 //! - Strict `0` vs `0.0` canonicalization policy (`0 * x -> 0`, while `0.0 * x -> Mul(0.0, x)`)
 //! - Hash-consed Directed Acyclic Graph (`DagArena`) with `O(1)` structural equality and canonical `kwargs`
 //! - 64-bit symbol bloom filters and node size/depth tracking
-//! - Deterministic Total Term Ordering (`DagArena::total_cmp`)
+//! - Deterministic Total Term Ordering (`DagArena::total_cmp`) across expressions, slices, and packed tensors
 //! - Associative/Commutative canonicalization for `Add`, `Mul`, `Pow`, and symbolic relations (`Eq`, `Lt`, `Le`, etc.)
-//! - 1-based list and expression indexing with `ListBuffer` (`DenseFloat`, `DenseInt`, `RuleSet`, `Generic`) & `NodeView`
+//! - Windowed CoW 1D lists (`SliceBuf<T>`) & packed strided N-D tensors (`StridedBuf<T>`) with `O(1)` slicing,
+//!   `O(1)` `transpose`/`reshape`, automatic rectangular packing, and ragged CoW demotion (`set_part`)
+//! - Strictly eager list/matrix generators (`range`, `linspace`, `logspace`, `tabulate`, `zeros`, `ones`,
+//!   `eye`, `diag`, `sym_vec`, `sym_mat`, `nest`, `nest_list`, `nest_while`) and DAG combinators (`collect`)
 //! - Unified first-class `Value::Rule` & `ListBuffer::RuleSet` (`=>`), named parameter defaults,
 //!   auto-hoisted `where` predicates, direct calls (`call_callable`), `subst` safety, and bounded DAG rewriting
 
 pub mod matcher;
 pub mod pattern;
 pub mod rewrite;
+pub mod tensor;
 
 pub use matcher::{CompiledRule, CompiledRuleSet, MatchHit, MatchStats, RuleSet};
 pub use pattern::{
@@ -24,13 +28,14 @@ pub use rewrite::{
     subst, CycleStep, RewriteBudget, RewriteConfig, RewriteError, RewriteReport, RewriteStrategy,
     RuleProfileStats, TraceEvent, TraceFilter,
 };
+pub use tensor::{IndexSpec, ListBuffer, SliceBuf, StridedBuf};
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroU32;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 // ============================================================================
 // 1. Strongly-Typed Arena Identifiers & Built-in Heads
@@ -155,6 +160,9 @@ pub enum EvalError {
         found: usize,
         max: usize,
     },
+    StepLimitExceeded {
+        max_steps: usize,
+    },
 }
 
 impl fmt::Display for EvalError {
@@ -218,6 +226,9 @@ impl fmt::Display for EvalError {
             }
             Self::ArityLimitExceeded { found, max } => {
                 write!(f, "node arity {found} exceeds maximum {max}")
+            }
+            Self::StepLimitExceeded { max_steps } => {
+                write!(f, "iteration step limit exceeded ({max_steps} steps)")
             }
         }
     }
@@ -634,67 +645,52 @@ impl Value {
 }
 
 // ============================================================================
-// 5. Copy-on-Write Lists (`ListBuffer` + `RuleSet`), NodeView & DAG Nodes
+// 5. Copy-on-Write Lists (`ListEntry`), Logical Views, NodeView & DAG Nodes
 // ============================================================================
 
-/// Copy-on-Write list backing representation (`SPEC.md` §4.1, Architecture §5.1).
 #[derive(Clone, Debug)]
-pub enum ListBuffer {
-    DenseFloat(Arc<Vec<f64>>),
-    DenseInt(Arc<Vec<i64>>),
-    RuleSet(Arc<CompiledRuleSet>),
-    Generic(Arc<Vec<Value>>),
+pub(crate) struct ListEntry {
+    pub(crate) buffer: ListBuffer,
+    pub(crate) sym_bloom: u64,
+    pub(crate) meta_cache: OnceLock<(u16, u32)>,
 }
 
-impl ListBuffer {
-    pub fn len(&self) -> usize {
-        match self {
-            Self::DenseFloat(v) => v.len(),
-            Self::DenseInt(v) => v.len(),
-            Self::RuleSet(rs) => rs.len(),
-            Self::Generic(v) => v.len(),
+impl ListEntry {
+    #[inline]
+    pub(crate) fn eager(buffer: ListBuffer, depth: u16, size: u32, sym_bloom: u64) -> Self {
+        let meta_cache = OnceLock::new();
+        let _ = meta_cache.set((depth, size));
+        Self {
+            buffer,
+            sym_bloom,
+            meta_cache,
         }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 
     #[inline]
-    pub(crate) fn get_0based_unchecked(&self, idx0: usize) -> Value {
-        match self {
-            Self::DenseFloat(v) => Value::float(v[idx0]),
-            Self::DenseInt(v) => Value::Int(v[idx0]),
-            Self::RuleSet(rs) => Value::Rule(rs.rule_ids()[idx0]),
-            Self::Generic(v) => v[idx0],
+    pub(crate) fn lazy(buffer: ListBuffer, sym_bloom: u64) -> Self {
+        Self {
+            buffer,
+            sym_bloom,
+            meta_cache: OnceLock::new(),
         }
     }
 
-    /// 1-based element access (`index` in `1..=len`).
-    pub fn get_1based(&self, index: i64) -> Result<Value, EvalError> {
-        let len = self.len();
-        if index < 1 || (index as usize) > len {
-            return Err(EvalError::OneBasedIndexOutOfBounds { index, len });
-        }
-        Ok(self.get_0based_unchecked((index as usize) - 1))
-    }
-
-    pub fn to_values(&self) -> Vec<Value> {
-        match self {
-            Self::DenseFloat(v) => v.iter().map(|&x| Value::float(x)).collect(),
-            Self::DenseInt(v) => v.iter().map(|&x| Value::Int(x)).collect(),
-            Self::RuleSet(rs) => rs.rule_ids().iter().map(|&id| Value::Rule(id)).collect(),
-            Self::Generic(v) => (**v).clone(),
-        }
+    #[inline]
+    pub(crate) fn eager_depth(&self) -> Option<u16> {
+        self.meta_cache.get().map(|&(d, _)| d)
     }
 }
 
-#[derive(Clone, Debug)]
-struct ListEntry {
-    buffer: ListBuffer,
-    depth: u16,
-    size: u32,
-    sym_bloom: u64,
+/// Zero-allocation read-only cursor across `Value`s and virtual `Tensor*` sub-views (`&DagArena`).
+#[derive(Copy, Clone)]
+pub(crate) enum LogicalVal<'a> {
+    Val(Value),
+    TensorSubView {
+        buf: &'a ListBuffer,
+        base_offset: usize,
+        axis: usize,
+    },
 }
 
 /// Compact span into `DagArena::args_pool`.
@@ -719,6 +715,7 @@ pub struct ExprNode {
     pub kwargs: KwargSpan,
     pub depth: u16,
     pub size: u32,
+    pub has_list: bool,
     pub sym_bloom: u64,
 }
 
@@ -854,7 +851,7 @@ pub struct DagArena {
     kwargs_pool: Vec<(KeyId, Value)>,
     intern: HashMap<NodeKey, ExprId>,
     syms: Vec<SymMeta>,
-    lists: Vec<ListEntry>,
+    pub(crate) lists: Vec<ListEntry>,
     list_intern: HashMap<Vec<Value>, ListId>,
     strings: Vec<String>,
     str_intern: HashMap<String, StrId>,
@@ -1028,7 +1025,7 @@ impl DagArena {
     pub fn bind_fn_slot(&mut self, slot: FnSlotId, callable: Value) -> Result<(), EvalError> {
         let valid = match callable {
             Value::Rule(_) => true,
-            Value::List(lid) => matches!(self.list_buffer(lid), ListBuffer::RuleSet(_)),
+            Value::List(lid) => matches!(self.list_buffer(lid), ListBuffer::RuleSet(..)),
             _ => false,
         };
         if !valid {
@@ -1140,7 +1137,7 @@ impl DagArena {
     }
 
     #[inline]
-    fn value_metadata(&self, v: Value) -> (u64, u16, u32) {
+    pub(crate) fn value_metadata(&self, v: Value) -> (u64, u16, u32) {
         match v {
             Value::Sym(sid) => (1u64 << (sid.0 & 63), 0, 1),
             Value::Expr(cid) => {
@@ -1149,10 +1146,63 @@ impl DagArena {
             }
             Value::List(lid) => {
                 let lentry = &self.lists[lid.0 as usize];
-                (lentry.sym_bloom, lentry.depth, lentry.size)
+                let (depth, size) = self.ensure_list_depth_size(lid);
+                (lentry.sym_bloom, depth, size)
             }
             _ => (0, 0, 1),
         }
+    }
+
+    fn ensure_list_depth_size(&self, lid: ListId) -> (u16, u32) {
+        if let Some(&ds) = self.lists[lid.0 as usize].meta_cache.get() {
+            return ds;
+        }
+        let ds = match &self.lists[lid.0 as usize].buffer {
+            ListBuffer::DenseInt(sb) => (
+                1,
+                1u32.saturating_add(u32::try_from(sb.len).unwrap_or(u32::MAX)),
+            ),
+            ListBuffer::DenseFloat(sb) => (
+                1,
+                1u32.saturating_add(u32::try_from(sb.len).unwrap_or(u32::MAX)),
+            ),
+            ListBuffer::RuleSet(sb, _) => (
+                1,
+                1u32.saturating_add(u32::try_from(sb.len).unwrap_or(u32::MAX)),
+            ),
+            ListBuffer::TensorInt(tb) => (
+                u16::try_from(tb.rank()).unwrap_or(u16::MAX),
+                tensor::scalar_tensor_tree_size(&tb.shape),
+            ),
+            ListBuffer::TensorFloat(tb) => (
+                u16::try_from(tb.rank()).unwrap_or(u16::MAX),
+                tensor::scalar_tensor_tree_size(&tb.shape),
+            ),
+            ListBuffer::Generic(sb) => {
+                let mut max_d = 0u16;
+                let mut sz = 1u32;
+                for &item in sb.as_slice() {
+                    let (_, d, s) = self.value_metadata(item);
+                    max_d = max_d.max(d);
+                    sz = sz.saturating_add(s);
+                }
+                (max_d.saturating_add(1), sz)
+            }
+            ListBuffer::TensorGeneric(tb) => {
+                let mut max_d = 0u16;
+                let mut leaf_sz = 0u32;
+                tb.for_each_logical(|&v| {
+                    let (_, d, s) = self.value_metadata(v);
+                    max_d = max_d.max(d);
+                    leaf_sz = leaf_sz.saturating_add(s);
+                });
+                let headers = tensor::scalar_tensor_tree_size(&tb.shape[..tb.shape.len() - 1]);
+                let rank_u16 = u16::try_from(tb.rank()).unwrap_or(u16::MAX);
+                (max_d.saturating_add(rank_u16), headers.saturating_add(leaf_sz))
+            }
+        };
+        let _ = self.lists[lid.0 as usize].meta_cache.set(ds);
+        ds
     }
 
     #[inline]
@@ -1199,9 +1249,12 @@ impl DagArena {
                 Value::List(lid) => {
                     let entry = &self.lists[lid.0 as usize];
                     if (entry.sym_bloom & bit) != 0 && seen_lists.insert(lid) {
-                        let len = entry.buffer.len();
-                        for idx0 in 0..len {
-                            worklist.push(entry.buffer.get_0based_unchecked(idx0));
+                        match &entry.buffer {
+                            ListBuffer::Generic(sb) => worklist.extend_from_slice(sb.as_slice()),
+                            ListBuffer::TensorGeneric(tb) => {
+                                tb.for_each_logical(|&v| worklist.push(v));
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -1211,10 +1264,10 @@ impl DagArena {
         false
     }
 
-    // --- Copy-on-Write Hash-Consed Lists & 1-Based Indexing ---
+    // --- Copy-on-Write Lists, Packed Tensors & 1-Based Indexing ---
 
-    /// Constructs a deduplicated `Value::List`, automatically choosing `DenseInt`, `DenseFloat`,
-    /// `RuleSet` (for non-empty homogeneous lists of `Value::Rule`), or `Generic`.
+    /// Constructs a `Value::List`, automatically choosing `DenseInt`, `DenseFloat`, `RuleSet`,
+    /// packed `TensorInt`/`TensorFloat`/`TensorGeneric` (for rectangular nested lists), or `Generic`.
     pub fn make_list(&mut self, items: Vec<Value>) -> Value {
         if let Some(&existing_id) = self.list_intern.get(&items) {
             return Value::List(existing_id);
@@ -1238,7 +1291,7 @@ impl DagArena {
                     _ => unreachable!(),
                 })
                 .collect();
-            ListBuffer::DenseInt(Arc::new(ints))
+            ListBuffer::DenseInt(SliceBuf::new(ints))
         } else if !items.is_empty() && items.iter().all(|v| matches!(v, Value::Float(_))) {
             let floats = items
                 .iter()
@@ -1247,7 +1300,7 @@ impl DagArena {
                     _ => unreachable!(),
                 })
                 .collect();
-            ListBuffer::DenseFloat(Arc::new(floats))
+            ListBuffer::DenseFloat(SliceBuf::new(floats))
         } else if !items.is_empty() && items.iter().all(|v| matches!(v, Value::Rule(_))) {
             let rule_ids: Vec<RuleId> = items
                 .iter()
@@ -1256,19 +1309,20 @@ impl DagArena {
                     _ => unreachable!(),
                 })
                 .collect();
-            let compiled_set = CompiledRuleSet::from_rule_ids(&self.rules, rule_ids);
-            ListBuffer::RuleSet(Arc::new(compiled_set))
+            ListBuffer::RuleSet(SliceBuf::new(rule_ids), OnceLock::new())
+        } else if let Some(packed) = self.try_pack_rectangular_lists(&items) {
+            packed
         } else {
-            ListBuffer::Generic(Arc::new(items.clone()))
+            ListBuffer::Generic(SliceBuf::new(items.clone()))
         };
 
         let id = ListId(self.lists.len() as u32);
-        self.lists.push(ListEntry {
-            buffer: buf,
-            depth: max_child_depth.saturating_add(1),
+        self.lists.push(ListEntry::eager(
+            buf,
+            max_child_depth.saturating_add(1),
             size,
             sym_bloom,
-        });
+        ));
         self.list_intern.insert(items, id);
         Value::List(id)
     }
@@ -1277,53 +1331,64 @@ impl DagArena {
         &self.lists[id.0 as usize].buffer
     }
 
-    /// Inclusive 1-based slice `xs[start..end]` (`SPEC.md` §4.2). Allows empty slice when `start == end + 1`.
+    /// Inclusive 1-based zero-copy slice `xs[start..end]` (`SPEC.md` §4.2, Architecture §6.1).
+    /// Allows empty slice when `start == end + 1`.
     pub fn list_slice_1based(
         &mut self,
         id: ListId,
         start: i64,
         end: i64,
     ) -> Result<Value, EvalError> {
-        let len = self.lists[id.0 as usize].buffer.len();
-        if start < 1 || start > (len as i64) + 1 {
-            return Err(EvalError::OneBasedIndexOutOfBounds { index: start, len });
-        }
-        if end < start - 1 || (end as usize) > len {
-            return Err(EvalError::OneBasedIndexOutOfBounds { index: end, len });
-        }
-        if start > end {
-            return Ok(self.make_list(Vec::new()));
-        }
-        let s0 = (start as usize) - 1;
-        let e0 = end as usize;
-        let buf = &self.lists[id.0 as usize].buffer;
-        let mut sliced = Vec::with_capacity(e0 - s0);
-        for idx0 in s0..e0 {
-            sliced.push(buf.get_0based_unchecked(idx0));
-        }
-        Ok(self.make_list(sliced))
+        self.list_slice_1based_zero_copy(id, start, end)
     }
 
-    /// Returns a new list with `elem` appended, auto-selecting the appropriate `ListBuffer` (including `RuleSet`).
+    /// Returns a new list with `elem` appended, auto-selecting the appropriate `ListBuffer` (including `RuleSet` & `Tensor*`).
     pub fn list_push(&mut self, id: ListId, elem: Value) -> Value {
-        let mut items = self.lists[id.0 as usize].buffer.to_values();
+        let mut items = self.list_children_values(id);
         items.push(elem);
         self.make_list(items)
     }
 
-    /// Concatenates two lists, automatically compiling a unified `ListBuffer::RuleSet` when both are rule lists.
+    /// Concatenates two lists, preserving homogeneous `DenseInt`, `DenseFloat`, `RuleSet`, or packed `Tensor*`.
     pub fn list_concat(&mut self, a: ListId, b: ListId) -> Value {
-        let mut items = self.lists[a.0 as usize].buffer.to_values();
-        items.extend(self.lists[b.0 as usize].buffer.to_values());
-        self.make_list(items)
+        match (
+            self.lists[a.0 as usize].buffer.clone(),
+            self.lists[b.0 as usize].buffer.clone(),
+        ) {
+            (ListBuffer::DenseInt(sa), ListBuffer::DenseInt(sb)) => {
+                let mut out = Vec::with_capacity(sa.len + sb.len);
+                out.extend_from_slice(sa.as_slice());
+                out.extend_from_slice(sb.as_slice());
+                self.alloc_dense_int(SliceBuf::new(out))
+            }
+            (ListBuffer::DenseFloat(sa), ListBuffer::DenseFloat(sb)) => {
+                let mut out = Vec::with_capacity(sa.len + sb.len);
+                out.extend_from_slice(sa.as_slice());
+                out.extend_from_slice(sb.as_slice());
+                self.alloc_dense_float(SliceBuf::new(out))
+            }
+            (ListBuffer::RuleSet(sa, _), ListBuffer::RuleSet(sb, _)) => {
+                let mut out = Vec::with_capacity(sa.len + sb.len);
+                out.extend_from_slice(sa.as_slice());
+                out.extend_from_slice(sb.as_slice());
+                self.alloc_ruleset_slice(SliceBuf::new(out))
+            }
+            _ => {
+                let mut items = self.list_children_values(a);
+                items.extend(self.list_children_values(b));
+                self.make_list(items)
+            }
+        }
     }
 
-    /// Unified 1-based indexing `target[index]`:
-    /// - Concrete `List` + concrete `Int` -> returns 1-based element (or `OneBasedIndexOutOfBounds`).
+    /// Unified 1-based indexing `target[index]` (`SPEC.md` §4.2):
+    /// - Concrete `List`/`Tensor*` + concrete `Int` -> returns 1-based element or zero-copy row view.
+    /// - Concrete `List`/`Tensor*` + 1D integer `List` -> gather slice `xs[[3, 1, 3]]`.
     /// - Symbolic `target` or symbolic `index` -> lifts cleanly to `Expr(Index(target, index))`.
     pub fn index(&mut self, target: Value, idx: Value) -> Result<Value, EvalError> {
         match (target, idx) {
-            (Value::List(lid), Value::Int(i)) => self.lists[lid.0 as usize].buffer.get_1based(i),
+            (Value::List(lid), Value::Int(i)) => self.list_get_1based(lid, i),
+            (Value::List(lid), Value::List(idx_lid)) => self.list_gather_1based(lid, idx_lid),
             (Value::List(lid), Value::Rational(r)) if r.den == 1 => {
                 let len = self.lists[lid.0 as usize].buffer.len();
                 let clamped = if r.num < 0 { i64::MIN } else { i64::MAX };
@@ -1341,7 +1406,7 @@ impl DagArena {
                 | Value::List(_)
                 | Value::Rule(_),
             ) => Err(EvalError::TypeError(
-                "index must be an integer or symbolic expression",
+                "index must be an integer, integer gather list, or symbolic expression",
             )),
             (
                 Value::Sym(_) | Value::Expr(_) | Value::List(_),
@@ -1380,44 +1445,131 @@ impl DagArena {
             .then_with(|| b.is_exact_number().cmp(&a.is_exact_number()))
     }
 
+    /// Exact logical equality across all `Value`s (`SPEC.md` §5.2 & §6, Architecture §6.2):
+    /// - Preserves strict `Int(0)` vs `Float(0.0)` separation.
+    /// - Compares `List`s and `Tensor*`s by logical structure, independent of `SliceBuf`/`StridedBuf` layout.
+    pub fn logical_eq(&self, a: Value, b: Value) -> bool {
+        if a == b {
+            return true;
+        }
+        match (a, b) {
+            (Value::Expr(ea), Value::Expr(eb)) => {
+                if !self.node(ea).has_list || !self.node(eb).has_list {
+                    return false;
+                }
+            }
+            (Value::List(la), Value::List(lb)) => {
+                match (
+                    &self.lists[la.0 as usize].buffer,
+                    &self.lists[lb.0 as usize].buffer,
+                ) {
+                    (ListBuffer::DenseInt(sa), ListBuffer::DenseInt(sb)) => {
+                        return sa.as_slice() == sb.as_slice();
+                    }
+                    (ListBuffer::RuleSet(sa, _), ListBuffer::RuleSet(sb, _)) => {
+                        return sa.as_slice() == sb.as_slice();
+                    }
+                    _ => {}
+                }
+            }
+            _ => return false,
+        }
+
+        let mut stack = vec![(LogicalVal::Val(a), LogicalVal::Val(b))];
+        while let Some((la, lb)) = stack.pop() {
+            match (la, lb) {
+                (LogicalVal::Val(va), LogicalVal::Val(vb)) if va == vb => continue,
+                (LogicalVal::Val(Value::Expr(ea)), LogicalVal::Val(Value::Expr(eb))) => {
+                    let na = self.node(ea);
+                    let nb = self.node(eb);
+                    if !na.has_list
+                        || !nb.has_list
+                        || na.head != nb.head
+                        || na.args.len != nb.args.len
+                        || na.kwargs.len != nb.kwargs.len
+                    {
+                        return false;
+                    }
+                    let kwa = self.kwargs_of(ea);
+                    let kwb = self.kwargs_of(eb);
+                    for (&(ka, va), &(kb, vb)) in kwa.iter().zip(kwb.iter()) {
+                        if ka != kb {
+                            return false;
+                        }
+                        if va != vb {
+                            stack.push((LogicalVal::Val(va), LogicalVal::Val(vb)));
+                        }
+                    }
+                    for (&ca, &cb) in self.args_of(ea).iter().zip(self.args_of(eb).iter()) {
+                        if ca != cb {
+                            stack.push((LogicalVal::Val(ca), LogicalVal::Val(cb)));
+                        }
+                    }
+                }
+                (
+                    ca @ (LogicalVal::Val(Value::List(_)) | LogicalVal::TensorSubView { .. }),
+                    cb @ (LogicalVal::Val(Value::List(_)) | LogicalVal::TensorSubView { .. }),
+                ) => {
+                    let len_a = self.logical_list_len(ca);
+                    let len_b = self.logical_list_len(cb);
+                    if len_a != len_b {
+                        return false;
+                    }
+                    for i in (0..len_a).rev() {
+                        stack.push((
+                            self.logical_list_child(ca, i),
+                            self.logical_list_child(cb, i),
+                        ));
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
     /// Deterministic, stack-safe strict total order across all `Value` variants (`SPEC.md` §5.2):
-    /// `Numbers < Bool < Str < Symbols < Expressions (head, pos arity, kw keys, args, kwargs) < Lists < Rules`
+    /// `Numbers < Bool < Str < Symbols < Expressions < Lists (by logical elements) < Rules`
     pub fn total_cmp(&self, a: Value, b: Value) -> Ordering {
         if a == b {
             return Ordering::Equal;
         }
 
-        let rank = |v: Value| -> u8 {
-            match v {
-                Value::Int(_) | Value::Rational(_) | Value::Float(_) => 0,
-                Value::Bool(_) => 1,
-                Value::Str(_) => 2,
-                Value::Sym(_) => 3,
-                Value::Expr(_) => 4,
-                Value::List(_) => 5,
-                Value::Rule(_) => 6,
+        let rank_lv = |lv: LogicalVal<'_>| -> u8 {
+            match lv {
+                LogicalVal::Val(Value::Int(_) | Value::Rational(_) | Value::Float(_)) => 0,
+                LogicalVal::Val(Value::Bool(_)) => 1,
+                LogicalVal::Val(Value::Str(_)) => 2,
+                LogicalVal::Val(Value::Sym(_)) => 3,
+                LogicalVal::Val(Value::Expr(_)) => 4,
+                LogicalVal::Val(Value::List(_)) | LogicalVal::TensorSubView { .. } => 5,
+                LogicalVal::Val(Value::Rule(_)) => 6,
             }
         };
 
-        let cmp_shallow = |va: Value, vb: Value| -> Result<Ordering, ()> {
-            if va == vb {
-                return Ok(Ordering::Equal);
+        let cmp_shallow = |la: LogicalVal<'_>, lb: LogicalVal<'_>| -> Result<Ordering, ()> {
+            if let (LogicalVal::Val(va), LogicalVal::Val(vb)) = (la, lb) {
+                if va == vb {
+                    return Ok(Ordering::Equal);
+                }
             }
-            let ra = rank(va);
-            let rb = rank(vb);
+            let ra = rank_lv(la);
+            let rb = rank_lv(lb);
             if ra != rb {
                 return Ok(ra.cmp(&rb));
             }
-            match (va, vb) {
+            match (la, lb) {
                 (
-                    Value::Int(_) | Value::Rational(_) | Value::Float(_),
-                    Value::Int(_) | Value::Rational(_) | Value::Float(_),
+                    LogicalVal::Val(va @ (Value::Int(_) | Value::Rational(_) | Value::Float(_))),
+                    LogicalVal::Val(vb @ (Value::Int(_) | Value::Rational(_) | Value::Float(_))),
                 ) => Ok(self.total_cmp_numbers(va, vb)),
-                (Value::Bool(x), Value::Bool(y)) => Ok(x.cmp(&y)),
-                (Value::Str(x), Value::Str(y)) => Ok(self.resolve_str(x).cmp(self.resolve_str(y))),
-                (Value::Sym(x), Value::Sym(y)) => Ok(x.cmp(&y)),
-                (Value::Rule(x), Value::Rule(y)) => Ok(x.cmp(&y)),
-                (Value::Expr(x), Value::Expr(y)) => {
+                (LogicalVal::Val(Value::Bool(x)), LogicalVal::Val(Value::Bool(y))) => Ok(x.cmp(&y)),
+                (LogicalVal::Val(Value::Str(x)), LogicalVal::Val(Value::Str(y))) => {
+                    Ok(self.resolve_str(x).cmp(self.resolve_str(y)))
+                }
+                (LogicalVal::Val(Value::Sym(x)), LogicalVal::Val(Value::Sym(y))) => Ok(x.cmp(&y)),
+                (LogicalVal::Val(Value::Rule(x)), LogicalVal::Val(Value::Rule(y))) => Ok(x.cmp(&y)),
+                (LogicalVal::Val(Value::Expr(x)), LogicalVal::Val(Value::Expr(y))) => {
                     let nx = self.node(x);
                     let ny = self.node(y);
                     let ord = nx
@@ -1436,10 +1588,11 @@ impl DagArena {
                     }
                     Err(())
                 }
-                (Value::List(x), Value::List(y)) => {
-                    let lx = &self.lists[x.0 as usize].buffer;
-                    let ly = &self.lists[y.0 as usize].buffer;
-                    let ord = lx.len().cmp(&ly.len());
+                (
+                    ca @ (LogicalVal::Val(Value::List(_)) | LogicalVal::TensorSubView { .. }),
+                    cb @ (LogicalVal::Val(Value::List(_)) | LogicalVal::TensorSubView { .. }),
+                ) => {
+                    let ord = self.logical_list_len(ca).cmp(&self.logical_list_len(cb));
                     if ord != Ordering::Equal {
                         Ok(ord)
                     } else {
@@ -1450,41 +1603,43 @@ impl DagArena {
             }
         };
 
-        if let Ok(ord) = cmp_shallow(a, b) {
+        let root_a = LogicalVal::Val(a);
+        let root_b = LogicalVal::Val(b);
+        if let Ok(ord) = cmp_shallow(root_a, root_b) {
             return ord;
         }
 
-        let mut stack = vec![(a, b)];
-        while let Some((va, vb)) = stack.pop() {
-            match cmp_shallow(va, vb) {
+        let mut stack = vec![(root_a, root_b)];
+        while let Some((la, lb)) = stack.pop() {
+            match cmp_shallow(la, lb) {
                 Ok(Ordering::Equal) => continue,
                 Ok(ord) => return ord,
-                Err(()) => match (va, vb) {
-                    (Value::Expr(x), Value::Expr(y)) => {
+                Err(()) => match (la, lb) {
+                    (LogicalVal::Val(Value::Expr(x)), LogicalVal::Val(Value::Expr(y))) => {
                         let kwx = self.kwargs_of(x);
                         let kwy = self.kwargs_of(y);
                         for (&(_, vx), &(_, vy)) in kwx.iter().zip(kwy.iter()).rev() {
                             if vx != vy {
-                                stack.push((vx, vy));
+                                stack.push((LogicalVal::Val(vx), LogicalVal::Val(vy)));
                             }
                         }
                         let ax = self.args_of(x);
                         let ay = self.args_of(y);
                         for (&ca, &cb) in ax.iter().zip(ay.iter()).rev() {
                             if ca != cb {
-                                stack.push((ca, cb));
+                                stack.push((LogicalVal::Val(ca), LogicalVal::Val(cb)));
                             }
                         }
                     }
-                    (Value::List(x), Value::List(y)) => {
-                        let lx = &self.lists[x.0 as usize].buffer;
-                        let ly = &self.lists[y.0 as usize].buffer;
-                        for idx0 in (0..lx.len()).rev() {
-                            let ca = lx.get_0based_unchecked(idx0);
-                            let cb = ly.get_0based_unchecked(idx0);
-                            if ca != cb {
-                                stack.push((ca, cb));
-                            }
+                    (
+                        ca @ (LogicalVal::Val(Value::List(_)) | LogicalVal::TensorSubView { .. }),
+                        cb @ (LogicalVal::Val(Value::List(_)) | LogicalVal::TensorSubView { .. }),
+                    ) => {
+                        let len = self.logical_list_len(ca);
+                        for idx0 in (0..len).rev() {
+                            let child_a = self.logical_list_child(ca, idx0);
+                            let child_b = self.logical_list_child(cb, idx0);
+                            stack.push((child_a, child_b));
                         }
                     }
                     _ => unreachable!(),
@@ -1644,7 +1799,7 @@ impl DagArena {
             while i < terms.len() {
                 let (mut coeff_acc, base) = terms[i];
                 let mut j = i + 1;
-                while j < terms.len() && terms[j].1 == base {
+                while j < terms.len() && self.logical_eq(terms[j].1, base) {
                     coeff_acc = self.add_numbers(coeff_acc, terms[j].0)?;
                     j += 1;
                 }
@@ -1765,7 +1920,7 @@ impl DagArena {
             while i < factors.len() {
                 let (base, mut exp_acc) = factors[i];
                 let mut j = i + 1;
-                while j < factors.len() && factors[j].0 == base {
+                while j < factors.len() && self.logical_eq(factors[j].0, base) {
                     exp_acc = self.add(exp_acc, factors[j].1)?;
                     j += 1;
                 }
@@ -1780,7 +1935,7 @@ impl DagArena {
                             }
                         }
                         let (new_base, _) = self.split_multiplicative_factor(pow_val);
-                        if new_base != base {
+                        if !self.logical_eq(new_base, base) {
                             needs_repass = true;
                         }
                         merged_factors.push((base, pow_val));
@@ -1973,31 +2128,99 @@ impl DagArena {
         if tol < 0.0 || tol.is_nan() {
             return Err(EvalError::DomainError("`chop` tolerance must be >= 0"));
         }
+        enum ChopFrame {
+            Visit(Value),
+            PostExpr(Value, ExprId),
+            PostList(Value, Vec<Value>),
+        }
+
         let mut memo: HashMap<Value, Value> = HashMap::new();
-        let mut stack: Vec<(Value, bool)> = vec![(root, false)];
-        while let Some((cur, expanded)) = stack.pop() {
-            if memo.contains_key(&cur) {
-                continue;
-            }
-            match cur {
-                Value::Float(fl) => {
-                    let out = if fl.get().abs() < tol {
-                        Value::Int(0)
-                    } else {
-                        cur
-                    };
-                    memo.insert(cur, out);
-                }
-                Value::Expr(id) if !expanded => {
-                    stack.push((cur, true));
-                    for &(_, kv) in self.kwargs_of(id).iter().rev() {
-                        stack.push((kv, false));
+        let mut stack: Vec<ChopFrame> = vec![ChopFrame::Visit(root)];
+        while let Some(frame) = stack.pop() {
+            match frame {
+                ChopFrame::Visit(cur) => {
+                    if memo.contains_key(&cur) {
+                        continue;
                     }
-                    for &a in self.args_of(id).iter().rev() {
-                        stack.push((a, false));
+                    match cur {
+                        Value::Float(fl) => {
+                            let out = if fl.get().abs() < tol {
+                                Value::Int(0)
+                            } else {
+                                cur
+                            };
+                            memo.insert(cur, out);
+                        }
+                        Value::Expr(id) => {
+                            stack.push(ChopFrame::PostExpr(cur, id));
+                            for &(_, kv) in self.kwargs_of(id).iter().rev() {
+                                stack.push(ChopFrame::Visit(kv));
+                            }
+                            for &a in self.args_of(id).iter().rev() {
+                                stack.push(ChopFrame::Visit(a));
+                            }
+                        }
+                        Value::List(lid) => match &self.lists[lid.0 as usize].buffer {
+                            ListBuffer::DenseInt(_)
+                            | ListBuffer::TensorInt(_)
+                            | ListBuffer::RuleSet(..) => {
+                                memo.insert(cur, cur);
+                            }
+                            ListBuffer::DenseFloat(sb) => {
+                                if !sb.as_slice().iter().any(|&x| x.abs() < tol) {
+                                    memo.insert(cur, cur);
+                                } else {
+                                    let vals: Vec<Value> = sb
+                                        .as_slice()
+                                        .iter()
+                                        .map(|&x| {
+                                            if x.abs() < tol {
+                                                Value::Int(0)
+                                            } else {
+                                                Value::float(x)
+                                            }
+                                        })
+                                        .collect();
+                                    let out = self.make_list(vals);
+                                    memo.insert(cur, out);
+                                }
+                            }
+                            ListBuffer::TensorFloat(tb) => {
+                                let mut any_chopped = false;
+                                tb.for_each_logical(|&x| {
+                                    if x.abs() < tol {
+                                        any_chopped = true;
+                                    }
+                                });
+                                if !any_chopped {
+                                    memo.insert(cur, cur);
+                                } else {
+                                    let out = self.map_elements(cur, |_, v| match v {
+                                        Value::Float(fl) if fl.get().abs() < tol => {
+                                            Ok(Value::Int(0))
+                                        }
+                                        other => Ok(other),
+                                    })?;
+                                    memo.insert(cur, out);
+                                }
+                            }
+                            _ => {
+                                let children = self.list_children_values(lid);
+                                for &child in children.iter().rev() {
+                                    stack.push(ChopFrame::Visit(child));
+                                }
+                                stack.push(ChopFrame::PostList(cur, children));
+                            }
+                        },
+                        atom => {
+                            memo.insert(atom, atom);
+                        }
                     }
                 }
-                Value::Expr(id) => {
+                ChopFrame::PostExpr(cur, id) => {
+                    if memo.contains_key(&cur) {
+                        continue;
+                    }
                     let head = self.node(id).head;
                     let orig_args = self.args_of(id).to_vec();
                     let orig_kwargs = self.kwargs_of(id).to_vec();
@@ -2005,7 +2228,7 @@ impl DagArena {
                     let mut new_args = Vec::with_capacity(orig_args.len());
                     for a in orig_args {
                         let ma = memo[&a];
-                        if ma != a {
+                        if !self.logical_eq(ma, a) {
                             changed = true;
                         }
                         new_args.push(ma);
@@ -2013,7 +2236,7 @@ impl DagArena {
                     let mut new_kwargs = Vec::with_capacity(orig_kwargs.len());
                     for (k, v) in orig_kwargs {
                         let mv = memo[&v];
-                        if mv != v {
+                        if !self.logical_eq(mv, v) {
                             changed = true;
                         }
                         new_kwargs.push((k, mv));
@@ -2025,19 +2248,15 @@ impl DagArena {
                     };
                     memo.insert(cur, out);
                 }
-                Value::List(lid) if !expanded => {
-                    stack.push((cur, true));
-                    for child in self.list_buffer(lid).to_values().into_iter().rev() {
-                        stack.push((child, false));
+                ChopFrame::PostList(cur, orig) => {
+                    if memo.contains_key(&cur) {
+                        continue;
                     }
-                }
-                Value::List(lid) => {
-                    let orig = self.list_buffer(lid).to_values();
                     let mut changed = false;
                     let mut new_items = Vec::with_capacity(orig.len());
                     for it in orig {
                         let mit = memo[&it];
-                        if mit != it {
+                        if !self.logical_eq(mit, it) {
                             changed = true;
                         }
                         new_items.push(mit);
@@ -2048,9 +2267,6 @@ impl DagArena {
                         cur
                     };
                     memo.insert(cur, out);
-                }
-                atom => {
-                    memo.insert(atom, atom);
                 }
             }
         }
@@ -2066,7 +2282,7 @@ impl DagArena {
                 None => Err(EvalError::DomainError("comparison with NaN is undefined")),
             };
         }
-        if lhs == rhs {
+        if self.logical_eq(lhs, rhs) {
             return Ok(Value::Bool(true));
         }
         if let (Value::Bool(a), Value::Bool(b)) = (lhs, rhs) {
@@ -2074,6 +2290,13 @@ impl DagArena {
         }
         if let (Value::Str(a), Value::Str(b)) = (lhs, rhs) {
             return Ok(Value::Bool(a == b));
+        }
+        if let (Value::List(la), Value::List(lb)) = (lhs, rhs) {
+            if self.list_buffer(la).len() != self.list_buffer(lb).len()
+                || (self.value_bloom(lhs) == 0 && self.value_bloom(rhs) == 0)
+            {
+                return Ok(Value::Bool(false));
+            }
         }
         let (a, b) = if self.total_cmp(lhs, rhs) == Ordering::Greater {
             (rhs, lhs)
@@ -2090,7 +2313,7 @@ impl DagArena {
                 None => Err(EvalError::DomainError("comparison with NaN is undefined")),
             };
         }
-        if lhs == rhs {
+        if self.logical_eq(lhs, rhs) {
             return Ok(Value::Bool(false));
         }
         if let (Value::Bool(a), Value::Bool(b)) = (lhs, rhs) {
@@ -2098,6 +2321,13 @@ impl DagArena {
         }
         if let (Value::Str(a), Value::Str(b)) = (lhs, rhs) {
             return Ok(Value::Bool(a != b));
+        }
+        if let (Value::List(la), Value::List(lb)) = (lhs, rhs) {
+            if self.list_buffer(la).len() != self.list_buffer(lb).len()
+                || (self.value_bloom(lhs) == 0 && self.value_bloom(rhs) == 0)
+            {
+                return Ok(Value::Bool(true));
+            }
         }
         let (a, b) = if self.total_cmp(lhs, rhs) == Ordering::Greater {
             (rhs, lhs)
@@ -2143,7 +2373,7 @@ impl DagArena {
         if lhs.is_number() && rhs.is_number() {
             return self.numeric_cmp(lhs, rhs) == Some(Ordering::Equal);
         }
-        lhs == rhs
+        self.logical_eq(lhs, rhs)
     }
 
     fn concrete_ord_cmp(
@@ -2314,8 +2544,18 @@ impl DagArena {
                 self.ln(x)
             }
             HeadId::INDEX => {
-                let (target, idx) = Self::pop_2("Index", args)?;
-                self.index(target, idx)
+                if args.len() < 2 {
+                    return Err(EvalError::ArityError {
+                        head: "Index",
+                        expected: 2,
+                        found: args.len(),
+                    });
+                }
+                if args.len() == 2 {
+                    self.index(args[0], args[1])
+                } else {
+                    self.index_multi(args[0], &args[1..])
+                }
             }
             HeadId::LIST => Ok(self.make_list(args)),
             _ => self.intern_raw(head, args).map(Value::Expr),
@@ -2342,11 +2582,11 @@ impl DagArena {
 
     // --- Low-Level Hash-Consing Interner ---
 
-    fn intern_raw(&mut self, head: HeadId, args: Vec<Value>) -> Result<ExprId, EvalError> {
+    pub(crate) fn intern_raw(&mut self, head: HeadId, args: Vec<Value>) -> Result<ExprId, EvalError> {
         self.intern_raw_with_kwargs(head, args, Vec::new())
     }
 
-    fn intern_raw_with_kwargs(
+    pub(crate) fn intern_raw_with_kwargs(
         &mut self,
         head: HeadId,
         args: Vec<Value>,
@@ -2385,12 +2625,18 @@ impl DagArena {
         let mut sym_bloom = 0u64;
         let mut max_child_depth = 0u16;
         let mut size = 1u32;
+        let mut has_list = false;
 
         for &arg in &key.args {
             let (b, d, s) = self.value_metadata(arg);
             sym_bloom |= b;
             max_child_depth = max_child_depth.max(d);
             size = size.saturating_add(s);
+            if matches!(arg, Value::List(_))
+                || matches!(arg, Value::Expr(cid) if self.node(cid).has_list)
+            {
+                has_list = true;
+            }
             self.args_pool.push(arg);
         }
 
@@ -2399,6 +2645,11 @@ impl DagArena {
             sym_bloom |= b;
             max_child_depth = max_child_depth.max(d);
             size = size.saturating_add(s);
+            if matches!(kv, Value::List(_))
+                || matches!(kv, Value::Expr(cid) if self.node(cid).has_list)
+            {
+                has_list = true;
+            }
             self.kwargs_pool.push((kid, kv));
         }
 
@@ -2417,6 +2668,7 @@ impl DagArena {
             },
             depth: max_child_depth.saturating_add(1),
             size,
+            has_list,
             sym_bloom,
         });
         self.intern.insert(key, id);
@@ -2464,19 +2716,34 @@ impl DagArena {
                     let buf = &self.lists[lid.0 as usize].buffer;
                     if !expanded {
                         stack.push((val, true));
-                        for idx0 in (0..buf.len()).rev() {
-                            let elem = buf.get_0based_unchecked(idx0);
-                            if matches!(elem, Value::Expr(_) | Value::List(_)) {
-                                stack.push((elem, false));
+                        match buf {
+                            ListBuffer::Generic(sb) => {
+                                for &elem in sb.as_slice().iter().rev() {
+                                    if matches!(elem, Value::Expr(_) | Value::List(_)) {
+                                        stack.push((elem, false));
+                                    }
+                                }
                             }
+                            ListBuffer::TensorGeneric(tb) => {
+                                let mut leaves = Vec::new();
+                                tb.for_each_logical(|&elem| {
+                                    if matches!(elem, Value::Expr(_) | Value::List(_)) {
+                                        leaves.push(elem);
+                                    }
+                                });
+                                for elem in leaves.into_iter().rev() {
+                                    stack.push((elem, false));
+                                }
+                            }
+                            _ => {}
                         }
                     } else {
-                        let mut items = Vec::with_capacity(buf.len());
-                        for idx0 in 0..buf.len() {
-                            let elem = buf.get_0based_unchecked(idx0);
-                            items.push(self.lookup_formatted(elem, &expr_memo, &list_memo));
-                        }
-                        list_memo.insert(lid, format!("[{}]", items.join(", ")));
+                        let formatted = self.format_logical_list(
+                            LogicalVal::Val(val),
+                            &expr_memo,
+                            &list_memo,
+                        );
+                        list_memo.insert(lid, formatted);
                     }
                 }
                 _ => {}
@@ -2510,6 +2777,28 @@ impl DagArena {
             Value::Rule(rid) => format!("<rule:{}>", self.rule_name(rid)),
             Value::Expr(_) | Value::List(_) => unreachable!(),
         }
+    }
+
+    fn format_logical_list(
+        &self,
+        lv: LogicalVal<'_>,
+        expr_memo: &HashMap<ExprId, String>,
+        list_memo: &HashMap<ListId, String>,
+    ) -> String {
+        let len = self.logical_list_len(lv);
+        let mut items = Vec::with_capacity(len);
+        for idx0 in 0..len {
+            let child = self.logical_list_child(lv, idx0);
+            match child {
+                LogicalVal::Val(v) => {
+                    items.push(self.lookup_formatted(v, expr_memo, list_memo));
+                }
+                sub @ LogicalVal::TensorSubView { .. } => {
+                    items.push(self.format_logical_list(sub, expr_memo, list_memo));
+                }
+            }
+        }
+        format!("[{}]", items.join(", "))
     }
 
     #[inline]
@@ -2586,10 +2875,14 @@ impl DagArena {
                 format!("{b_str}^{e_str}")
             }
             HeadId::INDEX if kwargs.is_empty() => {
+                let idx_strs: Vec<String> = args[1..]
+                    .iter()
+                    .map(|&a| self.lookup_formatted(a, expr_memo, list_memo))
+                    .collect();
                 format!(
                     "{}[{}]",
                     self.lookup_formatted(args[0], expr_memo, list_memo),
-                    self.lookup_formatted(args[1], expr_memo, list_memo)
+                    idx_strs.join(", ")
                 )
             }
             head => {
@@ -2842,10 +3135,21 @@ mod tests {
 
         assert_eq!(arena.index(list, Value::int(1)).unwrap(), Value::int(10));
         assert_eq!(arena.index(list, Value::int(3)).unwrap(), Value::int(30));
-        assert_eq!(
-            arena.list_slice_1based(lid, 2, 3).unwrap(),
-            arena.make_list(vec![Value::int(20), Value::int(30)])
-        );
+        let sliced = arena.list_slice_1based(lid, 2, 3).unwrap();
+        let expected_slice = arena.make_list(vec![Value::int(20), Value::int(30)]);
+        assert!(arena.structural_eq(sliced, expected_slice));
+        // Verify zero-copy `SliceBuf` shares parent `Arc` with `offset == 1`!
+        let Value::List(slid) = sliced else {
+            panic!("expected List");
+        };
+        let (ListBuffer::DenseInt(parent_sb), ListBuffer::DenseInt(child_sb)) =
+            (arena.list_buffer(lid), arena.list_buffer(slid))
+        else {
+            panic!("expected DenseInt");
+        };
+        assert!(Arc::ptr_eq(&parent_sb.data, &child_sb.data));
+        assert_eq!(child_sb.offset, 1);
+        assert_eq!(child_sb.len, 2);
 
         let promoted = arena.list_push(lid, i);
         let Value::List(plid) = promoted else {
