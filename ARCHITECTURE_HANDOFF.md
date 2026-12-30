@@ -7,8 +7,9 @@
 * **Stage 1** (`DagArena`, Exact Numeric Tower & AC Canonicalizer — `src/lib.rs`): **Complete.**
 * **Stage 2** (Unified `Value::Rule`, `ListBuffer::RuleSet`, Named Args, Auto-Hoisted AC Matcher & Bounded Rewriter — `src/pattern.rs`, `src/matcher.rs`, `src/rewrite.rs`): **Complete.**
 * **Stage 2.5** (Windowed `SliceBuf`, Packed Strided `StridedBuf` Tensors, Eager Generators & v0.4 Runtime Foundations — `src/tensor.rs`, `src/builtin.rs`): **Complete.**
-* **Stage 3** (Lexer with `2x` Juxtaposition, EBNF v0.4 Pratt Parser, Lexical Scope/`^pin` Resolver, `PatternShadowsSymbol` Diagnostics & Hygienic `_` Desugaring — `src/lexer.rs`, `src/ast.rs`, `src/parser.rs`, `src/resolve.rs`): **Complete** (zero external dependencies; 29/29 unit & acceptance tests and `clippy -D warnings` passing in `< 1s`).
-* **Stage 4 (Next — v0.4 Evaluator):** AST/HIR Evaluator wired to `DagArena`, lexical closures/upvalues, `{ ... }` blocks, `|` pipes, `index_with_end`, and `piecewise([...])`.
+* **Stage 3** (Lexer with `2x` Juxtaposition, EBNF v0.4 Pratt Parser, Lexical Scope/`^pin` Resolver, `PatternShadowsSymbol` Diagnostics & Hygienic `_` Desugaring — `src/lexer.rs`, `src/ast.rs`, `src/parser.rs`, `src/resolve.rs`): **Complete.**
+* **Stage 4** (AST/HIR Evaluator, Lexical Closures, First-Class Builtins, `piecewise` & Zero-Copy `index_with_end` Slicing — `src/eval.rs`): **Complete** (zero external dependencies; 33/33 unit & acceptance tests and `clippy -D warnings` passing in `< 1s`).
+* **Stage 5 (Next):** CLI, REPL, LSP Diagnostics & External Math Backends (`BigInt` / `malachite`, `egg`, `faer`).
 
 ---
 
@@ -167,7 +168,7 @@ Implemented in `src/rewrite.rs`:
    * Parses EBNF v0.4 (`SPEC.md` §8): strict unary `|`, binary `a..b` below `+`/`-`, contextual `end` in `[...]`, `..rest` in patterns, and `_` in call args vs. patterns (`src/lexer.rs`, `src/ast.rs`, `src/parser.rs`).
    * Desugars valid call-arg `_` left-to-right into hygienic synthetic `=>` parameters; rejects nested or misplaced `_` at compile time (`pairs | map(_, _[1]^2)`) (`src/resolve.rs`).
    * Enforces strict lexical scoping, resolves `^pin` slots and pattern heads, and emits `PatternShadowsSymbol` warnings.
-5. **Stage 4 — AST Evaluator, First-Class Builtin Callables & Zero-Copy Slice Dispatch (NEXT):**
-   * Connect AST evaluation to `DagArena`, `call_callable`, lexical closures/upvalues, `{ ... }` blocks, `|` pipes, and `piecewise([...])`.
-   * Expose unary intrinsics (`sin`, `exp`, `cos`, `ln`, etc.) and stdlib generators/combinators (`range(start, stop, step: ...)`, `tabulate`, `map`, `subst`, `diff`, etc.) as callables; lower `xs[a..b]` + `end` directly to `list_slice_1based_zero_copy` / `slice_nd`.
-6. **Stage 5 — CLI, REPL, LSP Diagnostics & External Math Backends (`BigInt` / `malachite`, `egg`, `faer`).**
+5. **Stage 4 — AST Evaluator, First-Class Builtin Callables & Zero-Copy Slice Dispatch (DONE):**
+   * Connects HIR/AST evaluation (`src/eval.rs`) to `DagArena`, `call_callable`, lexical closures/upvalues, dependent parameter defaults, `{ ... }` blocks, `|` pipes, and lazy/symbolic `piecewise([...])`.
+   * Exposes unary intrinsics (`sin`, `exp`, `cos`, `ln`, `abs`, `sqrt`, `eval_f64`), predicates (`is_sym`, `free_of`, ...), user `sym` constructors, and stdlib generators/combinators (`range(start, stop, step: ...)`, `tabulate`, `map`, `subst`, ...) as first-class callables; lowers `xs[a..b]` + `end` directly to `list_slice_1based_zero_copy` / `slice_nd`.
+6. **Stage 5 — CLI, REPL, LSP Diagnostics & External Math Backends (`BigInt` / `malachite`, `egg`, `faer`) (NEXT).**

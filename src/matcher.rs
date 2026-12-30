@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use crate::builtin::call_builtin_impl;
 use crate::pattern::{
-    BoundVars, CmpOp, CustomGuardFn, Guard, Param, Pat, PatternCompileError, Rhs, Rule, RuleLhs,
-    Slot, MAX_SLOTS,
+    BoundVars, CmpOp, CustomGuardFn, EvalGuardFn, EvalRhs, Guard, Param, Pat, PatternCompileError,
+    Rhs, Rule, RuleLhs, Slot, MAX_SLOTS,
 };
 use crate::{DagArena, EvalError, FnSlotId, HeadId, KeyId, RuleId, Value};
 
@@ -145,6 +145,7 @@ pub(crate) enum CompiledRhs {
         kwargs: Vec<(KeyId, CompiledRhs)>,
     },
     List(Vec<CompiledRhs>),
+    Eval(EvalRhs),
 }
 
 impl CompiledRhs {
@@ -195,6 +196,7 @@ impl CompiledRhs {
                 }
                 Ok(arena.make_list(vals))
             }
+            Self::Eval(f) => (f.0)(arena, slots),
         }
     }
 
@@ -203,39 +205,46 @@ impl CompiledRhs {
             Self::Lit(v) => Some(*v),
             Self::Slot(s) => slots[*s as usize],
             Self::FnRef(fn_slot) => arena.resolve_fn_slot(*fn_slot).ok(),
-            Self::App { .. } | Self::Call { .. } | Self::List(_) => None,
+            Self::App { .. } | Self::Call { .. } | Self::List(_) | Self::Eval(_) => None,
         }
     }
 
-    fn required_slots_mask(&self) -> u32 {
+    fn required_slots_mask(&self) -> Option<u32> {
         match self {
-            Self::Lit(_) | Self::FnRef(_) => 0,
-            Self::Slot(s) => 1u32 << (*s as u32),
+            Self::Lit(_) | Self::FnRef(_) => Some(0),
+            Self::Slot(s) => Some(1u32 << (*s as u32)),
             Self::App { args, kwargs, .. } => {
                 let mut m = 0u32;
                 for a in args {
-                    m |= a.required_slots_mask();
+                    m |= a.required_slots_mask()?;
                 }
                 for (_, kr) in kwargs {
-                    m |= kr.required_slots_mask();
+                    m |= kr.required_slots_mask()?;
                 }
-                m
+                Some(m)
             }
             Self::Call {
                 target,
                 args,
                 kwargs,
             } => {
-                let mut m = target.required_slots_mask();
+                let mut m = target.required_slots_mask()?;
                 for a in args {
-                    m |= a.required_slots_mask();
+                    m |= a.required_slots_mask()?;
                 }
                 for (_, kr) in kwargs {
-                    m |= kr.required_slots_mask();
+                    m |= kr.required_slots_mask()?;
                 }
-                m
+                Some(m)
             }
-            Self::List(items) => items.iter().fold(0u32, |acc, x| acc | x.required_slots_mask()),
+            Self::List(items) => {
+                let mut m = 0u32;
+                for x in items {
+                    m |= x.required_slots_mask()?;
+                }
+                Some(m)
+            }
+            Self::Eval(_) => None,
         }
     }
 }
@@ -264,6 +273,10 @@ pub(crate) enum CompiledGuard {
         rhs: CompiledRhs,
     },
     Custom(CustomGuardFn),
+    Eval {
+        mask: Option<u32>,
+        pred: EvalGuardFn,
+    },
 }
 
 impl CompiledGuard {
@@ -284,7 +297,7 @@ impl CompiledGuard {
         match self {
             Self::Always => Some(0),
             Self::Contains { expr, sym, .. } => {
-                Some(expr.required_slots_mask() | sym.required_slots_mask())
+                Some(expr.required_slots_mask()? | sym.required_slots_mask()?)
             }
             Self::Not(g) => g.required_slots_mask(),
             Self::And(a, b) | Self::Or(a, b) => {
@@ -298,9 +311,10 @@ impl CompiledGuard {
             | Self::IsPositive(s)
             | Self::IsReal(s) => Some(1u32 << (*s as u32)),
             Self::Cmp { lhs, rhs, .. } => {
-                Some(lhs.required_slots_mask() | rhs.required_slots_mask())
+                Some(lhs.required_slots_mask()? | rhs.required_slots_mask()?)
             }
             Self::Custom(_) => None,
+            Self::Eval { mask, .. } => *mask,
         }
     }
 
@@ -375,6 +389,7 @@ impl CompiledGuard {
                 let view = BoundVars::new(slots, slot_names);
                 Ok(pred(arena, &view))
             }
+            Self::Eval { pred, .. } => pred(arena, slots),
         }
     }
 }
@@ -394,6 +409,7 @@ pub(crate) enum RootKey {
 pub(crate) struct CompiledParam {
     pub kw_name: Option<KeyId>,
     pub default: Option<CompiledRhs>,
+    pub var_slot: Option<Slot>,
 }
 
 #[derive(Clone, Debug)]
@@ -1019,6 +1035,7 @@ impl<'a> RuleCompiler<'a> {
                 }
                 Ok(CompiledRhs::List(compiled))
             }
+            Rhs::Eval(f) => Ok(CompiledRhs::Eval(f.clone())),
         }
     }
 
@@ -1076,6 +1093,13 @@ impl<'a> RuleCompiler<'a> {
                 rhs: self.compile_guard_rhs(rhs)?,
             }),
             Guard::Custom(f) => Ok(CompiledGuard::Custom(f.clone())),
+            Guard::Eval {
+                required_slots_mask,
+                pred,
+            } => Ok(CompiledGuard::Eval {
+                mask: *required_slots_mask,
+                pred: pred.clone(),
+            }),
         }
     }
 
@@ -1251,9 +1275,14 @@ impl CompiledRule {
                     for name in sub_collector.slot_names.keys() {
                         prefix_slots.insert(compiler.slot_names[name]);
                     }
+                    let var_slot = match &p.pat {
+                        Pat::Var(name) => Some(compiler.slot_names[name]),
+                        _ => None,
+                    };
                     compiled_params.push(CompiledParam {
                         kw_name: p.kw_name,
                         default: def,
+                        var_slot,
                     });
                 }
 
@@ -1306,11 +1335,18 @@ impl CompiledRule {
                     self.run_vm(arena, &[target], Some(&args))
                 } else {
                     let mut resolved = Vec::with_capacity(params.len());
+                    let mut def_slots = [None; MAX_SLOTS];
                     resolved.push(target);
-                    let empty_slots = [None; MAX_SLOTS];
+                    if let Some(s0) = params[0].var_slot {
+                        def_slots[s0 as usize] = Some(target);
+                    }
                     for p in &params[1..] {
                         let def = p.default.as_ref().expect("min_pos <= 1");
-                        resolved.push(def.eval(arena, &empty_slots)?);
+                        let v = def.eval(arena, &def_slots)?;
+                        if let Some(s) = p.var_slot {
+                            def_slots[s as usize] = Some(v);
+                        }
+                        resolved.push(v);
                     }
                     self.run_vm(arena, &[target], Some(&resolved))
                 }
@@ -1365,20 +1401,31 @@ impl CompiledRule {
                 }
 
                 let mut resolved = Vec::with_capacity(params.len());
-                resolved.extend_from_slice(pos_args);
-                let empty_slots = [None; MAX_SLOTS];
-                for p in &params[k..] {
-                    if let Some(kid) = p.kw_name {
-                        if let Some(&(_, val)) = kw_args.iter().find(|&&(k_in, _)| k_in == kid) {
-                            resolved.push(val);
-                            continue;
-                        }
+                let mut def_slots = [None; MAX_SLOTS];
+                for (idx, &v) in pos_args.iter().enumerate() {
+                    if let Some(s) = params[idx].var_slot {
+                        def_slots[s as usize] = Some(v);
                     }
-                    if let Some(def) = &p.default {
-                        resolved.push(def.eval(arena, &empty_slots)?);
+                    resolved.push(v);
+                }
+                for p in &params[k..] {
+                    let v = if let Some(kid) = p.kw_name {
+                        if let Some(&(_, val)) = kw_args.iter().find(|&&(k_in, _)| k_in == kid) {
+                            val
+                        } else if let Some(def) = &p.default {
+                            def.eval(arena, &def_slots)?
+                        } else {
+                            return Ok((None, 0));
+                        }
+                    } else if let Some(def) = &p.default {
+                        def.eval(arena, &def_slots)?
                     } else {
                         return Ok((None, 0));
+                    };
+                    if let Some(s) = p.var_slot {
+                        def_slots[s as usize] = Some(v);
                     }
+                    resolved.push(v);
                 }
 
                 let dummy = resolved.first().copied().unwrap_or(Value::Int(0));
@@ -2573,6 +2620,11 @@ pub(crate) fn call_callable_impl(
             })
         }
         Value::Builtin(bid) => call_builtin_impl(arena, bid, pos_args, kw_args),
+        Value::Sym(sym_id) => {
+            let hname = arena.sym_meta(sym_id).name.clone();
+            let hid = arena.intern_head(&hname);
+            arena.app_with_kwargs(hid, pos_args.to_vec(), kw_args.to_vec())
+        }
         _ => Err(EvalError::NotCallable),
     }
 }

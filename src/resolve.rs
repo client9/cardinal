@@ -50,24 +50,10 @@ pub enum LocalKind {
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum PreludeId {
     Builtin(BuiltinId),
-    Piecewise,
-    Abs,
-    Sqrt,
     Pi,
-    EvalF64,
     IndexHead,
     ListHead,
     RangeHead,
-    IsNumber,
-    IsIntLit,
-    IsExactInt,
-    IsRational,
-    IsFloat,
-    IsSym,
-    IsPositive,
-    IsReal,
-    Contains,
-    FreeOf,
 }
 
 impl PreludeId {
@@ -76,24 +62,10 @@ impl PreludeId {
             return Some(Self::Builtin(bid));
         }
         match name {
-            "piecewise" => Some(Self::Piecewise),
-            "abs" => Some(Self::Abs),
-            "sqrt" => Some(Self::Sqrt),
             "pi" => Some(Self::Pi),
-            "eval_f64" => Some(Self::EvalF64),
             "Index" => Some(Self::IndexHead),
             "List" => Some(Self::ListHead),
             "Range" => Some(Self::RangeHead),
-            "is_number" => Some(Self::IsNumber),
-            "is_int_lit" => Some(Self::IsIntLit),
-            "is_exact_int" => Some(Self::IsExactInt),
-            "is_rational" => Some(Self::IsRational),
-            "is_float" => Some(Self::IsFloat),
-            "is_sym" => Some(Self::IsSym),
-            "is_positive" => Some(Self::IsPositive),
-            "is_real" => Some(Self::IsReal),
-            "contains" => Some(Self::Contains),
-            "free_of" => Some(Self::FreeOf),
             _ => None,
         }
     }
@@ -101,37 +73,22 @@ impl PreludeId {
     pub fn name(self) -> &'static str {
         match self {
             Self::Builtin(b) => b.name(),
-            Self::Piecewise => "piecewise",
-            Self::Abs => "abs",
-            Self::Sqrt => "sqrt",
             Self::Pi => "pi",
-            Self::EvalF64 => "eval_f64",
             Self::IndexHead => "Index",
             Self::ListHead => "List",
             Self::RangeHead => "Range",
-            Self::IsNumber => "is_number",
-            Self::IsIntLit => "is_int_lit",
-            Self::IsExactInt => "is_exact_int",
-            Self::IsRational => "is_rational",
-            Self::IsFloat => "is_float",
-            Self::IsSym => "is_sym",
-            Self::IsPositive => "is_positive",
-            Self::IsReal => "is_real",
-            Self::Contains => "contains",
-            Self::FreeOf => "free_of",
         }
     }
 
     /// Returns the symbolic pattern head representation if this prelude item is a valid pattern head.
     pub fn pattern_head(self) -> Option<ResolvedPatHead> {
         match self {
+            Self::Builtin(BuiltinId::SQRT) => Some(ResolvedPatHead::NamedIntrinsic("sqrt")),
             Self::Builtin(bid) => bid.head_id().map(ResolvedPatHead::Builtin),
             Self::IndexHead => Some(ResolvedPatHead::Builtin(HeadId::INDEX)),
             Self::ListHead => Some(ResolvedPatHead::Builtin(HeadId::LIST)),
             Self::RangeHead => Some(ResolvedPatHead::Builtin(HeadId::RANGE)),
-            Self::Abs => Some(ResolvedPatHead::NamedIntrinsic("abs")),
-            Self::Sqrt => Some(ResolvedPatHead::NamedIntrinsic("sqrt")),
-            _ => None,
+            Self::Pi => None,
         }
     }
 }
@@ -267,6 +224,7 @@ pub enum ResolvedExprKind {
         else_expr: Box<ResolvedExpr>,
     },
     Block(ResolvedBlock),
+    Piecewise(Vec<(ResolvedExpr, ResolvedExpr)>),
     Rule(Box<ResolvedRule>),
 }
 
@@ -744,6 +702,19 @@ impl Resolver {
             ExprKind::Block(block) => {
                 let rb = self.resolve_block(block)?;
                 Ok(ResolvedExpr::new(ResolvedExprKind::Block(rb), span))
+            }
+            ExprKind::Piecewise(arms) => {
+                let mut r_arms = Vec::with_capacity(arms.len());
+                for (cond, val) in arms {
+                    let clean_cond = strip_pins_in_piecewise_guard(cond);
+                    let r_cond = self.resolve_expr_inner(&clean_cond)?;
+                    let r_val = self.resolve_expr_inner(val)?;
+                    r_arms.push((r_cond, r_val));
+                }
+                Ok(ResolvedExpr::new(
+                    ResolvedExprKind::Piecewise(r_arms),
+                    span,
+                ))
             }
             ExprKind::Rule { lhs, body, guard } => {
                 let rule = self.resolve_rule(
@@ -1240,6 +1211,43 @@ fn parse_domain(name: &str, span: Span) -> Result<Domain, CompileError> {
     }
 }
 
+/// Allows optional `^x` pins inside `piecewise([ Ge(^x, 0) => x, ... ])` to resolve identically to `Ge(x, 0)`.
+fn strip_pins_in_piecewise_guard(expr: &Expr) -> Expr {
+    let kind = match &expr.kind {
+        ExprKind::Pin(ident) => ExprKind::Ident(ident.name.clone()),
+        ExprKind::Group(inner) => ExprKind::Group(Box::new(strip_pins_in_piecewise_guard(inner))),
+        ExprKind::Unary { op, expr: inner } => ExprKind::Unary {
+            op: *op,
+            expr: Box::new(strip_pins_in_piecewise_guard(inner)),
+        },
+        ExprKind::Binary { op, lhs, rhs } => ExprKind::Binary {
+            op: *op,
+            lhs: Box::new(strip_pins_in_piecewise_guard(lhs)),
+            rhs: Box::new(strip_pins_in_piecewise_guard(rhs)),
+        },
+        ExprKind::Call { callee, args } => ExprKind::Call {
+            callee: Box::new(strip_pins_in_piecewise_guard(callee)),
+            args: args
+                .iter()
+                .map(|a| CallArg {
+                    name: a.name.clone(),
+                    value: strip_pins_in_piecewise_guard(&a.value),
+                    span: a.span,
+                })
+                .collect(),
+        },
+        ExprKind::Index { target, args } => ExprKind::Index {
+            target: Box::new(strip_pins_in_piecewise_guard(target)),
+            args: args.iter().map(strip_pins_in_piecewise_guard).collect(),
+        },
+        ExprKind::List(items) => {
+            ExprKind::List(items.iter().map(strip_pins_in_piecewise_guard).collect())
+        }
+        other => other.clone(),
+    };
+    Expr::new(kind, expr.span)
+}
+
 /// Scans `expr` for any expression-position `_` placeholder (ignoring `PatAstKind::Any` on `=>` LHS).
 fn find_first_expr_placeholder(expr: &Expr) -> Option<Span> {
     match &expr.kind {
@@ -1276,6 +1284,9 @@ fn find_first_expr_placeholder(expr: &Expr) -> Option<Span> {
                 None => None,
             }),
         ExprKind::Block(b) => find_first_block_placeholder(b),
+        ExprKind::Piecewise(arms) => arms.iter().find_map(|(c, v)| {
+            find_first_expr_placeholder(c).or_else(|| find_first_expr_placeholder(v))
+        }),
         ExprKind::Rule { lhs, body, guard } => {
             let lhs_ph = match lhs {
                 RuleLhsAst::Unary(_) => None,
@@ -1876,8 +1887,8 @@ mod tests {
               (u^n, v)    => n * u^(n - 1) * diff(u, v)      where is_sym(v) && is_int_lit(n),
             ]
             let abs_x = piecewise([
-              Ge(^x, 0) => x,
-              true      => -x,
+              Ge(x, 0) => x,
+              true     => -x,
             ])
         ";
         let showcase_out = compile_module(spec_showcase).expect("SPEC.md showcase compiles cleanly");

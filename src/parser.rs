@@ -752,6 +752,17 @@ impl Parser {
     }
 
     fn parse_call_suffix(&mut self, callee: Expr) -> Result<Expr, CompileError> {
+        // Check for inline `piecewise([ guard_1 => val_1, ... ])` (`SPEC.md` §6) so branch guards
+        // parse as full expressions (including `<`, `==`, `&&`, `Ge(x, 0)`) in enclosing scope!
+        if matches!(&callee.kind, ExprKind::Ident(name) if name == "piecewise")
+            && self.peek().kind == TokenKind::LParen
+            && self.peek_at(1).kind == TokenKind::LBracket
+        {
+            if let Some(pw_expr) = self.try_parse_piecewise_call(&callee)? {
+                return Ok(pw_expr);
+            }
+        }
+
         let _open = self.expect_kind(&TokenKind::LParen, "`(`")?;
         self.with_bracket(|p| {
             let mut args = Vec::new();
@@ -807,6 +818,67 @@ impl Parser {
                 span,
             ))
         })
+    }
+
+    fn try_parse_piecewise_call(&mut self, callee: &Expr) -> Result<Option<Expr>, CompileError> {
+        let saved_pos = self.pos;
+        let saved_depth = self.bracket_depth;
+
+        self.advance(); // '('
+        self.advance(); // '['
+        self.bracket_depth += 2;
+
+        // Empty `piecewise([])` -> let runtime report empty piecewise domain error via Piecewise([])
+        if self.at(&TokenKind::RBracket) && self.peek_at(1).kind == TokenKind::RParen {
+            self.advance(); // ']'
+            let close = self.advance(); // ')'
+            self.bracket_depth = saved_depth;
+            return Ok(Some(Expr::new(
+                ExprKind::Piecewise(Vec::new()),
+                callee.span.merge(close.span),
+            )));
+        }
+
+        // Probe first element: if it isn't `cond => val`, rewind and parse as normal `Call` (e.g. `piecewise([[c, v]])`).
+        let first_cond = match self.parse_expr_bp(BP_PIPE) {
+            Ok(e) => e,
+            Err(_) => {
+                self.pos = saved_pos;
+                self.bracket_depth = saved_depth;
+                return Ok(None);
+            }
+        };
+        if self.eat(&TokenKind::FatArrow).is_none() {
+            self.pos = saved_pos;
+            self.bracket_depth = saved_depth;
+            return Ok(None);
+        }
+
+        // Committed to `piecewise([ guard => val, ... ])` syntax!
+        let res = (|| {
+            let first_val = self.parse_expr_bp(BP_NONE)?;
+            let mut arms = vec![(first_cond, first_val)];
+
+            while self.eat(&TokenKind::Comma).is_some() {
+                if self.at(&TokenKind::RBracket) {
+                    break;
+                }
+                let cond = self.parse_expr_bp(BP_PIPE)?;
+                self.expect_kind(&TokenKind::FatArrow, "`=>` in `piecewise` branch")?;
+                let val = self.parse_expr_bp(BP_NONE)?;
+                arms.push((cond, val));
+            }
+
+            self.expect_kind(&TokenKind::RBracket, "`]` closing `piecewise` branch list")?;
+            let close = self.expect_kind(&TokenKind::RParen, "`)` closing `piecewise(...)`")?;
+            Ok(Some(Expr::new(
+                ExprKind::Piecewise(arms),
+                callee.span.merge(close.span),
+            )))
+        })();
+
+        self.bracket_depth = saved_depth;
+        res
     }
 
     fn parse_index_suffix(&mut self, target: Expr) -> Result<Expr, CompileError> {
@@ -1147,7 +1219,10 @@ fn expr_to_pat(expr: Expr) -> Result<PatAst, CompileError> {
             reason: "field access `.field` cannot appear in a pattern",
             span,
         }),
-        ExprKind::If { .. } | ExprKind::Block(_) | ExprKind::Rule { .. } => {
+        ExprKind::If { .. }
+        | ExprKind::Block(_)
+        | ExprKind::Piecewise(_)
+        | ExprKind::Rule { .. } => {
             Err(CompileError::InvalidPattern {
                 reason: "control-flow, block, or nested `=>` expressions cannot appear in a pattern",
                 span,

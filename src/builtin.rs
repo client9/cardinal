@@ -37,6 +37,8 @@ impl BuiltinId {
     pub const EXP: Self = Self(15);
     pub const LN: Self = Self(16);
     pub const CHOP: Self = Self(17);
+    pub const ABS: Self = Self(18);
+    pub const SQRT: Self = Self(19);
 
     // --- List / Tensor Generators & Shape Builders ---
     pub const RANGE: Self = Self(20);
@@ -91,6 +93,20 @@ impl BuiltinId {
     pub const REWRITE_TOP_DOWN: Self = Self(84);
     pub const REWRITE_FIXPOINT: Self = Self(85);
 
+    // --- Branching, Float Evaluation & Domain/Type Predicates ---
+    pub const PIECEWISE: Self = Self(90);
+    pub const EVAL_F64: Self = Self(91);
+    pub const IS_NUMBER: Self = Self(92);
+    pub const IS_INT_LIT: Self = Self(93);
+    pub const IS_EXACT_INT: Self = Self(94);
+    pub const IS_RATIONAL: Self = Self(95);
+    pub const IS_FLOAT: Self = Self(96);
+    pub const IS_SYM: Self = Self(97);
+    pub const IS_POSITIVE: Self = Self(98);
+    pub const IS_REAL: Self = Self(99);
+    pub const CONTAINS: Self = Self(100);
+    pub const FREE_OF: Self = Self(101);
+
     /// All standard library builtins registered in Cardinal's default lexical prelude.
     pub const ALL: &'static [Self] = &[
         Self::ADD,
@@ -110,6 +126,8 @@ impl BuiltinId {
         Self::EXP,
         Self::LN,
         Self::CHOP,
+        Self::ABS,
+        Self::SQRT,
         Self::RANGE,
         Self::LINSPACE,
         Self::LOGSPACE,
@@ -155,6 +173,18 @@ impl BuiltinId {
         Self::REWRITE_BOTTOM_UP,
         Self::REWRITE_TOP_DOWN,
         Self::REWRITE_FIXPOINT,
+        Self::PIECEWISE,
+        Self::EVAL_F64,
+        Self::IS_NUMBER,
+        Self::IS_INT_LIT,
+        Self::IS_EXACT_INT,
+        Self::IS_RATIONAL,
+        Self::IS_FLOAT,
+        Self::IS_SYM,
+        Self::IS_POSITIVE,
+        Self::IS_REAL,
+        Self::CONTAINS,
+        Self::FREE_OF,
     ];
 
     /// Canonical surface identifier of this builtin.
@@ -177,6 +207,8 @@ impl BuiltinId {
             Self::EXP => "exp",
             Self::LN => "ln",
             Self::CHOP => "chop",
+            Self::ABS => "abs",
+            Self::SQRT => "sqrt",
             Self::RANGE => "range",
             Self::LINSPACE => "linspace",
             Self::LOGSPACE => "logspace",
@@ -222,6 +254,18 @@ impl BuiltinId {
             Self::REWRITE_BOTTOM_UP => "rewrite_bottom_up",
             Self::REWRITE_TOP_DOWN => "rewrite_top_down",
             Self::REWRITE_FIXPOINT => "rewrite_fixpoint",
+            Self::PIECEWISE => "piecewise",
+            Self::EVAL_F64 => "eval_f64",
+            Self::IS_NUMBER => "is_number",
+            Self::IS_INT_LIT => "is_int_lit",
+            Self::IS_EXACT_INT => "is_exact_int",
+            Self::IS_RATIONAL => "is_rational",
+            Self::IS_FLOAT => "is_float",
+            Self::IS_SYM => "is_sym",
+            Self::IS_POSITIVE => "is_positive",
+            Self::IS_REAL => "is_real",
+            Self::CONTAINS => "contains",
+            Self::FREE_OF => "free_of",
             _ => "<builtin>",
         }
     }
@@ -246,6 +290,8 @@ impl BuiltinId {
             "exp" => Some(Self::EXP),
             "ln" => Some(Self::LN),
             "chop" => Some(Self::CHOP),
+            "abs" => Some(Self::ABS),
+            "sqrt" => Some(Self::SQRT),
             "range" => Some(Self::RANGE),
             "linspace" => Some(Self::LINSPACE),
             "logspace" => Some(Self::LOGSPACE),
@@ -291,6 +337,18 @@ impl BuiltinId {
             "rewrite_bottom_up" => Some(Self::REWRITE_BOTTOM_UP),
             "rewrite_top_down" => Some(Self::REWRITE_TOP_DOWN),
             "rewrite_fixpoint" => Some(Self::REWRITE_FIXPOINT),
+            "piecewise" => Some(Self::PIECEWISE),
+            "eval_f64" => Some(Self::EVAL_F64),
+            "is_number" => Some(Self::IS_NUMBER),
+            "is_int_lit" => Some(Self::IS_INT_LIT),
+            "is_exact_int" => Some(Self::IS_EXACT_INT),
+            "is_rational" => Some(Self::IS_RATIONAL),
+            "is_float" => Some(Self::IS_FLOAT),
+            "is_sym" => Some(Self::IS_SYM),
+            "is_positive" => Some(Self::IS_POSITIVE),
+            "is_real" => Some(Self::IS_REAL),
+            "contains" => Some(Self::CONTAINS),
+            "free_of" => Some(Self::FREE_OF),
             _ => None,
         }
     }
@@ -311,7 +369,9 @@ impl BuiltinId {
             Self::COS => Some(HeadId::COS),
             Self::EXP => Some(HeadId::EXP),
             Self::LN => Some(HeadId::LN),
+            Self::ABS => Some(HeadId::ABS),
             Self::RANGE => Some(HeadId::RANGE),
+            Self::PIECEWISE => Some(HeadId::PIECEWISE),
             _ => None,
         }
     }
@@ -332,7 +392,9 @@ impl BuiltinId {
             HeadId::COS => Some(Self::COS),
             HeadId::EXP => Some(Self::EXP),
             HeadId::LN => Some(Self::LN),
+            HeadId::ABS => Some(Self::ABS),
             HeadId::RANGE => Some(Self::RANGE),
+            HeadId::PIECEWISE => Some(Self::PIECEWISE),
             _ => None,
         }
     }
@@ -487,6 +549,9 @@ fn resolve_or_intern_head_name(arena: &mut DagArena, name: &str) -> HeadId {
         "Index" => HeadId::INDEX,
         "List" => HeadId::LIST,
         "Range" => HeadId::RANGE,
+        "pi" => HeadId::PI,
+        "abs" => HeadId::ABS,
+        "piecewise" => HeadId::PIECEWISE,
         other => arena.intern_head(other),
     }
 }
@@ -640,6 +705,16 @@ pub(crate) fn call_builtin_impl(
             reject_all_kwargs(arena, kw_args)?;
             check_pos_arity(fname, pos_args, 1, Some(1))?;
             arena.ln(pos_args[0])
+        }
+        BuiltinId::ABS => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            arena.abs(pos_args[0])
+        }
+        BuiltinId::SQRT => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            arena.sqrt(pos_args[0])
         }
         BuiltinId::CHOP => {
             let tol_val = extract_single_opt_arg(arena, fname, pos_args, kw_args, 1, "tol")?;
@@ -969,6 +1044,91 @@ pub(crate) fn call_builtin_impl(
             check_pos_arity(fname, pos_args, 2, Some(2))?;
             let budget = parse_rewrite_budget(arena, kw_args)?;
             rewrite_top_down(arena, pos_args[0], pos_args[1], budget).map_err(map_rewrite_err)
+        }
+        BuiltinId::EVAL_F64 => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            arena.eval_f64(pos_args[0])
+        }
+        BuiltinId::PIECEWISE => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            let Value::List(lid) = pos_args[0] else {
+                return Err(EvalError::TypeError(
+                    "`piecewise` expects a list of `[guard, value]` pairs or `guard => value` branches",
+                ));
+            };
+            let elems = arena.list_children_values(lid);
+            let mut pairs = Vec::with_capacity(elems.len());
+            for elem in elems {
+                match elem {
+                    Value::List(plid) => {
+                        let pair_vals = arena.list_children_values(plid);
+                        if pair_vals.len() != 2 {
+                            return Err(EvalError::TypeError(
+                                "`piecewise` list entry must be a 2-element `[guard, value]` pair",
+                            ));
+                        }
+                        pairs.push((pair_vals[0], pair_vals[1]));
+                    }
+                    _ => {
+                        return Err(EvalError::TypeError(
+                            "`piecewise` dynamic list entry must be `[guard, value]`; use `piecewise([g1 => v1, ...])` for inline rules",
+                        ));
+                    }
+                }
+            }
+            arena.piecewise(pairs)
+        }
+        BuiltinId::IS_NUMBER => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            Ok(Value::Bool(pos_args[0].is_number()))
+        }
+        BuiltinId::IS_INT_LIT | BuiltinId::IS_EXACT_INT => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            Ok(Value::Bool(pos_args[0].is_exact_integer()))
+        }
+        BuiltinId::IS_RATIONAL => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            Ok(Value::Bool(pos_args[0].is_exact_number()))
+        }
+        BuiltinId::IS_FLOAT => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            Ok(Value::Bool(matches!(pos_args[0], Value::Float(_))))
+        }
+        BuiltinId::IS_SYM => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            Ok(Value::Bool(matches!(pos_args[0], Value::Sym(_))))
+        }
+        BuiltinId::IS_POSITIVE => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            Ok(Value::Bool(arena.is_known_positive(pos_args[0])))
+        }
+        BuiltinId::IS_REAL => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            Ok(Value::Bool(arena.is_known_real(pos_args[0])))
+        }
+        BuiltinId::CONTAINS | BuiltinId::FREE_OF => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 2, Some(2))?;
+            let Value::Sym(sid) = pos_args[1] else {
+                return Err(EvalError::TypeError(
+                    "`contains` / `free_of` second argument must evaluate to a symbol",
+                ));
+            };
+            let has = arena.contains_sym(pos_args[0], sid);
+            Ok(Value::Bool(if bid == BuiltinId::FREE_OF {
+                !has
+            } else {
+                has
+            }))
         }
         _ => Err(EvalError::NotCallable),
     }

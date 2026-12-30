@@ -5,7 +5,7 @@ use std::fmt;
 use std::ops::{Add, Div, Mul, Neg, Not, Sub};
 use std::sync::Arc;
 
-use crate::{DagArena, FnSlotId, HeadId, KeyId, Value};
+use crate::{DagArena, EvalError, FnSlotId, HeadId, KeyId, Value};
 
 /// Register slot index for pattern wildcard bindings (`0..MAX_SLOTS`).
 pub type Slot = u8;
@@ -376,6 +376,28 @@ impl RuleLhs {
 // 2. Right-Hand-Side Expression Template (`Rhs`)
 // ============================================================================
 
+/// Fallible closure evaluator for general Stage 4 rule bodies and parameter defaults.
+pub type EvalRhsFn = Arc<
+    dyn Fn(&mut DagArena, &[Option<Value>; MAX_SLOTS]) -> Result<Value, EvalError> + Send + Sync,
+>;
+
+#[derive(Clone)]
+pub struct EvalRhs(pub EvalRhsFn);
+
+impl PartialEq for EvalRhs {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for EvalRhs {}
+
+impl fmt::Debug for EvalRhs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Eval(<closure>)")
+    }
+}
+
 /// Declarative RHS expression template evaluated on rule match.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Rhs {
@@ -396,6 +418,8 @@ pub enum Rhs {
         kwargs: Vec<(KeyId, Rhs)>,
     },
     List(Vec<Rhs>),
+    /// General Stage 4 evaluated expression closure (`{ ... }` blocks, `if/else`, `end` slices, curried rules).
+    Eval(EvalRhs),
 }
 
 impl Rhs {
@@ -517,6 +541,16 @@ impl Rhs {
     pub fn list(items: Vec<Rhs>) -> Self {
         Self::List(items)
     }
+
+    pub fn eval_fn<F>(f: F) -> Self
+    where
+        F: Fn(&mut DagArena, &[Option<Value>; MAX_SLOTS]) -> Result<Value, EvalError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        Self::Eval(EvalRhs(Arc::new(f)))
+    }
 }
 
 impl Add for Rhs {
@@ -600,6 +634,11 @@ impl<'a> BoundVars<'a> {
 
 pub type CustomGuardFn = Arc<dyn Fn(&DagArena, &BoundVars<'_>) -> bool + Send + Sync>;
 
+/// Fallible closure predicate for general Stage 4 `where` expressions, carrying an optional slot bitmask for early hoisting.
+pub type EvalGuardFn = Arc<
+    dyn Fn(&mut DagArena, &[Option<Value>; MAX_SLOTS]) -> Result<bool, EvalError> + Send + Sync,
+>;
+
 /// Side-condition predicate (`where ...`) attached to a `=>` rule (`SPEC.md` §2.6, Architecture §5.3).
 #[derive(Clone)]
 pub enum Guard {
@@ -630,6 +669,10 @@ pub enum Guard {
         rhs: Rhs,
     },
     Custom(CustomGuardFn),
+    Eval {
+        required_slots_mask: Option<u32>,
+        pred: EvalGuardFn,
+    },
 }
 
 impl fmt::Debug for Guard {
@@ -663,6 +706,7 @@ impl fmt::Debug for Guard {
                 .field("rhs", rhs)
                 .finish(),
             Self::Custom(_) => write!(f, "Custom(<fn>)"),
+            Self::Eval { .. } => write!(f, "Eval(<closure>)"),
         }
     }
 }
@@ -732,6 +776,19 @@ impl Guard {
         F: Fn(&DagArena, &BoundVars<'_>) -> bool + Send + Sync + 'static,
     {
         Self::Custom(Arc::new(pred))
+    }
+
+    pub fn eval_fn<F>(required_slots_mask: Option<u32>, pred: F) -> Self
+    where
+        F: Fn(&mut DagArena, &[Option<Value>; MAX_SLOTS]) -> Result<bool, EvalError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        Self::Eval {
+            required_slots_mask,
+            pred: Arc::new(pred),
+        }
     }
 }
 

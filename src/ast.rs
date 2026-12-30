@@ -197,6 +197,8 @@ pub enum ExprKind {
         else_branch: Option<ElseBranch>,
     },
     Block(Block),
+    /// Inline `piecewise([ guard_1 => val_1, ... ])` expression (`SPEC.md` §6).
+    Piecewise(Vec<(Expr, Expr)>),
     Rule {
         lhs: RuleLhsAst,
         body: Box<Expr>,

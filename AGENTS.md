@@ -15,16 +15,18 @@ Keep `[dependencies]` in `Cargo.toml` empty (zero external crates) through Stage
 
 ## Project Status
 - **Stage 1, Stage 2 & Stage 2.5 (v0.4 Runtime Foundations): COMPLETE**
-- **Stage 3 (v0.4 Surface Compiler — Lexer, Pratt Parser & Scope/Pin/`_` Resolver): COMPLETE** (`29/29` tests passing, zero clippy warnings).
-- **Stage 4 (NEXT):** AST Evaluator wired to `DagArena`, `{ ... }` lexical blocks, `|` pipes, `index_with_end`, and `piecewise([...])`.
+- **Stage 3 (v0.4 Surface Compiler — Lexer, Pratt Parser & Scope/Pin/`_` Resolver): COMPLETE**
+- **Stage 4 (v0.4 AST/HIR Evaluator, Closures, Builtins & Zero-Copy Slicing): COMPLETE** (`33/33` tests passing, zero clippy warnings).
+- **Stage 5 (NEXT):** CLI, REPL, LSP Diagnostics & External Math Backends (`BigInt` / `malachite`, `egg`, `faer`).
 
 ## Source Module Map (`src/`)
-- `src/lib.rs`: `DagArena`, `Value` (`Int`, `Rational`, `Float`, `Bool`, `Str`, `Sym`, `Expr`, `List`, `Rule`, `Builtin`), `HeadId` (`ADD`..`END`), `Domain`, `EvalError`, exact `Rational`/`cmp_rational_f64`, `total_cmp`, `logical_eq`, AC canonicalizer (`add_many`, `mul_many`, `pow`), `chop`, `pipe` / `pipe_chain`, `range_inclusive`, `format_value`.
+- `src/lib.rs`: `DagArena`, `Value` (`Int`, `Rational`, `Float`, `Bool`, `Str`, `Sym`, `Expr`, `List`, `Rule`, `Builtin`), `HeadId` (`ADD`..`PIECEWISE`), `Domain`, `EvalError`, exact `Rational`/`cmp_rational_f64`, `total_cmp`, `logical_eq`, AC canonicalizer (`add_many`, `mul_many`, `pow`, `abs`, `sqrt`, `pi`, `piecewise`, `eval_f64`), `chop`, `pipe` / `pipe_chain`, `range_inclusive`, `format_value`.
 - `src/lexer.rs`: `Span` (`line_col`), `TokenKind`, `Token` (`adjacent_to_prev`, `had_newline_before`), `LexError`, `tokenize` (handling `2x`/`2exp(x)`/`2e-x` adjacency, `1..5` vs scientific floats, and nested `/* ... */` comments).
 - `src/ast.rs`: Surface AST (`Module`, `Stmt`, `Block`, `Expr`, `PatAst`, `ParamAst`, `RuleLhsAst`) and static diagnostics (`CompileError`, `CompileWarning::PatternShadowsSymbol`).
-- `src/parser.rs`: EBNF v0.4 Pratt parser (`parse_module`, `parse_expr`) implementing full v0.4 precedence (`Postfix > ^ > Juxtaposition > Unary > * / > + - > .. > Cmp > && > || > | > =>`), pattern lowering (including `-2x` and exact `1/2` literal folding), and multi-line statement/pipeline disambiguation.
+- `src/parser.rs`: EBNF v0.4 Pratt parser (`parse_module`, `parse_expr`) implementing full v0.4 precedence (`Postfix > ^ > Juxtaposition > Unary > * / > + - > .. > Cmp > && > || > | > =>`), inline `piecewise([...])` branch parsing, pattern lowering (including `-2x` and exact `1/2` literal folding), and multi-line statement/pipeline disambiguation.
 - `src/resolve.rs`: Lexical scope, `^pin`, `PatternShadowsSymbol` warning, contextual `end`, and hygienic left-to-right `_` call-argument desugaring resolver (`compile_module`, `compile_expr`, `resolve_module`, `resolve_expr`, `ResolvedModule`, `ResolvedExpr`, `ResolvedRule`, `ResolvedPat`, `PreludeId`).
-- `src/builtin.rs`: `BuiltinId` registry (`BuiltinId::from_name`, `BuiltinId::ALL`) and `call_builtin_impl` unifying math heads, generators, combinators, `subst`, and `rewrite*` under `DagArena::call_callable`.
+- `src/eval.rs`: Stage 4 HIR/AST evaluator (`eval_module`, `eval_expr`, `Evaluator`, `ModuleEvalOutput`, `RuntimeError`) wiring `{ ... }` lexical blocks, recursive `fn` (`FnSlotId`), curried closures/upvalues, hoisted `where` guards, strict unary `|` pipes, zero-copy `index_with_end` slicing, and `piecewise([...])` to `DagArena`.
+- `src/builtin.rs`: `BuiltinId` registry (`BuiltinId::from_name`, `BuiltinId::ALL`) and `call_builtin_impl` unifying math heads, predicates (`is_sym`, `free_of`, ...), `piecewise`, `eval_f64`, generators, combinators, `subst`, and `rewrite*` under `DagArena::call_callable`.
 - `src/pattern.rs`: `Pat` (`Any`, `Var`, `Pin`, `Lit`, `Rest`, `App`, `List`), `Param`, `RuleLhs` (`Unary`, `Tuple`), `Rhs`, `Guard`, `Rule`, `PatternCompileError` (`MAX_SLOTS = 32`).
 - `src/matcher.rs`: `MatchOp` bytecode compiler/VM, `HoistedGuards` (0-slot, 1-slot on `Bind`, bitmask multi-slot), binary-searched `AcPlan`, `CompiledRuleSet` discrimination tree, `call_callable_impl`.
 - `src/rewrite.rs`: `rewrite_once`, `rewrite_bottom_up`, `rewrite_top_down`, `rewrite_fixpoint[_with]`, `subst` (enforcing `is_concrete_subst_target`), `RewriteBudget`, `RewriteError` (minimal `CycleStep` loop + `blamed_rule`), `TraceEvent`, `RuleProfileStats`.

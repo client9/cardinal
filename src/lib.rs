@@ -16,9 +16,12 @@
 //!   auto-hoisted `where` predicates, `subst` safety, and bounded DAG rewriting
 //! - Stage 3 Lexer (with safe `2x` juxtaposition), EBNF v0.4 Pratt Parser, strict lexical scope/`^pin` resolver,
 //!   `PatternShadowsSymbol` diagnostics, contextual `end` validation, and hygienic `_` call-argument desugaring
+//! - Stage 4 AST/HIR Evaluator (`eval_module`, `eval_expr`, `Evaluator`) connecting `{ ... }` lexical blocks,
+//!   closures/upvalues, hoisted `where` guards, `|` pipes, zero-copy `index_with_end` slicing, and `piecewise`
 
 pub mod ast;
 pub mod builtin;
+pub mod eval;
 pub mod lexer;
 pub mod matcher;
 pub mod parser;
@@ -29,6 +32,7 @@ pub mod tensor;
 
 pub use ast::{CompileError, CompileWarning};
 pub use builtin::BuiltinId;
+pub use eval::{eval_expr, eval_module, Evaluator, ModuleEvalOutput, RuntimeError};
 pub use lexer::{LexError, Span, Token, TokenKind};
 pub use matcher::{CompiledRule, CompiledRuleSet, MatchHit, MatchStats, RuleSet};
 pub use parser::{parse_expr, parse_module};
@@ -109,6 +113,9 @@ impl HeadId {
     pub const LIST: Self = Self(15);
     pub const RANGE: Self = Self(16);
     pub const END: Self = Self(17);
+    pub const PI: Self = Self(18);
+    pub const ABS: Self = Self(19);
+    pub const PIECEWISE: Self = Self(20);
 
     pub const FIRST_USER_HEAD: u16 = 64;
 
@@ -174,6 +181,9 @@ pub enum EvalError {
     },
     UnboundFnSlot {
         name: String,
+    },
+    UnknownField {
+        field: String,
     },
     NotCallable,
     ArityLimitExceeded {
@@ -241,6 +251,12 @@ impl fmt::Display for EvalError {
             ),
             Self::UnboundFnSlot { name } => {
                 write!(f, "recursive function slot `{name}` has not been bound yet")
+            }
+            Self::UnknownField { field } => {
+                write!(
+                    f,
+                    "unknown field `.{field}` (expected `.head`, `.args`, or `.kwargs`)"
+                )
             }
             Self::NotCallable => {
                 write!(
@@ -920,6 +936,9 @@ impl DagArena {
         head_names.insert(HeadId::LIST, "List".into());
         head_names.insert(HeadId::RANGE, "Range".into());
         head_names.insert(HeadId::END, "end".into());
+        head_names.insert(HeadId::PI, "pi".into());
+        head_names.insert(HeadId::ABS, "abs".into());
+        head_names.insert(HeadId::PIECEWISE, "piecewise".into());
 
         Self {
             nodes: Vec::new(),
@@ -1116,6 +1135,14 @@ impl DagArena {
         Value::Expr(
             self.intern_raw(HeadId::END, Vec::new())
                 .expect("0-arg HeadId::END interning cannot fail"),
+        )
+    }
+
+    /// Returns the exact symbolic constant `pi` (`HeadId::PI`, `SPEC.md` §4.4 Tier 3).
+    pub fn pi(&mut self) -> Value {
+        Value::Expr(
+            self.intern_raw(HeadId::PI, Vec::new())
+                .expect("0-arg HeadId::PI interning cannot fail"),
         )
     }
 
@@ -2177,6 +2204,7 @@ impl DagArena {
             Value::Float(fl) => fl.get() > 0.0,
             Value::Sym(sid) => self.sym_meta(sid).domain == Domain::Positive,
             Value::Expr(id) => match self.node(id).head {
+                HeadId::PI => true,
                 HeadId::EXP => {
                     let arg = self.args_of(id)[0];
                     self.is_known_real(arg)
@@ -2203,6 +2231,20 @@ impl DagArena {
                 self.sym_meta(sid).domain,
                 Domain::Real | Domain::Positive | Domain::Integer
             ),
+            Value::Expr(id) => match self.node(id).head {
+                HeadId::PI => true,
+                HeadId::SIN | HeadId::COS | HeadId::EXP | HeadId::ABS => {
+                    self.is_known_real(self.args_of(id)[0])
+                }
+                HeadId::ADD | HeadId::MUL => {
+                    self.args_of(id).iter().all(|&a| self.is_known_real(a))
+                }
+                HeadId::POW => {
+                    let args = self.args_of(id);
+                    self.is_known_real(args[0]) && args[1].is_exact_integer()
+                }
+                _ => false,
+            },
             _ => false,
         }
     }
@@ -2554,6 +2596,224 @@ impl DagArena {
         }
     }
 
+    /// Exact/numeric absolute value `abs(x)` (`SPEC.md` §2.3 & §4.4).
+    pub fn abs(&mut self, x: Value) -> Result<Value, EvalError> {
+        match x {
+            Value::Int(n) => {
+                if let Some(a) = n.checked_abs() {
+                    Ok(Value::Int(a))
+                } else {
+                    Value::rational(-(n as i128), 1)
+                }
+            }
+            Value::Rational(r) => Ok(Value::from_rational(Rational::new(r.num.abs(), r.den)?)),
+            Value::Float(fl) => {
+                if fl.get().is_nan() {
+                    Err(EvalError::DomainError("abs(NaN) is undefined"))
+                } else {
+                    Ok(Value::float(fl.get().abs()))
+                }
+            }
+            Value::Sym(_) | Value::Expr(_) => {
+                if self.is_known_positive(x) {
+                    Ok(x)
+                } else {
+                    self.intern_raw(HeadId::ABS, vec![x]).map(Value::Expr)
+                }
+            }
+            _ => Err(EvalError::TypeError(
+                "`abs` expects a numeric or symbolic expression",
+            )),
+        }
+    }
+
+    /// Exact/symbolic/floating-point principal square root `sqrt(x)` (`SPEC.md` §4.4).
+    pub fn sqrt(&mut self, x: Value) -> Result<Value, EvalError> {
+        fn exact_u128_sqrt(n: u128) -> Option<u128> {
+            if n <= 1 {
+                return Some(n);
+            }
+            let mut r = (n as f64).sqrt() as u128;
+            if r == 0 {
+                r = 1;
+            }
+            while r > n / r {
+                r = (r + n / r) / 2;
+            }
+            while (r + 1) <= n / (r + 1) {
+                r += 1;
+            }
+            (r * r == n).then_some(r)
+        }
+
+        match x {
+            Value::Int(n) if n >= 0 => {
+                if let Some(root) = exact_u128_sqrt(n as u128) {
+                    return Ok(Value::Int(root as i64));
+                }
+            }
+            Value::Rational(r) if r.num >= 0 => {
+                if let (Some(rn), Some(rd)) = (
+                    exact_u128_sqrt(r.num as u128),
+                    exact_u128_sqrt(r.den as u128),
+                ) {
+                    return Value::rational(rn as i128, rd as i128);
+                }
+            }
+            _ => {}
+        }
+        let half = Value::rational(1, 2)?;
+        self.pow(x, half)
+    }
+
+    /// Canonical `piecewise` constructor (`SPEC.md` §6):
+    /// Drops `false` branches, short-circuits immediately if the leading remaining guard is `true`,
+    /// truncates unreachable branches after `true`, and lifts remaining symbolic guards to `HeadId::PIECEWISE`.
+    pub fn piecewise(&mut self, pairs: Vec<(Value, Value)>) -> Result<Value, EvalError> {
+        if pairs.is_empty() {
+            return Err(EvalError::DomainError(
+                "`piecewise` requires at least one `guard => value` branch",
+            ));
+        }
+        let mut flat = Vec::with_capacity(pairs.len() * 2);
+        for (cond, val) in pairs {
+            match cond {
+                Value::Bool(false) => continue,
+                Value::Bool(true) => {
+                    if flat.is_empty() {
+                        return Ok(val);
+                    }
+                    flat.push(Value::Bool(true));
+                    flat.push(val);
+                    break;
+                }
+                Value::Sym(_) | Value::Expr(_) => {
+                    flat.push(cond);
+                    flat.push(val);
+                }
+                _ => {
+                    return Err(EvalError::TypeError(
+                        "`piecewise` branch condition must evaluate to `Bool` or a symbolic relation",
+                    ));
+                }
+            }
+        }
+        if flat.is_empty() {
+            return Err(EvalError::MatchError {
+                callable: "piecewise".to_string(),
+                args: "all branch guards evaluated to false".to_string(),
+            });
+        }
+        self.intern_raw(HeadId::PIECEWISE, flat).map(Value::Expr)
+    }
+
+    /// Coerces exact numbers, constants (`pi`), and exact math expressions (`sqrt(2)`, `sin(1)`)
+    /// across DAGs, lists, and packed tensors to `Float(f64)` (`SPEC.md` §4.4).
+    pub fn eval_f64(&mut self, root: Value) -> Result<Value, EvalError> {
+        enum F64Frame {
+            Visit(Value),
+            PostExpr(Value, ExprId),
+            PostList(Value, Vec<Value>),
+        }
+
+        let mut memo: HashMap<Value, Value> = HashMap::new();
+        let mut stack = vec![F64Frame::Visit(root)];
+
+        while let Some(frame) = stack.pop() {
+            match frame {
+                F64Frame::Visit(cur) => {
+                    if memo.contains_key(&cur) {
+                        continue;
+                    }
+                    match cur {
+                        Value::Int(n) => {
+                            memo.insert(cur, Value::float(n as f64));
+                        }
+                        Value::Rational(r) => {
+                            memo.insert(cur, Value::float(r.to_f64()));
+                        }
+                        Value::Expr(id) => {
+                            if self.node(id).head == HeadId::PI
+                                && self.node(id).args.len == 0
+                                && self.node(id).kwargs.len == 0
+                            {
+                                memo.insert(cur, Value::float(std::f64::consts::PI));
+                            } else {
+                                stack.push(F64Frame::PostExpr(cur, id));
+                                for &(_, kv) in self.kwargs_of(id).iter().rev() {
+                                    stack.push(F64Frame::Visit(kv));
+                                }
+                                for &a in self.args_of(id).iter().rev() {
+                                    stack.push(F64Frame::Visit(a));
+                                }
+                            }
+                        }
+                        Value::List(lid) => match &self.lists[lid.0 as usize].buffer {
+                            ListBuffer::DenseFloat(_)
+                            | ListBuffer::TensorFloat(_)
+                            | ListBuffer::RuleSet(..) => {
+                                memo.insert(cur, cur);
+                            }
+                            ListBuffer::DenseInt(sb) => {
+                                let floats: Vec<f64> =
+                                    sb.as_slice().iter().map(|&n| n as f64).collect();
+                                let out = self.alloc_dense_float(SliceBuf::new(floats));
+                                memo.insert(cur, out);
+                            }
+                            ListBuffer::TensorInt(_) => {
+                                let out = self.map_elements(cur, |_, v| match v {
+                                    Value::Int(n) => Ok(Value::float(n as f64)),
+                                    other => Ok(other),
+                                })?;
+                                memo.insert(cur, out);
+                            }
+                            _ => {
+                                let children = self.list_children_values(lid);
+                                for &c in children.iter().rev() {
+                                    stack.push(F64Frame::Visit(c));
+                                }
+                                stack.push(F64Frame::PostList(cur, children));
+                            }
+                        },
+                        atom => {
+                            memo.insert(atom, atom);
+                        }
+                    }
+                }
+                F64Frame::PostExpr(cur, id) => {
+                    if memo.contains_key(&cur) {
+                        continue;
+                    }
+                    let head = self.node(id).head;
+                    let orig_args = self.args_of(id).to_vec();
+                    let orig_kwargs = self.kwargs_of(id).to_vec();
+                    let mut new_args = Vec::with_capacity(orig_args.len());
+                    for a in orig_args {
+                        new_args.push(memo[&a]);
+                    }
+                    let mut new_kwargs = Vec::with_capacity(orig_kwargs.len());
+                    for (k, v) in orig_kwargs {
+                        new_kwargs.push((k, memo[&v]));
+                    }
+                    let out = self.app_with_kwargs(head, new_args, new_kwargs)?;
+                    memo.insert(cur, out);
+                }
+                F64Frame::PostList(cur, orig) => {
+                    if memo.contains_key(&cur) {
+                        continue;
+                    }
+                    let mut new_items = Vec::with_capacity(orig.len());
+                    for it in orig {
+                        new_items.push(memo[&it]);
+                    }
+                    let out = self.make_list(new_items);
+                    memo.insert(cur, out);
+                }
+            }
+        }
+        Ok(memo[&root])
+    }
+
     fn pop_1(head_name: &'static str, mut args: Vec<Value>) -> Result<Value, EvalError> {
         if args.len() != 1 {
             return Err(EvalError::ArityError {
@@ -2673,6 +2933,35 @@ impl DagArena {
                     });
                 }
                 self.intern_raw(HeadId::END, Vec::new()).map(Value::Expr)
+            }
+            HeadId::PI => {
+                if !args.is_empty() {
+                    return Err(EvalError::ArityError {
+                        head: "pi",
+                        expected: 0,
+                        found: args.len(),
+                    });
+                }
+                Ok(self.pi())
+            }
+            HeadId::ABS => {
+                let x = Self::pop_1("abs", args)?;
+                self.abs(x)
+            }
+            HeadId::PIECEWISE => {
+                if args.is_empty() || !args.len().is_multiple_of(2) {
+                    return Err(EvalError::ArityError {
+                        head: "piecewise",
+                        expected: 2,
+                        found: args.len(),
+                    });
+                }
+                let mut pairs = Vec::with_capacity(args.len() / 2);
+                let mut it = args.into_iter();
+                while let (Some(c), Some(v)) = (it.next(), it.next()) {
+                    pairs.push((c, v));
+                }
+                self.piecewise(pairs)
             }
             _ => self.intern_raw(head, args).map(Value::Expr),
         }
@@ -3034,6 +3323,18 @@ impl DagArena {
                 format!("{l_s}..{r_s}")
             }
             HeadId::END if kwargs.is_empty() && args.is_empty() => "end".to_string(),
+            HeadId::PI if kwargs.is_empty() && args.is_empty() => "pi".to_string(),
+            HeadId::PIECEWISE if kwargs.is_empty() && args.len().is_multiple_of(2) => {
+                let mut arms = Vec::with_capacity(args.len() / 2);
+                for &[c, v] in args.as_chunks::<2>().0 {
+                    arms.push(format!(
+                        "{} => {}",
+                        self.lookup_formatted(c, expr_memo, list_memo),
+                        self.lookup_formatted(v, expr_memo, list_memo)
+                    ));
+                }
+                format!("piecewise([{}])", arms.join(", "))
+            }
             head => {
                 let name = self.head_name(head);
                 let mut rendered: Vec<String> = Vec::with_capacity(args.len() + kwargs.len());
