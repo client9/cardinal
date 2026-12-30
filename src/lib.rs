@@ -1,28 +1,28 @@
-//! `cardinal-core`: Stages 1 & 2 Symbolic Engine for the Cardinal Language (v0.1).
+//! `cardinal-core`: Stages 1 & 2 Symbolic Engine for the Cardinal Language (v0.2).
 //!
 //! Implements:
 //! - Exact numeric tower (`Int` + reduced `Rational`) strictly separated from inexact `Float(f64)`
 //! - Strict `0` vs `0.0` canonicalization policy (`0 * x -> 0`, while `0.0 * x -> Mul(0.0, x)`)
-//! - Hash-consed Directed Acyclic Graph (`DagArena`) with `O(1)` structural equality
+//! - Hash-consed Directed Acyclic Graph (`DagArena`) with `O(1)` structural equality and canonical `kwargs`
 //! - 64-bit symbol bloom filters and node size/depth tracking
 //! - Deterministic Total Term Ordering (`DagArena::total_cmp`)
 //! - Associative/Commutative canonicalization for `Add`, `Mul`, `Pow`, and symbolic relations (`Eq`, `Lt`, `Le`, etc.)
-//! - 1-based list and expression indexing with `ListBuffer` dual representation & `NodeView`
-//! - Bytecode pattern compiler, `^pin` & `..rest` AC multiset matcher, discrimination-tree `RuleSet`,
-//!   and budget-bounded DAG rewriter with cycle/blowup diagnostics, diff tracing, and rule profiling
+//! - 1-based list and expression indexing with `ListBuffer` (`DenseFloat`, `DenseInt`, `RuleSet`, `Generic`) & `NodeView`
+//! - Unified first-class `Value::Rule` & `ListBuffer::RuleSet` (`=>`), named parameter defaults,
+//!   auto-hoisted `where` predicates, direct calls (`call_callable`), `subst` safety, and bounded DAG rewriting
 
 pub mod matcher;
 pub mod pattern;
 pub mod rewrite;
 
-pub use matcher::{MatchHit, MatchStats, RuleSet};
+pub use matcher::{CompiledRule, CompiledRuleSet, MatchHit, MatchStats, RuleSet};
 pub use pattern::{
-    BoundVars, CmpOp, Guard, Pat, PatternCompileError, Rhs, Rule, RuleId, Slot, MAX_SLOTS,
+    BoundVars, CmpOp, Guard, Param, Pat, PatternCompileError, Rhs, Rule, RuleLhs, Slot, MAX_SLOTS,
 };
 pub use rewrite::{
     rewrite_bottom_up, rewrite_fixpoint, rewrite_fixpoint_with, rewrite_once, rewrite_top_down,
-    CycleStep, RewriteBudget, RewriteConfig, RewriteError, RewriteReport, RuleProfileStats,
-    TraceEvent, TraceFilter,
+    subst, CycleStep, RewriteBudget, RewriteConfig, RewriteError, RewriteReport, RewriteStrategy,
+    RuleProfileStats, TraceEvent, TraceFilter,
 };
 
 use std::cmp::Ordering;
@@ -51,6 +51,18 @@ pub struct ListId(pub u32);
 /// Identifier for an interned string stored in `DagArena::strings`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct StrId(pub u32);
+
+/// Identifier for an interned keyword argument name (`tol:`, `principal_value:`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub struct KeyId(pub u32);
+
+/// Identifier for a compiled first-class `Rule` stored in `DagArena::rules`.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub struct RuleId(pub u32);
+
+/// Identifier for a lexical recursive function binding slot (`fn name = ...`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub struct FnSlotId(pub u32);
 
 /// Expression head identifier (built-in algebraic/relational ops + user-interned heads).
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
@@ -105,11 +117,44 @@ pub enum EvalError {
     DivisionByZero,
     DomainError(&'static str),
     IntegerOverflow,
-    OneBasedIndexOutOfBounds { index: i64, len: usize },
+    OneBasedIndexOutOfBounds {
+        index: i64,
+        len: usize,
+    },
     SymbolicConditionInConcreteBranch,
     TypeError(&'static str),
-    ArityError { head: &'static str, expected: usize, found: usize },
-    ArityLimitExceeded { found: usize, max: usize },
+    ArityError {
+        head: &'static str,
+        expected: usize,
+        found: usize,
+    },
+    ArityMismatch {
+        callable: String,
+        expected_min: usize,
+        expected_max: Option<usize>,
+        found: usize,
+    },
+    UnknownKeywordArg {
+        key: String,
+    },
+    DuplicateKeywordArg {
+        key: String,
+    },
+    MatchError {
+        callable: String,
+        args: String,
+    },
+    UnpinnedSubstTarget {
+        rule_name: String,
+    },
+    UnboundFnSlot {
+        name: String,
+    },
+    NotCallable,
+    ArityLimitExceeded {
+        found: usize,
+        max: usize,
+    },
 }
 
 impl fmt::Display for EvalError {
@@ -127,8 +172,49 @@ impl fmt::Display for EvalError {
                 "symbolic expression cannot be used as a concrete Bool condition; use `piecewise` instead"
             ),
             Self::TypeError(msg) => write!(f, "type error: {msg}"),
-            Self::ArityError { head, expected, found } => {
+            Self::ArityError {
+                head,
+                expected,
+                found,
+            } => {
                 write!(f, "`{head}` expects {expected} arguments, found {found}")
+            }
+            Self::ArityMismatch {
+                callable,
+                expected_min,
+                expected_max,
+                found,
+            } => match expected_max {
+                Some(max) if *expected_min == *max => {
+                    write!(f, "`{callable}` expects {expected_min} positional arguments, found {found}")
+                }
+                Some(max) => write!(
+                    f,
+                    "`{callable}` expects {expected_min}..={max} positional arguments, found {found}"
+                ),
+                None => write!(
+                    f,
+                    "`{callable}` expects at least {expected_min} positional arguments, found {found}"
+                ),
+            },
+            Self::UnknownKeywordArg { key } => {
+                write!(f, "unknown keyword argument `{key}`")
+            }
+            Self::DuplicateKeywordArg { key } => {
+                write!(f, "duplicate keyword argument `{key}`")
+            }
+            Self::MatchError { callable, args } => {
+                write!(f, "no rule clause matched direct call `{callable}({args})`")
+            }
+            Self::UnpinnedSubstTarget { rule_name } => write!(
+                f,
+                "`subst` rule `{rule_name}` has an unpinned wildcard on LHS; prefix outer symbols with `^` (e.g. `^x => val`)"
+            ),
+            Self::UnboundFnSlot { name } => {
+                write!(f, "recursive function slot `{name}` has not been bound yet")
+            }
+            Self::NotCallable => {
+                write!(f, "target value is not callable (expected `Rule` or `List` of `Rule`s)")
             }
             Self::ArityLimitExceeded { found, max } => {
                 write!(f, "node arity {found} exceeds maximum {max}")
@@ -194,7 +280,6 @@ impl Rational {
     }
 
     pub fn checked_add(self, rhs: Self) -> Result<Self, EvalError> {
-        // (a/b) + (c/d) using gcd reduction first to minimize overflow risk
         let g = gcd_u128(self.den.unsigned_abs(), rhs.den.unsigned_abs()) as i128;
         let bd_g = (self.den / g)
             .checked_mul(rhs.den)
@@ -212,7 +297,6 @@ impl Rational {
     }
 
     pub fn checked_mul(self, rhs: Self) -> Result<Self, EvalError> {
-        // Cross-reduce before multiplying
         let g1 = gcd_u128(self.num.unsigned_abs(), rhs.den.unsigned_abs()) as i128;
         let g2 = gcd_u128(rhs.num.unsigned_abs(), self.den.unsigned_abs()) as i128;
         let n = (self.num / g1)
@@ -268,7 +352,6 @@ fn cmp_pos_u128_frac(n1: u128, d1: u128, n2: u128, d2: u128) -> Ordering {
     if let (Some(lhs), Some(rhs)) = (n1.checked_mul(d2), n2.checked_mul(d1)) {
         return lhs.cmp(&rhs);
     }
-    // Exact Euclidean continued-fraction comparison; reciprocals flip ordering polarity.
     let mut flip = false;
     let (mut a, mut b) = (n1, d1);
     let (mut c, mut d) = (n2, d2);
@@ -334,7 +417,6 @@ pub fn cmp_rational_f64(r: Rational, f: f64) -> Option<Ordering> {
         return Some(Ordering::Greater);
     }
 
-    // Both have the same strict sign; compare magnitudes `n / d` vs `m * 2^e`.
     let exp_bits = ((bits >> 52) & 0x7ff) as i32;
     let frac = bits & 0x000f_ffff_ffff_ffff;
     let (m, e) = if exp_bits == 0 {
@@ -357,7 +439,6 @@ pub fn cmp_rational_f64(r: Rational, f: f64) -> Option<Ordering> {
         }
     } else {
         let k = (-e) as u32;
-        // `d < 2^127` and `m < 2^53`, so `d * m < 2^180`.
         if k >= 180 || (k >= 128 && (n >> (256 - k)) != 0) {
             Ordering::Greater
         } else {
@@ -418,7 +499,7 @@ impl Float64 {
     #[inline]
     pub fn new(v: f64) -> Self {
         if v == 0.0 {
-            Self(0.0) // normalize -0.0 -> +0.0
+            Self(0.0)
         } else if v.is_nan() {
             Self(f64::from_bits(Self::CANONICAL_NAN_BITS))
         } else {
@@ -453,11 +534,10 @@ impl Hash for Float64 {
 }
 
 // ============================================================================
-// 4. Unified Runtime Value
+// 4. Unified Runtime Value (v0.2)
 // ============================================================================
 
-/// Core runtime value in Cardinal v0.1.
-/// (Safe enum representation for v0.1; drop-in replaceable with 8-byte NaN-boxed `u64` later.)
+/// Core runtime value in Cardinal v0.2 (`SPEC.md` §4.1).
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum Value {
     Int(i64),
@@ -468,6 +548,7 @@ pub enum Value {
     Sym(SymId),
     Expr(ExprId),
     List(ListId),
+    Rule(RuleId),
 }
 
 impl Value {
@@ -481,7 +562,6 @@ impl Value {
         Self::Float(Float64::new(v))
     }
 
-    /// Creates a reduced `Rational`, auto-demoting `n / 1` (and `0 / d`) to `Value::Int` when in `i64` range.
     pub fn rational(num: i128, den: i128) -> Result<Self, EvalError> {
         let r = Rational::new(num, den)?;
         Ok(Self::from_rational(r))
@@ -496,13 +576,11 @@ impl Value {
         Self::Rational(r)
     }
 
-    /// True ONLY for exact integer `0` (NOT inexact `0.0`).
     #[inline]
     pub fn is_exact_zero(self) -> bool {
         matches!(self, Self::Int(0))
     }
 
-    /// True ONLY for exact integer `1` (NOT inexact `1.0`).
     #[inline]
     pub fn is_exact_one(self) -> bool {
         matches!(self, Self::Int(1))
@@ -518,7 +596,6 @@ impl Value {
         matches!(self, Self::Int(_) | Self::Rational(_))
     }
 
-    /// True for exact integers, including promoted `i128` integers stored as `Rational(n, 1)`.
     #[inline]
     pub fn is_exact_integer(self) -> bool {
         matches!(self, Self::Int(_)) || matches!(self, Self::Rational(r) if r.den == 1)
@@ -557,14 +634,15 @@ impl Value {
 }
 
 // ============================================================================
-// 5. Dual-Representation Lists, NodeView & Hash-Consed DAG Nodes
+// 5. Copy-on-Write Lists (`ListBuffer` + `RuleSet`), NodeView & DAG Nodes
 // ============================================================================
 
-/// Copy-on-Write list backing representation.
+/// Copy-on-Write list backing representation (`SPEC.md` §4.1, Architecture §5.1).
 #[derive(Clone, Debug)]
 pub enum ListBuffer {
     DenseFloat(Arc<Vec<f64>>),
     DenseInt(Arc<Vec<i64>>),
+    RuleSet(Arc<CompiledRuleSet>),
     Generic(Arc<Vec<Value>>),
 }
 
@@ -573,6 +651,7 @@ impl ListBuffer {
         match self {
             Self::DenseFloat(v) => v.len(),
             Self::DenseInt(v) => v.len(),
+            Self::RuleSet(rs) => rs.len(),
             Self::Generic(v) => v.len(),
         }
     }
@@ -586,6 +665,7 @@ impl ListBuffer {
         match self {
             Self::DenseFloat(v) => Value::float(v[idx0]),
             Self::DenseInt(v) => Value::Int(v[idx0]),
+            Self::RuleSet(rs) => Value::Rule(rs.rule_ids()[idx0]),
             Self::Generic(v) => v[idx0],
         }
     }
@@ -603,6 +683,7 @@ impl ListBuffer {
         match self {
             Self::DenseFloat(v) => v.iter().map(|&x| Value::float(x)).collect(),
             Self::DenseInt(v) => v.iter().map(|&x| Value::Int(x)).collect(),
+            Self::RuleSet(rs) => rs.rule_ids().iter().map(|&id| Value::Rule(id)).collect(),
             Self::Generic(v) => (**v).clone(),
         }
     }
@@ -616,9 +697,16 @@ struct ListEntry {
     sym_bloom: u64,
 }
 
-/// Compact span into `DagArena::args_pool` (`u32` offset + `u16` arity per Architecture §5.1).
+/// Compact span into `DagArena::args_pool`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub struct ArgSpan {
+    pub start: u32,
+    pub len: u16,
+}
+
+/// Compact span into `DagArena::kwargs_pool` (zero heap allocation when `len == 0`).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub struct KwargSpan {
     pub start: u32,
     pub len: u16,
 }
@@ -628,6 +716,7 @@ pub struct ArgSpan {
 pub struct ExprNode {
     pub head: HeadId,
     pub args: ArgSpan,
+    pub kwargs: KwargSpan,
     pub depth: u16,
     pub size: u32,
     pub sym_bloom: u64,
@@ -637,9 +726,10 @@ pub struct ExprNode {
 struct NodeKey {
     head: HeadId,
     args: Vec<Value>,
+    kwargs: Vec<(KeyId, Value)>,
 }
 
-/// Uniform structural inspection interface shared by `Expr` and `List` (Architecture §6.2).
+/// Uniform structural inspection interface shared by `Expr` and `List`.
 pub trait NodeView {
     fn head(&self, arena: &DagArena) -> HeadId;
     fn len(&self, arena: &DagArena) -> usize;
@@ -755,20 +845,25 @@ impl NodeView for CompoundView {
 }
 
 // ============================================================================
-// 6. DagArena: Interning, Total Term Ordering & AC Canonicalization
+// 6. DagArena: Interning, Total Term Ordering, Canonical kwargs & Rules
 // ============================================================================
 
 pub struct DagArena {
     nodes: Vec<ExprNode>,
     args_pool: Vec<Value>,
+    kwargs_pool: Vec<(KeyId, Value)>,
     intern: HashMap<NodeKey, ExprId>,
     syms: Vec<SymMeta>,
     lists: Vec<ListEntry>,
     list_intern: HashMap<Vec<Value>, ListId>,
     strings: Vec<String>,
     str_intern: HashMap<String, StrId>,
+    keys: Vec<String>,
+    key_intern: HashMap<String, KeyId>,
     user_heads: HashMap<String, HeadId>,
     head_names: HashMap<HeadId, String>,
+    pub(crate) rules: Vec<Arc<CompiledRule>>,
+    fn_slots: Vec<(String, Option<Value>)>,
 }
 
 impl Default for DagArena {
@@ -799,18 +894,23 @@ impl DagArena {
         Self {
             nodes: Vec::new(),
             args_pool: Vec::new(),
+            kwargs_pool: Vec::new(),
             intern: HashMap::new(),
             syms: Vec::new(),
             lists: Vec::new(),
             list_intern: HashMap::new(),
             strings: Vec::new(),
             str_intern: HashMap::new(),
+            keys: Vec::new(),
+            key_intern: HashMap::new(),
             user_heads: HashMap::new(),
             head_names,
+            rules: Vec::new(),
+            fn_slots: Vec::new(),
         }
     }
 
-    // --- Symbol, String & Head Declaration ---
+    // --- Symbol, String, Keyword Key & Head Declaration ---
 
     /// Declares a fresh lexical symbolic atom (`sym x` or `sym x: Domain`).
     pub fn decl_sym(&mut self, name: impl Into<String>, domain: Domain) -> Value {
@@ -847,6 +947,26 @@ impl DagArena {
         &self.strings[id.0 as usize]
     }
 
+    /// Interns or looks up a keyword argument identifier (`KeyId`).
+    pub fn intern_key(&mut self, name: &str) -> KeyId {
+        if let Some(&id) = self.key_intern.get(name) {
+            return id;
+        }
+        let id = KeyId(self.keys.len() as u32);
+        let owned = name.to_string();
+        self.keys.push(owned.clone());
+        self.key_intern.insert(owned, id);
+        id
+    }
+
+    pub fn lookup_key(&self, name: &str) -> Option<KeyId> {
+        self.key_intern.get(name).copied()
+    }
+
+    pub fn resolve_key(&self, id: KeyId) -> &str {
+        &self.keys[id.0 as usize]
+    }
+
     /// Interns or looks up a custom expression head (e.g., user symbolic function `f`).
     pub fn intern_head(&mut self, name: &str) -> HeadId {
         if let Some(&id) = self.user_heads.get(name) {
@@ -866,7 +986,92 @@ impl DagArena {
             .unwrap_or("<unknown>")
     }
 
-    // --- Node Inspection & Bloom Queries ---
+    // --- First-Class Rules & Lexical Recursive Function Slots ---
+
+    /// Compiles a `Rule` into bytecode and stores it in the arena as a first-class `Value::Rule(RuleId)`.
+    pub fn compile_rule(&mut self, spec: Rule) -> Result<Value, PatternCompileError> {
+        let id = RuleId(self.rules.len() as u32);
+        let compiled = CompiledRule::compile(self, id, spec)?;
+        self.rules.push(Arc::new(compiled));
+        Ok(Value::Rule(id))
+    }
+
+    /// Compiles multiple `Rule` clauses and returns a `Value::List` backed by `ListBuffer::RuleSet`.
+    pub fn compile_ruleset(&mut self, specs: Vec<Rule>) -> Result<Value, PatternCompileError> {
+        let mut rule_vals = Vec::with_capacity(specs.len());
+        for spec in specs {
+            rule_vals.push(self.compile_rule(spec)?);
+        }
+        Ok(self.make_list(rule_vals))
+    }
+
+    #[inline]
+    pub fn compiled_rule(&self, id: RuleId) -> &Arc<CompiledRule> {
+        &self.rules[id.0 as usize]
+    }
+
+    pub fn rule_name(&self, id: RuleId) -> &str {
+        self.rules
+            .get(id.0 as usize)
+            .map(|r| r.name.as_str())
+            .unwrap_or("<unknown>")
+    }
+
+    /// Allocates a lexical recursive function slot (`fn name = ...`), bindable once its `Rule` or `List<Rule>` is constructed.
+    pub fn alloc_fn_slot(&mut self, name: impl Into<String>) -> FnSlotId {
+        let id = FnSlotId(self.fn_slots.len() as u32);
+        self.fn_slots.push((name.into(), None));
+        id
+    }
+
+    /// Binds a previously allocated recursive function slot to a callable (`Value::Rule` or `List` of `Rule`s).
+    pub fn bind_fn_slot(&mut self, slot: FnSlotId, callable: Value) -> Result<(), EvalError> {
+        let valid = match callable {
+            Value::Rule(_) => true,
+            Value::List(lid) => matches!(self.list_buffer(lid), ListBuffer::RuleSet(_)),
+            _ => false,
+        };
+        if !valid {
+            return Err(EvalError::NotCallable);
+        }
+        self.fn_slots[slot.0 as usize].1 = Some(callable);
+        Ok(())
+    }
+
+    pub fn resolve_fn_slot(&self, slot: FnSlotId) -> Result<Value, EvalError> {
+        let (name, val_opt) = &self.fn_slots[slot.0 as usize];
+        val_opt.ok_or_else(|| EvalError::UnboundFnSlot { name: name.clone() })
+    }
+
+    /// Direct function/rule invocation (`f(arg1, ..., key: val)` — `SPEC.md` §2.5, Architecture §5.4).
+    /// Raises `EvalError::MatchError` (or `ArityMismatch` / `UnknownKeywordArg`) if no clause matches.
+    pub fn call_callable(
+        &mut self,
+        callable: Value,
+        pos_args: &[Value],
+        kw_args: &[(KeyId, Value)],
+    ) -> Result<Value, EvalError> {
+        matcher::call_callable_impl(self, callable, pos_args, kw_args)
+    }
+
+    /// Unified bounded rewrite entry point (`SPEC.md` §7, Architecture §5.4).
+    pub fn rewrite(
+        &mut self,
+        expr: Value,
+        rules: Value,
+        strategy: RewriteStrategy,
+        budget: RewriteBudget,
+    ) -> Result<(Value, RewriteReport), RewriteError> {
+        rewrite::rewrite_with_strategy(self, expr, rules, strategy, budget)
+    }
+
+    /// Safe substitution `subst(expr, rules)` (`SPEC.md` §2.6, Architecture §5.2):
+    /// Rejects unpinned bare wildcards (`[x => 2]`) with `EvalError::UnpinnedSubstTarget`.
+    pub fn subst(&mut self, expr: Value, rules: Value) -> Result<Value, RewriteError> {
+        rewrite::subst(self, expr, rules)
+    }
+
+    // --- Node Inspection, Canonical kwargs & Bloom Queries ---
 
     #[inline]
     pub fn node(&self, id: ExprId) -> &ExprNode {
@@ -878,6 +1083,23 @@ impl DagArena {
         let span = self.node(id).args;
         let start = span.start as usize;
         &self.args_pool[start..start + (span.len as usize)]
+    }
+
+    /// Returns the canonically `KeyId`-sorted keyword arguments of `id` (`empty` slice if none).
+    #[inline]
+    pub fn kwargs_of(&self, id: ExprId) -> &[(KeyId, Value)] {
+        let span = self.node(id).kwargs;
+        let start = span.start as usize;
+        &self.kwargs_pool[start..start + (span.len as usize)]
+    }
+
+    /// Looks up a keyword argument on `id` by `KeyId` in `O(log k)` via binary search.
+    pub fn expr_kwarg(&self, id: ExprId, key: KeyId) -> Option<Value> {
+        let kwargs = self.kwargs_of(id);
+        kwargs
+            .binary_search_by_key(&key, |&(k, _)| k)
+            .ok()
+            .map(|idx| kwargs[idx].1)
     }
 
     #[inline]
@@ -903,6 +1125,18 @@ impl DagArena {
     pub fn expr_args_list(&mut self, id: ExprId) -> Value {
         let args = self.args_of(id).to_vec();
         self.make_list(args)
+    }
+
+    /// Returns `e.kwargs` as a canonical 1-based `Value::List` of `[key_str, val]` pairs (`SPEC.md` §4.2).
+    pub fn expr_kwargs_list(&mut self, id: ExprId) -> Value {
+        let raw: Vec<(KeyId, Value)> = self.kwargs_of(id).to_vec();
+        let mut pairs = Vec::with_capacity(raw.len());
+        for (kid, val) in raw {
+            let key_name = self.resolve_key(kid).to_string();
+            let k_str = self.intern_str(&key_name);
+            pairs.push(self.make_list(vec![k_str, val]));
+        }
+        self.make_list(pairs)
     }
 
     #[inline]
@@ -936,7 +1170,7 @@ impl DagArena {
         self.value_metadata(v).2
     }
 
-    /// Fast bloom-accelerated, stack-safe, memoized symbol occurrence check (`!contains(expr, sym)`).
+    /// Fast bloom-accelerated, stack-safe, memoized symbol occurrence check (`free_of` / `contains`).
     pub fn contains_sym(&self, val: Value, target: SymId) -> bool {
         let bit = 1u64 << (target.0 & 63);
         match val {
@@ -947,7 +1181,6 @@ impl DagArena {
             _ => return false,
         }
 
-        // Bloom filter reported a candidate hit; verify iteratively with DAG deduplication.
         let mut worklist = vec![val];
         let mut seen_exprs = HashSet::new();
         let mut seen_lists = HashSet::new();
@@ -958,6 +1191,9 @@ impl DagArena {
                 Value::Expr(id) => {
                     if (self.node(id).sym_bloom & bit) != 0 && seen_exprs.insert(id) {
                         worklist.extend_from_slice(self.args_of(id));
+                        for &(_, kv) in self.kwargs_of(id) {
+                            worklist.push(kv);
+                        }
                     }
                 }
                 Value::List(lid) => {
@@ -975,9 +1211,10 @@ impl DagArena {
         false
     }
 
-    // --- Dual-Representation Hash-Consed Lists & 1-Based Indexing ---
+    // --- Copy-on-Write Hash-Consed Lists & 1-Based Indexing ---
 
-    /// Constructs a deduplicated `Value::List`, automatically choosing `DenseInt`, `DenseFloat`, or `Generic`.
+    /// Constructs a deduplicated `Value::List`, automatically choosing `DenseInt`, `DenseFloat`,
+    /// `RuleSet` (for non-empty homogeneous lists of `Value::Rule`), or `Generic`.
     pub fn make_list(&mut self, items: Vec<Value>) -> Value {
         if let Some(&existing_id) = self.list_intern.get(&items) {
             return Value::List(existing_id);
@@ -1011,6 +1248,16 @@ impl DagArena {
                 })
                 .collect();
             ListBuffer::DenseFloat(Arc::new(floats))
+        } else if !items.is_empty() && items.iter().all(|v| matches!(v, Value::Rule(_))) {
+            let rule_ids: Vec<RuleId> = items
+                .iter()
+                .map(|v| match *v {
+                    Value::Rule(rid) => rid,
+                    _ => unreachable!(),
+                })
+                .collect();
+            let compiled_set = CompiledRuleSet::from_rule_ids(&self.rules, rule_ids);
+            ListBuffer::RuleSet(Arc::new(compiled_set))
         } else {
             ListBuffer::Generic(Arc::new(items.clone()))
         };
@@ -1030,7 +1277,7 @@ impl DagArena {
         &self.lists[id.0 as usize].buffer
     }
 
-    /// Inclusive 1-based slice `xs[start..end]` (Spec §3.2). Allows empty slice when `start == end + 1`.
+    /// Inclusive 1-based slice `xs[start..end]` (`SPEC.md` §4.2). Allows empty slice when `start == end + 1`.
     pub fn list_slice_1based(
         &mut self,
         id: ListId,
@@ -1057,16 +1304,23 @@ impl DagArena {
         Ok(self.make_list(sliced))
     }
 
-    /// Returns a new list with `elem` appended, promoting `DenseInt`/`DenseFloat` to `Generic` when mixed.
+    /// Returns a new list with `elem` appended, auto-selecting the appropriate `ListBuffer` (including `RuleSet`).
     pub fn list_push(&mut self, id: ListId, elem: Value) -> Value {
         let mut items = self.lists[id.0 as usize].buffer.to_values();
         items.push(elem);
         self.make_list(items)
     }
 
+    /// Concatenates two lists, automatically compiling a unified `ListBuffer::RuleSet` when both are rule lists.
+    pub fn list_concat(&mut self, a: ListId, b: ListId) -> Value {
+        let mut items = self.lists[a.0 as usize].buffer.to_values();
+        items.extend(self.lists[b.0 as usize].buffer.to_values());
+        self.make_list(items)
+    }
+
     /// Unified 1-based indexing `target[index]`:
-    /// - Concrete `List` + concrete `Int` -> returns 1-based element (or `OneBasedIndexOutOfBounds` for `<= 0` or `> len`).
-    /// - Symbolic `target` or symbolic `index` -> lifts cleanly to `Expr(Index(target, index))`!
+    /// - Concrete `List` + concrete `Int` -> returns 1-based element (or `OneBasedIndexOutOfBounds`).
+    /// - Symbolic `target` or symbolic `index` -> lifts cleanly to `Expr(Index(target, index))`.
     pub fn index(&mut self, target: Value, idx: Value) -> Result<Value, EvalError> {
         match (target, idx) {
             (Value::List(lid), Value::Int(i)) => self.lists[lid.0 as usize].buffer.get_1based(i),
@@ -1084,7 +1338,8 @@ impl DagArena {
                 | Value::Rational(_)
                 | Value::Bool(_)
                 | Value::Str(_)
-                | Value::List(_),
+                | Value::List(_)
+                | Value::Rule(_),
             ) => Err(EvalError::TypeError(
                 "index must be an integer or symbolic expression",
             )),
@@ -1096,10 +1351,8 @@ impl DagArena {
         }
     }
 
-    // --- Exact Numeric Comparison & Total Term Ordering (Spec Section 4.2) ---
+    // --- Exact Numeric Comparison & Total Term Ordering (Spec §5.2) ---
 
-    /// Exact mathematical comparison between concrete numeric values (`None` if non-numeric or `NaN`).
-    /// Note: `numeric_cmp(Int(1), Float(1.0))` returns `Some(Ordering::Equal)`.
     pub fn numeric_cmp(&self, a: Value, b: Value) -> Option<Ordering> {
         match (a, b) {
             (x, y) if x.is_exact_number() && y.is_exact_number() => {
@@ -1116,8 +1369,6 @@ impl DagArena {
         }
     }
 
-    /// Strict total ordering on numeric `Value`s: orders by exact real value, breaking ties with
-    /// `Exact < Inexact` (`1 < 1.0`), and placing canonical `NaN` last if ever constructed.
     fn total_cmp_numbers(&self, a: Value, b: Value) -> Ordering {
         let a_nan = matches!(a, Value::Float(fl) if fl.get().is_nan());
         let b_nan = matches!(b, Value::Float(fl) if fl.get().is_nan());
@@ -1129,8 +1380,8 @@ impl DagArena {
             .then_with(|| b.is_exact_number().cmp(&a.is_exact_number()))
     }
 
-    /// Deterministic, stack-safe strict total order across all `Value` variants:
-    /// `Numbers (by exact value, exact < inexact on ties) < Bool < Str < Symbols < Expressions < Lists`
+    /// Deterministic, stack-safe strict total order across all `Value` variants (`SPEC.md` §5.2):
+    /// `Numbers < Bool < Str < Symbols < Expressions (head, pos arity, kw keys, args, kwargs) < Lists < Rules`
     pub fn total_cmp(&self, a: Value, b: Value) -> Ordering {
         if a == b {
             return Ordering::Equal;
@@ -1144,6 +1395,7 @@ impl DagArena {
                 Value::Sym(_) => 3,
                 Value::Expr(_) => 4,
                 Value::List(_) => 5,
+                Value::Rule(_) => 6,
             }
         };
 
@@ -1164,15 +1416,25 @@ impl DagArena {
                 (Value::Bool(x), Value::Bool(y)) => Ok(x.cmp(&y)),
                 (Value::Str(x), Value::Str(y)) => Ok(self.resolve_str(x).cmp(self.resolve_str(y))),
                 (Value::Sym(x), Value::Sym(y)) => Ok(x.cmp(&y)),
+                (Value::Rule(x), Value::Rule(y)) => Ok(x.cmp(&y)),
                 (Value::Expr(x), Value::Expr(y)) => {
                     let nx = self.node(x);
                     let ny = self.node(y);
-                    let ord = nx.head.cmp(&ny.head).then_with(|| nx.args.len.cmp(&ny.args.len));
+                    let ord = nx
+                        .head
+                        .cmp(&ny.head)
+                        .then_with(|| nx.args.len.cmp(&ny.args.len))
+                        .then_with(|| nx.kwargs.len.cmp(&ny.kwargs.len));
                     if ord != Ordering::Equal {
-                        Ok(ord)
-                    } else {
-                        Err(())
+                        return Ok(ord);
                     }
+                    for (&(kx, _), &(ky, _)) in self.kwargs_of(x).iter().zip(self.kwargs_of(y)) {
+                        let kord = kx.cmp(&ky);
+                        if kord != Ordering::Equal {
+                            return Ok(kord);
+                        }
+                    }
+                    Err(())
                 }
                 (Value::List(x), Value::List(y)) => {
                     let lx = &self.lists[x.0 as usize].buffer;
@@ -1192,7 +1454,6 @@ impl DagArena {
             return ord;
         }
 
-        // Iterative lexicographical traversal for deep compound values without call-stack recursion.
         let mut stack = vec![(a, b)];
         while let Some((va, vb)) = stack.pop() {
             match cmp_shallow(va, vb) {
@@ -1200,6 +1461,13 @@ impl DagArena {
                 Ok(ord) => return ord,
                 Err(()) => match (va, vb) {
                     (Value::Expr(x), Value::Expr(y)) => {
+                        let kwx = self.kwargs_of(x);
+                        let kwy = self.kwargs_of(y);
+                        for (&(_, vx), &(_, vy)) in kwx.iter().zip(kwy.iter()).rev() {
+                            if vx != vy {
+                                stack.push((vx, vy));
+                            }
+                        }
                         let ax = self.args_of(x);
                         let ay = self.args_of(y);
                         for (&ca, &cb) in ax.iter().zip(ay.iter()).rev() {
@@ -1243,7 +1511,6 @@ impl DagArena {
                 Ok(Value::from_rational(rx.checked_add(ry)?))
             }
             (x, y) if x.is_number() && y.is_number() => {
-                // Float contagion
                 Ok(Value::float(x.as_f64_lossy().unwrap() + y.as_f64_lossy().unwrap()))
             }
             _ => Err(EvalError::TypeError("expected numeric values")),
@@ -1251,8 +1518,6 @@ impl DagArena {
     }
 
     pub fn mul_numbers(&self, a: Value, b: Value) -> Result<Value, EvalError> {
-        // Exact 0 annihilates any finite number (`0 * 5.0 -> 0`, preserving associativity `(0 * 5.0) * x == 0 * (5.0 * x)`),
-        // while `0 * Inf` / `0 * NaN` raises `DomainError`.
         if a.is_exact_zero() || b.is_exact_zero() {
             let other = if a.is_exact_zero() { b } else { a };
             if !other.is_number() {
@@ -1291,7 +1556,7 @@ impl DagArena {
         }
     }
 
-    // --- High-Level Algebraic Constructors (with Symbolic Lifting & Canonicalization) ---
+    // --- High-Level Algebraic Constructors ---
 
     pub fn add(&mut self, a: Value, b: Value) -> Result<Value, EvalError> {
         self.add_many(vec![a, b])
@@ -1310,11 +1575,6 @@ impl DagArena {
         self.mul_many(vec![a, b])
     }
 
-    /// Division `a / b`:
-    /// - Any `b == 0` (exact) or `0.0` raises `DivisionByZero`.
-    /// - Exact `0 / b` (for finite nonzero `b`) -> exact `0`.
-    /// - Exact `Int`/`Rational` division -> exact reduced `Rational` (`1 / 3`).
-    /// - Symbolic `a` or `b` -> lowers to canonical `Mul(a, Pow(b, -1))`.
     pub fn div(&mut self, a: Value, b: Value) -> Result<Value, EvalError> {
         if b.is_exact_zero() {
             return Err(EvalError::DivisionByZero);
@@ -1347,15 +1607,8 @@ impl DagArena {
         self.mul(a, inv_b)
     }
 
-    /// Canonical `Add([...])` implementing Spec Section 4.3:
-    /// 1. Flatten nested `Add`
-    /// 2. Fold numeric constants; drop exact `0` ONLY (keep inexact `0.0`!)
-    /// 3. Merge like bases: `c1 * base + c2 * base -> (c1 + c2) * base` (drop if exact `0`)
-    /// 4. Re-flatten if any `Add` base had coefficients sum to `1` (e.g. `2*(x + y) - (x + y)`)
-    /// 5. Sort terms by base under `total_cmp` and unwrap `Add([]) -> 0`, `Add([x]) -> x`
     pub fn add_many(&mut self, mut current_args: Vec<Value>) -> Result<Value, EvalError> {
         loop {
-            // Step 1: Flatten nested Add
             let mut flat = Vec::with_capacity(current_args.len());
             for arg in current_args {
                 if let Value::Expr(id) = arg {
@@ -1367,7 +1620,6 @@ impl DagArena {
                 flat.push(arg);
             }
 
-            // Step 2 & 3: Fold numeric constants and extract `(coeff, base)` for non-numbers
             let mut const_sum = Value::Int(0);
             let mut terms: Vec<(Value, Value)> = Vec::new();
 
@@ -1380,7 +1632,6 @@ impl DagArena {
                 }
             }
 
-            // Sort terms by base so identical bases are adjacent
             terms.sort_by(|(_, b1), (_, b2)| self.total_cmp(*b1, *b2));
 
             let mut merged_args: Vec<Value> = Vec::new();
@@ -1397,7 +1648,6 @@ impl DagArena {
                     coeff_acc = self.add_numbers(coeff_acc, terms[j].0)?;
                     j += 1;
                 }
-                // Strict 0 vs 0.0 policy: drop ONLY if coeff_acc is exact 0!
                 if !coeff_acc.is_exact_zero() {
                     let rebuilt = if coeff_acc.is_exact_one() {
                         if let Value::Expr(id) = base {
@@ -1415,7 +1665,6 @@ impl DagArena {
             }
 
             if exposed_nested_add {
-                // Strictly fewer `Mul(c, Add(...))` wrappers remain; re-flatten and merge.
                 current_args = merged_args;
                 continue;
             }
@@ -1428,8 +1677,6 @@ impl DagArena {
         }
     }
 
-    /// Splits a non-numeric term into `(numeric_coeff, canonical_base)` for `Add` like-term grouping.
-    /// E.g., `Mul(3, x, y)` -> `(3, Mul(x, y))`; `x` -> `(1, x)`.
     fn split_additive_term(&mut self, term: Value) -> Result<(Value, Value), EvalError> {
         if let Value::Expr(id) = term {
             if self.node(id).head == HeadId::MUL {
@@ -1449,7 +1696,6 @@ impl DagArena {
         Ok((Value::Int(1), term))
     }
 
-    /// Rebuilds `coeff * base` where `base` is already a canonical non-numeric product or atom.
     fn build_coeff_times_base(&mut self, coeff: Value, base: Value) -> Result<Value, EvalError> {
         if coeff.is_exact_zero() {
             return Ok(Value::Int(0));
@@ -1469,16 +1715,8 @@ impl DagArena {
         self.intern_raw(HeadId::MUL, args).map(Value::Expr)
     }
 
-    /// Canonical `Mul([...])` implementing Spec Section 4.4:
-    /// 1. Flatten nested `Mul`
-    /// 2. Exact `0` annihilates finite products (`0 * x -> 0`), whereas inexact `0.0` does NOT (`0.0 * x -> Mul(0.0, x)`)!
-    /// 3. Fold numeric factors into at most one leading constant; drop exact `1`
-    /// 4. Group like bases: `Pow(base, e1) * Pow(base, e2) -> Pow(base, Add(e1, e2))`
-    /// 5. Re-normalize if exponent merging unwraps a `Mul` base or collapses a nested `Pow`
-    /// 6. Sort non-numeric factors by base under `total_cmp` and unwrap `Mul([]) -> 1`, `Mul([x]) -> x`
     pub fn mul_many(&mut self, mut current_args: Vec<Value>) -> Result<Value, EvalError> {
         loop {
-            // Step 1: Flatten nested Mul
             let mut flat = Vec::with_capacity(current_args.len());
             for arg in current_args {
                 if let Value::Expr(id) = arg {
@@ -1490,7 +1728,6 @@ impl DagArena {
                 flat.push(arg);
             }
 
-            // Step 2: Check for exact zero annihilation (guarding against non-finite floats)
             if flat.iter().any(|v| v.is_exact_zero()) {
                 for &v in &flat {
                     if let Value::Float(fl) = v {
@@ -1504,7 +1741,6 @@ impl DagArena {
                 return Ok(Value::Int(0));
             }
 
-            // Step 3: Fold numeric constants & split `(base, exponent)` pairs
             let mut coeff = Value::Int(1);
             let mut factors: Vec<(Value, Value)> = Vec::new();
 
@@ -1521,7 +1757,6 @@ impl DagArena {
                 return Ok(coeff);
             }
 
-            // Step 4: Sort by base and merge exponents via canonical `add`
             factors.sort_by(|(b1, _), (b2, _)| self.total_cmp(*b1, *b2));
 
             let mut merged_factors: Vec<(Value, Value)> = Vec::new();
@@ -1559,7 +1794,6 @@ impl DagArena {
             }
 
             if needs_repass {
-                // `Pow` unwrapped a `Mul` or collapsed a nested `Pow`, strictly decreasing nesting depth.
                 let mut next_args = Vec::with_capacity(merged_factors.len() + 1);
                 if !coeff.is_exact_one() {
                     next_args.push(coeff);
@@ -1573,9 +1807,6 @@ impl DagArena {
 
             merged_factors.sort_by(|(b1, _), (b2, _)| self.total_cmp(*b1, *b2));
 
-            // Distribute scalar numeric constant over a single `Add` factor:
-            // `c * (t_1 + ... + t_k) -> c*t_1 + ... + c*t_k` in O(k log k), so `-(x + y)` and
-            // `(3*x + y) - (x + y) -> 2*x` cancel cleanly while symbolic `(a + b) * c` stays factored.
             if !coeff.is_exact_one() && merged_factors.len() == 1 {
                 if let Value::Expr(id) = merged_factors[0].1 {
                     if self.node(id).head == HeadId::ADD {
@@ -1605,7 +1836,7 @@ impl DagArena {
         }
     }
 
-    fn split_multiplicative_factor(&self, factor: Value) -> (Value, Value) {
+    pub(crate) fn split_multiplicative_factor(&self, factor: Value) -> (Value, Value) {
         if let Value::Expr(id) = factor {
             if self.node(id).head == HeadId::POW {
                 let args = self.args_of(id);
@@ -1615,17 +1846,7 @@ impl DagArena {
         (factor, Value::Int(1))
     }
 
-    /// Canonical `Pow(base, exp)` implementing Spec Section 4.5:
-    /// - `Pow(0, 0)` -> `Err(DomainError)`
-    /// - `Pow(0, negative)` -> `Err(DivisionByZero)`
-    /// - `Pow(x, 0) -> 1` (when `x` is not exact `0` / `0.0`)
-    /// - `Pow(x, 1) -> x`, `Pow(1, x) -> 1`
-    /// - Concrete exact integer power of exact `Int`/`Rational` -> exact `Int`/`Rational` (or `IntegerOverflow`)
-    /// - Concrete `Float` power -> `Float`
-    /// - Branch-cut safe `Pow(Pow(x, a), b) -> Pow(x, Mul(a, b))` ONLY when `b` is an exact integer
-    ///   OR `x` is declared with `Domain::Positive`!
     pub fn pow(&mut self, base: Value, exp: Value) -> Result<Value, EvalError> {
-        // Check 0^exp edge cases
         if base.is_exact_zero() {
             if exp.is_exact_zero() {
                 return Err(EvalError::DomainError("0^0 is undefined"));
@@ -1664,7 +1885,6 @@ impl DagArena {
             }
         }
 
-        // Identity rules
         if exp.is_exact_zero() {
             return Ok(Value::Int(1));
         }
@@ -1675,13 +1895,10 @@ impl DagArena {
             return Ok(Value::Int(1));
         }
 
-        // Concrete numeric evaluation
         if base.is_number() && exp.is_number() {
-            // Exact base ^ exact integer exponent -> Exact Int/Rational (never falls through to symbolic!)
             if let (Some(r_base), Some(i_exp)) = (base.as_exact_rational(), exp.as_exact_integer()) {
                 return Ok(Value::from_rational(r_base.checked_pow_i128(i_exp)?));
             }
-            // Float contagion if either is Float
             if matches!(base, Value::Float(_)) || matches!(exp, Value::Float(_)) {
                 let bf = base.as_f64_lossy().unwrap();
                 let ef = exp.as_f64_lossy().unwrap();
@@ -1693,11 +1910,8 @@ impl DagArena {
                 }
                 return Ok(Value::float(res));
             }
-            // Note: Exact non-integer rational power like `2^(1/2)` (i.e. `sqrt(2)`) stays symbolic exact `Pow(2, 1/2)`!
         }
 
-        // Branch-cut-safe nested power collapse: `(x^a)^b -> x^(a*b)`
-        // Allowed ONLY when `b` is an exact integer OR inner base `x` has `Domain::Positive`.
         if let Value::Expr(base_id) = base {
             if self.node(base_id).head == HeadId::POW {
                 let inner_args = self.args_of(base_id);
@@ -1716,22 +1930,135 @@ impl DagArena {
         self.intern_raw(HeadId::POW, vec![base, exp]).map(Value::Expr)
     }
 
-    fn is_known_positive(&self, v: Value) -> bool {
+    /// True if `v` is statically known to be strictly positive (`> 0`).
+    pub fn is_known_positive(&self, v: Value) -> bool {
         match v {
             Value::Int(n) => n > 0,
             Value::Rational(r) => r.num > 0,
             Value::Float(fl) => fl.get() > 0.0,
             Value::Sym(sid) => self.sym_meta(sid).domain == Domain::Positive,
+            Value::Expr(id) => match self.node(id).head {
+                HeadId::EXP => {
+                    let arg = self.args_of(id)[0];
+                    self.is_known_real(arg)
+                }
+                HeadId::POW => {
+                    let args = self.args_of(id);
+                    self.is_known_positive(args[0]) && self.is_known_real(args[1])
+                }
+                HeadId::MUL | HeadId::ADD => {
+                    self.args_of(id).iter().all(|&a| self.is_known_positive(a))
+                }
+                _ => false,
+            },
             _ => false,
         }
     }
 
+    /// True if `v` is statically known to be real-valued.
+    pub fn is_known_real(&self, v: Value) -> bool {
+        match v {
+            Value::Int(_) | Value::Rational(_) => true,
+            Value::Float(fl) => !fl.get().is_nan(),
+            Value::Sym(sid) => matches!(
+                self.sym_meta(sid).domain,
+                Domain::Real | Domain::Positive | Domain::Integer
+            ),
+            _ => false,
+        }
+    }
+
+    /// `chop(expr, tol)` (`SPEC.md` §4.3): replaces floats with `|f| < tol` by exact `0` across the DAG.
+    pub fn chop(&mut self, root: Value, tol: f64) -> Result<Value, EvalError> {
+        if tol < 0.0 || tol.is_nan() {
+            return Err(EvalError::DomainError("`chop` tolerance must be >= 0"));
+        }
+        let mut memo: HashMap<Value, Value> = HashMap::new();
+        let mut stack: Vec<(Value, bool)> = vec![(root, false)];
+        while let Some((cur, expanded)) = stack.pop() {
+            if memo.contains_key(&cur) {
+                continue;
+            }
+            match cur {
+                Value::Float(fl) => {
+                    let out = if fl.get().abs() < tol {
+                        Value::Int(0)
+                    } else {
+                        cur
+                    };
+                    memo.insert(cur, out);
+                }
+                Value::Expr(id) if !expanded => {
+                    stack.push((cur, true));
+                    for &(_, kv) in self.kwargs_of(id).iter().rev() {
+                        stack.push((kv, false));
+                    }
+                    for &a in self.args_of(id).iter().rev() {
+                        stack.push((a, false));
+                    }
+                }
+                Value::Expr(id) => {
+                    let head = self.node(id).head;
+                    let orig_args = self.args_of(id).to_vec();
+                    let orig_kwargs = self.kwargs_of(id).to_vec();
+                    let mut changed = false;
+                    let mut new_args = Vec::with_capacity(orig_args.len());
+                    for a in orig_args {
+                        let ma = memo[&a];
+                        if ma != a {
+                            changed = true;
+                        }
+                        new_args.push(ma);
+                    }
+                    let mut new_kwargs = Vec::with_capacity(orig_kwargs.len());
+                    for (k, v) in orig_kwargs {
+                        let mv = memo[&v];
+                        if mv != v {
+                            changed = true;
+                        }
+                        new_kwargs.push((k, mv));
+                    }
+                    let out = if changed {
+                        self.app_with_kwargs(head, new_args, new_kwargs)?
+                    } else {
+                        cur
+                    };
+                    memo.insert(cur, out);
+                }
+                Value::List(lid) if !expanded => {
+                    stack.push((cur, true));
+                    for child in self.list_buffer(lid).to_values().into_iter().rev() {
+                        stack.push((child, false));
+                    }
+                }
+                Value::List(lid) => {
+                    let orig = self.list_buffer(lid).to_values();
+                    let mut changed = false;
+                    let mut new_items = Vec::with_capacity(orig.len());
+                    for it in orig {
+                        let mit = memo[&it];
+                        if mit != it {
+                            changed = true;
+                        }
+                        new_items.push(mit);
+                    }
+                    let out = if changed {
+                        self.make_list(new_items)
+                    } else {
+                        cur
+                    };
+                    memo.insert(cur, out);
+                }
+                atom => {
+                    memo.insert(atom, atom);
+                }
+            }
+        }
+        Ok(memo[&root])
+    }
+
     // --- Symbolic Relations, Concrete Comparisons & Math Intrinsics ---
 
-    /// Explicit symbolic equation `Eq(lhs, rhs)` (Spec §5.1):
-    /// - Folds `Eq(e, e)` to `Bool(true)` if identical canonical `Value` (excluding `NaN`).
-    /// - Folds to concrete `Value::Bool` when both sides are concrete numbers, booleans, or strings.
-    /// - Otherwise canonicalizes symmetric argument order (`lhs <= rhs` under `total_cmp`) and interns `Expr(Eq(a, b))`.
     pub fn eq_rel(&mut self, lhs: Value, rhs: Value) -> Result<Value, EvalError> {
         if lhs.is_number() && rhs.is_number() {
             return match self.numeric_cmp(lhs, rhs) {
@@ -1756,7 +2083,6 @@ impl DagArena {
         self.intern_raw(HeadId::EQ, vec![a, b]).map(Value::Expr)
     }
 
-    /// Explicit symbolic disequality `Ne(lhs, rhs)` (Spec §5.1).
     pub fn ne_rel(&mut self, lhs: Value, rhs: Value) -> Result<Value, EvalError> {
         if lhs.is_number() && rhs.is_number() {
             return match self.numeric_cmp(lhs, rhs) {
@@ -1797,27 +2123,22 @@ impl DagArena {
         self.intern_raw(head, vec![lhs, rhs]).map(Value::Expr)
     }
 
-    /// Symbolic `<` (`Lt(lhs, rhs)`): folds concrete numbers to `Bool`, lifts symbolic inputs.
     pub fn lt_rel(&mut self, lhs: Value, rhs: Value) -> Result<Value, EvalError> {
         self.ordered_rel(HeadId::LT, lhs, rhs, |o| o == Ordering::Less)
     }
 
-    /// Symbolic `<=` (`Le(lhs, rhs)`): folds concrete numbers to `Bool`, lifts symbolic inputs.
     pub fn le_rel(&mut self, lhs: Value, rhs: Value) -> Result<Value, EvalError> {
         self.ordered_rel(HeadId::LE, lhs, rhs, |o| o != Ordering::Greater)
     }
 
-    /// Symbolic `>` (`Gt(lhs, rhs)`): folds concrete numbers to `Bool`, lifts symbolic inputs.
     pub fn gt_rel(&mut self, lhs: Value, rhs: Value) -> Result<Value, EvalError> {
         self.ordered_rel(HeadId::GT, lhs, rhs, |o| o == Ordering::Greater)
     }
 
-    /// Symbolic `>=` (`Ge(lhs, rhs)`): folds concrete numbers to `Bool`, lifts symbolic inputs.
     pub fn ge_rel(&mut self, lhs: Value, rhs: Value) -> Result<Value, EvalError> {
         self.ordered_rel(HeadId::GE, lhs, rhs, |o| o != Ordering::Less)
     }
 
-    /// Concrete `==` structural equality (`O(1)` canonical `Value` equality, with exact value equality on concrete numbers).
     pub fn structural_eq(&self, lhs: Value, rhs: Value) -> bool {
         if lhs.is_number() && rhs.is_number() {
             return self.numeric_cmp(lhs, rhs) == Some(Ordering::Equal);
@@ -1843,7 +2164,6 @@ impl DagArena {
         }
     }
 
-    /// Concrete ordering `<` (requires concrete numbers; raises `TypeError` on symbolic operands per Spec §5.1).
     pub fn concrete_lt(&self, lhs: Value, rhs: Value) -> Result<bool, EvalError> {
         self.concrete_ord_cmp(lhs, rhs, |o| o == Ordering::Less)
     }
@@ -1860,7 +2180,6 @@ impl DagArena {
         self.concrete_ord_cmp(lhs, rhs, |o| o != Ordering::Less)
     }
 
-    /// Unified `sin(x)`: float -> `f64::sin`, exact `0` -> exact `0`, symbolic/other exact -> `Expr(sin(x))`.
     pub fn sin(&mut self, x: Value) -> Result<Value, EvalError> {
         match x {
             Value::Float(fl) => {
@@ -1876,7 +2195,6 @@ impl DagArena {
         }
     }
 
-    /// Unified `cos(x)`: float -> `f64::cos`, exact `0` -> exact `1`, symbolic/other exact -> `Expr(cos(x))`.
     pub fn cos(&mut self, x: Value) -> Result<Value, EvalError> {
         match x {
             Value::Float(fl) => {
@@ -1892,7 +2210,6 @@ impl DagArena {
         }
     }
 
-    /// Unified `exp(x)`: float -> `f64::exp`, exact `0` -> exact `1`, symbolic -> `Expr(exp(x))`.
     pub fn exp(&mut self, x: Value) -> Result<Value, EvalError> {
         match x {
             Value::Float(fl) => {
@@ -1908,7 +2225,6 @@ impl DagArena {
         }
     }
 
-    /// Unified `ln(x)`: exact `0` -> `DomainError`, exact `1` -> exact `0`, positive float -> `f64::ln`, else `Expr(ln(x))`.
     pub fn ln(&mut self, x: Value) -> Result<Value, EvalError> {
         match x {
             v if v.is_exact_zero() => Err(EvalError::DomainError("ln(0) is undefined")),
@@ -2006,20 +2322,66 @@ impl DagArena {
         }
     }
 
+    /// Constructs a symbolic expression node with canonical `KeyId`-sorted keyword arguments (`SPEC.md` §3.1).
+    pub fn app_with_kwargs(
+        &mut self,
+        head: HeadId,
+        args: Vec<Value>,
+        kwargs: Vec<(KeyId, Value)>,
+    ) -> Result<Value, EvalError> {
+        if kwargs.is_empty() {
+            return self.app(head, args);
+        }
+        if head.0 < HeadId::FIRST_USER_HEAD {
+            let first_key = self.resolve_key(kwargs[0].0).to_string();
+            return Err(EvalError::UnknownKeywordArg { key: first_key });
+        }
+        self.intern_raw_with_kwargs(head, args, kwargs)
+            .map(Value::Expr)
+    }
+
     // --- Low-Level Hash-Consing Interner ---
 
     fn intern_raw(&mut self, head: HeadId, args: Vec<Value>) -> Result<ExprId, EvalError> {
+        self.intern_raw_with_kwargs(head, args, Vec::new())
+    }
+
+    fn intern_raw_with_kwargs(
+        &mut self,
+        head: HeadId,
+        args: Vec<Value>,
+        mut kwargs: Vec<(KeyId, Value)>,
+    ) -> Result<ExprId, EvalError> {
         let len = u16::try_from(args.len()).map_err(|_| EvalError::ArityLimitExceeded {
             found: args.len(),
             max: u16::MAX as usize,
         })?;
+        let kw_len = u16::try_from(kwargs.len()).map_err(|_| EvalError::ArityLimitExceeded {
+            found: kwargs.len(),
+            max: u16::MAX as usize,
+        })?;
 
-        let key = NodeKey { head, args };
+        if kwargs.len() > 1 {
+            kwargs.sort_by_key(|&(k, _)| k);
+            for w in kwargs.windows(2) {
+                if w[0].0 == w[1].0 {
+                    let key_name = self.resolve_key(w[0].0).to_string();
+                    return Err(EvalError::DuplicateKeywordArg { key: key_name });
+                }
+            }
+        }
+
+        let key = NodeKey { head, args, kwargs };
         if let Some(&existing_id) = self.intern.get(&key) {
             return Ok(existing_id);
         }
 
         let start = self.args_pool.len() as u32;
+        let kw_start = if kw_len == 0 {
+            0
+        } else {
+            self.kwargs_pool.len() as u32
+        };
         let mut sym_bloom = 0u64;
         let mut max_child_depth = 0u16;
         let mut size = 1u32;
@@ -2032,6 +2394,14 @@ impl DagArena {
             self.args_pool.push(arg);
         }
 
+        for &(kid, kv) in &key.kwargs {
+            let (b, d, s) = self.value_metadata(kv);
+            sym_bloom |= b;
+            max_child_depth = max_child_depth.max(d);
+            size = size.saturating_add(s);
+            self.kwargs_pool.push((kid, kv));
+        }
+
         let raw_idx = (self.nodes.len() as u32)
             .checked_add(1)
             .and_then(NonZeroU32::new)
@@ -2041,6 +2411,10 @@ impl DagArena {
         self.nodes.push(ExprNode {
             head,
             args: ArgSpan { start, len },
+            kwargs: KwargSpan {
+                start: kw_start,
+                len: kw_len,
+            },
             depth: max_child_depth.saturating_add(1),
             size,
             sym_bloom,
@@ -2068,6 +2442,11 @@ impl DagArena {
                     }
                     if !expanded {
                         stack.push((val, true));
+                        for &(_, kv) in self.kwargs_of(id).iter().rev() {
+                            if matches!(kv, Value::Expr(_) | Value::List(_)) {
+                                stack.push((kv, false));
+                            }
+                        }
                         for &arg in self.args_of(id).iter().rev() {
                             if matches!(arg, Value::Expr(_) | Value::List(_)) {
                                 stack.push((arg, false));
@@ -2128,6 +2507,7 @@ impl DagArena {
             Value::Bool(b) => b.to_string(),
             Value::Str(sid) => format!("{:?}", self.resolve_str(sid)),
             Value::Sym(sid) => self.sym_meta(sid).name.clone(),
+            Value::Rule(rid) => format!("<rule:{}>", self.rule_name(rid)),
             Value::Expr(_) | Value::List(_) => unreachable!(),
         }
     }
@@ -2164,15 +2544,16 @@ impl DagArena {
     ) -> String {
         let node = self.node(id);
         let args = self.args_of(id);
+        let kwargs = self.kwargs_of(id);
         match node.head {
-            HeadId::ADD => {
+            HeadId::ADD if kwargs.is_empty() => {
                 let parts: Vec<String> = args
                     .iter()
                     .map(|&a| self.lookup_formatted(a, expr_memo, list_memo))
                     .collect();
                 parts.join(" + ")
             }
-            HeadId::MUL => {
+            HeadId::MUL if kwargs.is_empty() => {
                 let parts: Vec<String> = args
                     .iter()
                     .map(|&a| {
@@ -2187,7 +2568,7 @@ impl DagArena {
                     .collect();
                 parts.join("*")
             }
-            HeadId::POW => {
+            HeadId::POW if kwargs.is_empty() => {
                 let b = args[0];
                 let e = args[1];
                 let b_raw = self.lookup_formatted(b, expr_memo, list_memo);
@@ -2204,7 +2585,7 @@ impl DagArena {
                 };
                 format!("{b_str}^{e_str}")
             }
-            HeadId::INDEX => {
+            HeadId::INDEX if kwargs.is_empty() => {
                 format!(
                     "{}[{}]",
                     self.lookup_formatted(args[0], expr_memo, list_memo),
@@ -2213,10 +2594,15 @@ impl DagArena {
             }
             head => {
                 let name = self.head_name(head);
-                let rendered: Vec<String> = args
-                    .iter()
-                    .map(|&a| self.lookup_formatted(a, expr_memo, list_memo))
-                    .collect();
+                let mut rendered: Vec<String> = Vec::with_capacity(args.len() + kwargs.len());
+                for &a in args {
+                    rendered.push(self.lookup_formatted(a, expr_memo, list_memo));
+                }
+                for &(kid, kv) in kwargs {
+                    let kname = self.resolve_key(kid);
+                    let vstr = self.lookup_formatted(kv, expr_memo, list_memo);
+                    rendered.push(format!("{kname}: {vstr}"));
+                }
                 format!("{name}({})", rendered.join(", "))
             }
         }
@@ -2224,7 +2610,7 @@ impl DagArena {
 }
 
 // ============================================================================
-// 7. Comprehensive Unit Test Suite (Verifying All Step 1 Spec Invariants)
+// 7. Unit Test Suite (Stage 1 + v0.2 Canonical kwargs, RuleSet Lists & chop)
 // ============================================================================
 
 #[cfg(test)]
@@ -2237,18 +2623,62 @@ mod tests {
         let a = arena.sym("a");
         let b = arena.sym("b");
 
-        // Construct `(b + a) + (a + 0)`
         let b_plus_a = arena.add(b, a).unwrap();
         let a_plus_0 = arena.add(a, Value::int(0)).unwrap();
         let lhs = arena.add(b_plus_a, a_plus_0).unwrap();
 
-        // Construct `2*a + b`
         let two_a = arena.mul(Value::int(2), a).unwrap();
         let rhs = arena.add(two_a, b).unwrap();
 
-        // Must resolve to the EXACT same hash-consed ExprId!
         assert_eq!(lhs, rhs);
         assert_eq!(arena.format_value(lhs), "2*a + b");
+    }
+
+    #[test]
+    fn canonical_kwargs_hash_consing_ordering_and_bloom() {
+        let mut arena = DagArena::new();
+        let x = arena.sym("x");
+        let y = arena.sym("y");
+        let h = arena.intern_head("h");
+        let ka = arena.intern_key("a");
+        let kb = arena.intern_key("b");
+
+        // Spec §3.1: `h(x, a: 1, b: y)` and `h(x, b: y, a: 1)` hash-cons to the exact same `ExprId`!
+        let e1 = arena
+            .app_with_kwargs(h, vec![x], vec![(ka, Value::int(1)), (kb, y)])
+            .unwrap();
+        let e2 = arena
+            .app_with_kwargs(h, vec![x], vec![(kb, y), (ka, Value::int(1))])
+            .unwrap();
+        assert_eq!(e1, e2);
+        assert_eq!(arena.format_value(e1), "h(x, a: 1, b: y)");
+
+        // Bloom filter & `contains_sym` include keyword argument values!
+        let Value::Sym(yid) = y else { unreachable!() };
+        assert!(arena.contains_sym(e1, yid));
+
+        let Value::Expr(eid) = e1 else { unreachable!() };
+        assert_eq!(arena.expr_kwarg(eid, ka), Some(Value::int(1)));
+        assert_eq!(arena.expr_kwarg(eid, kb), Some(y));
+
+        // Verify `total_cmp` strict ordering across `kwargs` and `Value::Rule`
+        let e3 = arena
+            .app_with_kwargs(h, vec![x], vec![(ka, Value::int(2)), (kb, y)])
+            .unwrap();
+        assert_eq!(arena.total_cmp(e1, e3), Ordering::Less);
+        assert_eq!(arena.total_cmp(e3, e1), Ordering::Greater);
+        let r = arena
+            .compile_rule(Rule::new("id", Pat::var("z"), Rhs::var("z")))
+            .unwrap();
+        let lx = arena.make_list(vec![x]);
+        assert_eq!(arena.total_cmp(e1, r), Ordering::Less);
+        assert_eq!(arena.total_cmp(lx, r), Ordering::Less);
+
+        // Duplicate keyword keys are rejected with `DuplicateKeywordArg`
+        assert_eq!(
+            arena.app_with_kwargs(h, vec![x], vec![(ka, Value::int(1)), (ka, Value::int(2))]),
+            Err(EvalError::DuplicateKeywordArg { key: "a".into() })
+        );
     }
 
     #[test]
@@ -2257,7 +2687,6 @@ mod tests {
         let x = arena.sym("x");
         let y = arena.sym("y");
 
-        // (3*x + y) - (x + y) == 2*x
         let three_x = arena.mul(Value::int(3), x).unwrap();
         let e1 = arena.add(three_x, y).unwrap();
         let e2 = arena.add(x, y).unwrap();
@@ -2265,38 +2694,36 @@ mod tests {
 
         let expected = arena.mul(Value::int(2), x).unwrap();
         assert_eq!(diff, expected);
-
-        // x - x == exact 0
         assert_eq!(arena.sub(x, x).unwrap(), Value::int(0));
     }
 
     #[test]
-    fn strict_exact_zero_vs_inexact_float_zero_policy() {
+    fn strict_exact_zero_vs_inexact_float_zero_and_chop() {
         let mut arena = DagArena::new();
         let x = arena.sym("x");
 
-        // Exact 0 annihilates symbolic x and finite floats: `(0 * 5.0) * x == 0 * (5.0 * x) == 0`
         assert_eq!(arena.mul(Value::int(0), x).unwrap(), Value::int(0));
         assert_eq!(arena.add(Value::int(0), x).unwrap(), x);
         assert_eq!(arena.mul(Value::int(0), Value::float(5.0)).unwrap(), Value::int(0));
         assert_eq!(arena.div(Value::int(0), Value::float(5.0)).unwrap(), Value::int(0));
 
-        // Inexact 0.0 does NOT annihilate symbolic x!
         let float_zero_mul = arena.mul(Value::float(0.0), x).unwrap();
         assert_ne!(float_zero_mul, Value::int(0));
-        assert_ne!(float_zero_mul, Value::float(0.0));
         assert_eq!(arena.format_value(float_zero_mul), "0.0*x");
+
+        // `chop(1e-15 * x + 2.0, 1e-12)` -> `2.0` (exact 0 annihilates `x`!)
+        let tiny_x = arena.mul(Value::float(1e-15), x).unwrap();
+        let expr = arena.add(tiny_x, Value::float(2.0)).unwrap();
+        assert_eq!(arena.chop(expr, 1e-12).unwrap(), Value::float(2.0));
 
         let float_zero_add = arena.add(Value::float(0.0), x).unwrap();
         assert_ne!(float_zero_add, x);
         assert_eq!(arena.format_value(float_zero_add), "0.0 + x");
 
-        // Cancelling float coefficients `1.5*x - 1.5*x` leaves `0.0*x`, whereas `3*x - 3*x` leaves `0`
         let f1 = arena.mul(Value::float(1.5), x).unwrap();
         let f_cancel = arena.sub(f1, f1).unwrap();
         assert_eq!(f_cancel, float_zero_mul);
 
-        // Float64 encapsulates -0.0 -> +0.0 normalization
         assert_eq!(Value::float(-0.0), Value::float(0.0));
     }
 
@@ -2304,21 +2731,17 @@ mod tests {
     fn numeric_tower_exact_rationals_and_float_contagion() {
         let mut arena = DagArena::new();
 
-        // 1 / 3 + 1 / 6 == 1 / 2 (exact Rational)
         let one_third = arena.div(Value::int(1), Value::int(3)).unwrap();
         let one_sixth = arena.div(Value::int(1), Value::int(6)).unwrap();
         let half = arena.add(one_third, one_sixth).unwrap();
         assert_eq!(half, Value::rational(1, 2).unwrap());
 
-        // 1 / 2 + 1 / 2 == Int(1) (auto-demotes to Int when den == 1)
         let one = arena.add(half, half).unwrap();
         assert_eq!(one, Value::int(1));
 
-        // Float contagion: 1/2 + 0.5 == Float(1.0)
         let inexact_one = arena.add(half, Value::float(0.5)).unwrap();
         assert_eq!(inexact_one, Value::float(1.0));
 
-        // Division by zero raises typed error
         assert_eq!(
             arena.div(Value::int(1), Value::int(0)),
             Err(EvalError::DivisionByZero)
@@ -2333,34 +2756,27 @@ mod tests {
     #[test]
     fn mul_exponent_merging_and_branch_cut_safety() {
         let mut arena = DagArena::new();
-        let x = arena.sym("x"); // Domain::Complex (default)
+        let x = arena.sym("x");
         let p = arena.decl_sym("p", Domain::Positive);
         let half = Value::rational(1, 2).unwrap();
 
-        // x^2 * x^3 -> x^5
         let x2 = arena.pow(x, Value::int(2)).unwrap();
         let x3 = arena.pow(x, Value::int(3)).unwrap();
         let x5 = arena.mul(x2, x3).unwrap();
         assert_eq!(x5, arena.pow(x, Value::int(5)).unwrap());
-
-        // x / x -> 1
         assert_eq!(arena.div(x, x).unwrap(), Value::int(1));
 
-        // Branch-cut safety: `(x^2)^(1/2)` MUST NOT collapse to `x` for general Complex/Real `x`!
         let sqrt_x2 = arena.pow(x2, half).unwrap();
         assert_ne!(sqrt_x2, x);
         assert_eq!(arena.format_value(sqrt_x2), "(x^2)^(1/2)");
 
-        // However `(x^(1/2))^2` (outer exponent is exact Int) DOES collapse to `x`:
         let sqrt_x = arena.pow(x, half).unwrap();
         assert_eq!(arena.pow(sqrt_x, Value::int(2)).unwrap(), x);
 
-        // And `(p^2)^(1/2)` where `sym p: Positive` DOES collapse to `p`!
         let p2 = arena.pow(p, Value::int(2)).unwrap();
         let sqrt_p2 = arena.pow(p2, half).unwrap();
         assert_eq!(sqrt_p2, p);
 
-        // 0^0 is a DomainError
         assert!(matches!(
             arena.pow(Value::int(0), Value::int(0)),
             Err(EvalError::DomainError(_))
@@ -2372,15 +2788,13 @@ mod tests {
         let mut arena = DagArena::new();
         let x = arena.sym("x");
 
-        // Eq(x^2 + 1, 0) builds canonical symbolic relation
         let x2 = arena.pow(x, Value::int(2)).unwrap();
         let x2_plus_1 = arena.add(x2, Value::int(1)).unwrap();
         let eq1 = arena.eq_rel(x2_plus_1, Value::int(0)).unwrap();
         let eq2 = arena.eq_rel(Value::int(0), x2_plus_1).unwrap();
-        assert_eq!(eq1, eq2); // Symmetric canonicalization
+        assert_eq!(eq1, eq2);
         assert_eq!(arena.format_value(eq1), "Eq(0, 1 + x^2)");
 
-        // Eq(4, 4) and Eq(4, 4.0) both fold to concrete Bool(true); Ne(4, 4.0) folds to Bool(false)
         assert_eq!(
             arena.eq_rel(Value::int(4), Value::int(4)).unwrap(),
             Value::Bool(true)
@@ -2395,7 +2809,6 @@ mod tests {
         );
         assert!(arena.structural_eq(Value::int(4), Value::float(4.0)));
 
-        // Concrete `1 < 1.0` MUST be false (exact mathematical comparison, not AST tie-breaker!)
         assert!(!arena.concrete_lt(Value::int(1), Value::float(1.0)).unwrap());
         assert!(arena.concrete_le(Value::int(1), Value::float(1.0)).unwrap());
         assert_eq!(
@@ -2407,7 +2820,6 @@ mod tests {
             Value::Bool(true)
         );
 
-        // Concrete `<` rejects symbolic operands with helpful TypeError
         assert!(matches!(
             arena.concrete_lt(x, Value::int(0)),
             Err(EvalError::TypeError(_))
@@ -2421,16 +2833,13 @@ mod tests {
 
         let list = arena.make_list(vec![Value::int(10), Value::int(20), Value::int(30)]);
         let list_dup = arena.make_list(vec![Value::int(10), Value::int(20), Value::int(30)]);
-        // Identical lists share the same ListId (`O(1)` equality!)
         assert_eq!(list, list_dup);
 
-        // Verify DenseInt representation was automatically selected
         let Value::List(lid) = list else {
             panic!("expected List");
         };
         assert!(matches!(arena.list_buffer(lid), ListBuffer::DenseInt(_)));
 
-        // 1-based indexing: xs[1] == 10, xs[3] == 30, xs[2..3] == [20, 30]
         assert_eq!(arena.index(list, Value::int(1)).unwrap(), Value::int(10));
         assert_eq!(arena.index(list, Value::int(3)).unwrap(), Value::int(30));
         assert_eq!(
@@ -2438,7 +2847,6 @@ mod tests {
             arena.make_list(vec![Value::int(20), Value::int(30)])
         );
 
-        // Appending a symbol promotes DenseInt -> Generic seamlessly
         let promoted = arena.list_push(lid, i);
         let Value::List(plid) = promoted else {
             panic!("expected List");
@@ -2446,13 +2854,11 @@ mod tests {
         assert!(matches!(arena.list_buffer(plid), ListBuffer::Generic(_)));
         assert_eq!(arena.index(promoted, Value::int(4)).unwrap(), i);
 
-        // NodeView works uniformly on both List and Expr
         let view = arena.node_view(promoted).unwrap();
         assert_eq!(view.head(&arena), HeadId::LIST);
         assert_eq!(view.len(&arena), 4);
         assert_eq!(view.arg_1based(&arena, 4).unwrap(), i);
 
-        // xs[0] and xs[4] fail with OneBasedIndexOutOfBounds
         assert_eq!(
             arena.index(list, Value::int(0)),
             Err(EvalError::OneBasedIndexOutOfBounds { index: 0, len: 3 })
@@ -2462,7 +2868,6 @@ mod tests {
             Err(EvalError::OneBasedIndexOutOfBounds { index: 4, len: 3 })
         );
 
-        // Symbolic index `xs[i]` or `v[i]` lifts cleanly into an Index expression!
         let v = arena.sym("v");
         let vi = arena.index(v, i).unwrap();
         assert_eq!(arena.format_value(vi), "v[i]");
@@ -2485,21 +2890,17 @@ mod tests {
             _ => unreachable!(),
         };
 
-        // sin(x * y) + 3
         let xy = arena.mul(x, y).unwrap();
         let sin_xy = arena.sin(xy).unwrap();
         let expr = arena.add(sin_xy, Value::int(3)).unwrap();
         assert!(arena.contains_sym(expr, SymId(x_id)));
         assert!(!arena.contains_sym(expr, SymId(z_id)));
 
-        // Regression: symbol nested inside a `List` inside an `Expr` (`[x, y][i]`) MUST set bloom bit!
         let list_xy = arena.make_list(vec![x, y]);
         let indexed = arena.index(list_xy, i).unwrap();
         assert!(arena.contains_sym(indexed, SymId(x_id)));
         assert!(!arena.contains_sym(indexed, SymId(z_id)));
 
-        // Allocate >64 symbols so SymId(0) (`x`) and SymId(64) share bloom bit 0,
-        // and verify shared diamond DAG resolves accurately without exponential blowup.
         let mut collide = x;
         while match collide {
             Value::Sym(SymId(id)) => id < 64,
@@ -2527,10 +2928,8 @@ mod tests {
         let a = arena.sym("a");
         let b = arena.sym("b");
         let u = arena.sym("u");
-
-        // Regression 1 (`add_many` + scalar distribution):
-        // `2*(a + b) - (a + b) + a == 2*a + b`, while symbolic `c*(a + b)` stays factored!
         let c = arena.sym("c");
+
         let a_plus_b = arena.add(a, b).unwrap();
         let two_ab = arena.mul(Value::int(2), a_plus_b).unwrap();
         let neg_ab = arena.neg(a_plus_b).unwrap();
@@ -2545,7 +2944,6 @@ mod tests {
         let neg_c_ab = arena.neg(c_ab).unwrap();
         assert_eq!(arena.add(two_c_ab, neg_c_ab).unwrap(), c_ab);
 
-        // Regression 2 (`mul_many`): `(a*b)^u * (a*b)^(1 - u) * a` must flatten & merge to `a^2 * b`!
         let ab = arena.mul(a, b).unwrap();
         let one_minus_u = arena.sub(Value::int(1), u).unwrap();
         let p1 = arena.pow(ab, u).unwrap();
@@ -2555,7 +2953,6 @@ mod tests {
         let expected_prod = arena.mul(a2, b).unwrap();
         assert_eq!(prod, expected_prod);
 
-        // Regression 3 (`mul_many` nested Pow collapse): `((a^2)^(1/3) * a) * ((a^2)^(1/3))^2 == a^3`
         let third = Value::rational(1, 3).unwrap();
         let y = arena.pow(a2, third).unwrap();
         let y_times_a = arena.mul(y, a).unwrap();
@@ -2569,30 +2966,26 @@ mod tests {
     fn regression_exact_rational_and_mixed_float_total_order() {
         let arena = DagArena::new();
 
-        // Large i128 rationals whose cross-multiplication overflows i128:
         let big = 1_i128 << 100;
         let r_small = Rational::new(big + 1, big + 2).unwrap();
         let r_large = Rational::new(big + 2, big + 3).unwrap();
         assert!(r_small < r_large);
         assert!(r_large > r_small);
 
-        // Exact mixed Rational/Float ordering (previously formed a strict 3-cycle in `total_cmp`!):
         let p53 = 1_i128 << 53;
         let p52 = 1_i128 << 52;
-        let r1 = Value::from_rational(Rational::new(p53 + 3, p53 + 1).unwrap()); // 1 + 2/(2^53 + 1)
-        let r2 = Value::from_rational(Rational::new(p52 + 1, p52).unwrap()); // 1 + 2^-52
-        let f = Value::float(1.0 + f64::EPSILON); // exact 1 + 2^-52
+        let r1 = Value::from_rational(Rational::new(p53 + 3, p53 + 1).unwrap());
+        let r2 = Value::from_rational(Rational::new(p52 + 1, p52).unwrap());
+        let f = Value::float(1.0 + f64::EPSILON);
 
         assert_eq!(arena.numeric_cmp(r1, r2), Some(Ordering::Less));
         assert_eq!(arena.numeric_cmp(r2, f), Some(Ordering::Equal));
         assert_eq!(arena.numeric_cmp(r1, f), Some(Ordering::Less));
 
-        // Strict transitivity of `total_cmp`: r1 < r2 < f (exact < inexact on exact tie) => r1 < f!
         assert_eq!(arena.total_cmp(r1, r2), Ordering::Less);
         assert_eq!(arena.total_cmp(r2, f), Ordering::Less);
         assert_eq!(arena.total_cmp(r1, f), Ordering::Less);
 
-        // Large i64 > 2^53 vs Float(2^53): 2^53 + 1 > 2^53.0
         let i_above = Value::int((1_i64 << 53) + 1);
         let f_pow53 = Value::float((1_i64 << 53) as f64);
         assert!(arena.concrete_gt(i_above, f_pow53).unwrap());
@@ -2603,12 +2996,10 @@ mod tests {
         let mut arena = DagArena::new();
         let x = arena.sym("x");
 
-        // i64::MAX + 1 promotes to exact Rational(n, 1) and formats without `/1`
         let promoted = arena.add(Value::int(i64::MAX), Value::int(1)).unwrap();
         assert!(promoted.is_exact_integer());
         assert_eq!(arena.format_value(promoted), "9223372036854775808");
 
-        // Large integer exponents evaluate or return IntegerOverflow (never silently intern symbolic Pow!)
         assert_eq!(
             arena.pow(Value::int(-1), Value::int(3_000_000_000)).unwrap(),
             Value::int(1)
@@ -2622,7 +3013,6 @@ mod tests {
             Err(EvalError::IntegerOverflow)
         );
 
-        // `app()` routes all built-in heads through canonicalizers
         assert_eq!(arena.app(HeadId::SIN, vec![Value::int(0)]).unwrap(), Value::int(0));
         assert_eq!(arena.app(HeadId::COS, vec![Value::int(0)]).unwrap(), Value::int(1));
         assert_eq!(arena.app(HeadId::EXP, vec![Value::int(0)]).unwrap(), Value::int(1));
@@ -2632,7 +3022,6 @@ mod tests {
             Value::Bool(true)
         );
 
-        // Negative base/exponent in Pow formats unambiguously with parentheses
         let neg2_pow_x = arena.pow(Value::int(-2), x).unwrap();
         assert_eq!(arena.format_value(neg2_pow_x), "(-2)^x");
         let inv_x = arena.div(Value::int(1), x).unwrap();

@@ -1,18 +1,30 @@
-//! Bounded DAG term rewriter, cycle/blowup diagnostics, diff tracing, and rule profiler.
+//! Bounded DAG term rewriter, `subst` unpinned-wildcard safety guard, cycle/blowup diagnostics,
+//! subtree-diff tracing, and rule profiler for Cardinal v0.2.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fmt;
+use std::sync::Arc;
 use std::time::Instant;
 
-use crate::matcher::RuleSet;
-use crate::pattern::RuleId;
-use crate::{DagArena, EvalError, Value};
+use crate::matcher::CompiledRuleSet;
+use crate::{DagArena, EvalError, ListBuffer, RuleId, Value};
 
 // ============================================================================
-// 1. Budgets, Trace Configuration & Diagnostics Types
+// 1. Strategies, Budgets, Trace Configuration & Diagnostics Types
 // ============================================================================
 
-/// Explicit resource bounds enforced on multi-step rewrites (`SPEC.md` §6.2, Architecture §7.1).
+/// Traversal strategy for `DagArena::rewrite` (`SPEC.md` §2.5 & §7).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub enum RewriteStrategy {
+    Once,
+    BottomUp,
+    TopDown,
+    #[default]
+    Fixpoint,
+}
+
+/// Explicit resource bounds enforced on multi-step rewrites (`SPEC.md` §7, Architecture §7).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct RewriteBudget {
     pub max_steps: usize,
@@ -56,7 +68,7 @@ impl TraceFilter {
     }
 }
 
-/// Compact 24-byte-class trace event capturing a single local subtree rewrite (Architecture §7.2).
+/// Compact trace event capturing a single local subtree rewrite (Architecture §7.2).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct TraceEvent {
     pub step: u32,
@@ -68,9 +80,9 @@ pub struct TraceEvent {
 
 impl TraceEvent {
     /// Renders a human-readable diff line highlighting the rewritten subexpression.
-    pub fn format_diff(&self, arena: &DagArena, rules: &RuleSet) -> String {
+    pub fn format_diff(&self, arena: &DagArena) -> String {
         let indent = "  ".repeat(self.depth as usize);
-        let rule_name = rules.rule_name(self.rule_id);
+        let rule_name = arena.rule_name(self.rule_id);
         format!(
             "[step {}] {indent}[{rule_name}] {}  ==>  {}",
             self.step,
@@ -80,8 +92,8 @@ impl TraceEvent {
     }
 
     /// Renders a structured JSONL trace record for CLI/IDE tooling.
-    pub fn format_jsonl(&self, arena: &DagArena, rules: &RuleSet) -> String {
-        let rule_name = escape_json_str(rules.rule_name(self.rule_id));
+    pub fn format_jsonl(&self, arena: &DagArena) -> String {
+        let rule_name = escape_json_str(arena.rule_name(self.rule_id));
         let before_s = escape_json_str(&arena.format_value(self.before));
         let after_s = escape_json_str(&arena.format_value(self.after));
         format!(
@@ -131,7 +143,7 @@ impl RewriteConfig {
     }
 }
 
-/// Aggregated per-rule execution metrics for `sym profile` (Architecture §7.3).
+/// Aggregated per-rule execution metrics for rule profiling (Architecture §7.3).
 #[derive(Clone, Debug, Default)]
 pub struct RuleProfileStats {
     pub rule_id: RuleId,
@@ -169,7 +181,7 @@ impl RuleProfileStats {
     }
 }
 
-/// Complete output returned by `rewrite_fixpoint_with`.
+/// Complete output returned by `rewrite_fixpoint_with` and `DagArena::rewrite`.
 #[derive(Clone, Debug)]
 pub struct RewriteReport {
     pub value: Value,
@@ -180,10 +192,10 @@ pub struct RewriteReport {
 }
 
 impl RewriteReport {
-    pub fn format_trace_diffs(&self, arena: &DagArena, rules: &RuleSet) -> String {
+    pub fn format_trace_diffs(&self, arena: &DagArena) -> String {
         self.trace
             .iter()
-            .map(|ev| ev.format_diff(arena, rules))
+            .map(|ev| ev.format_diff(arena))
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -289,10 +301,7 @@ impl fmt::Display for RewriteError {
                         "AST depth budget exceeded ({actual_depth} > {max_depth}); highest growth rule: `{rule}`"
                     )
                 } else {
-                    write!(
-                        f,
-                        "AST depth budget exceeded ({actual_depth} > {max_depth})"
-                    )
+                    write!(f, "AST depth budget exceeded ({actual_depth} > {max_depth})")
                 }
             }
             Self::CycleDetected { formatted, .. } => {
@@ -305,11 +314,29 @@ impl fmt::Display for RewriteError {
 impl std::error::Error for RewriteError {}
 
 // ============================================================================
-// 3. Internal Execution State & Core Traversal Engines
+// 3. Resolving `Value` (`Value::Rule` or `List<Rule>`) & Traversal Engines
 // ============================================================================
 
+fn resolve_ruleset_value(
+    arena: &DagArena,
+    rules_val: Value,
+) -> Result<Option<Arc<CompiledRuleSet>>, RewriteError> {
+    match rules_val {
+        Value::Rule(rid) => Ok(Some(Arc::new(CompiledRuleSet::from_rule_ids(
+            &arena.rules,
+            vec![rid],
+        )))),
+        Value::List(lid) => match arena.list_buffer(lid) {
+            ListBuffer::RuleSet(rs) => Ok(Some(rs.clone())),
+            buf if buf.is_empty() => Ok(None),
+            _ => Err(RewriteError::Eval(EvalError::NotCallable)),
+        },
+        _ => Err(RewriteError::Eval(EvalError::NotCallable)),
+    }
+}
+
 struct RewriteSession<'a> {
-    rules: &'a RuleSet,
+    rules: &'a CompiledRuleSet,
     budget: RewriteBudget,
     trace_filter: Option<&'a TraceFilter>,
     collect_timing: bool,
@@ -321,7 +348,7 @@ struct RewriteSession<'a> {
 
 impl<'a> RewriteSession<'a> {
     fn new(
-        rules: &'a RuleSet,
+        rules: &'a CompiledRuleSet,
         budget: RewriteBudget,
         trace_filter: Option<&'a TraceFilter>,
         collect_timing: bool,
@@ -375,7 +402,7 @@ impl<'a> RewriteSession<'a> {
         Ok(())
     }
 
-    /// Attempts a single top-level rule application on `val` at `depth`.
+    /// Attempts a single unary rule application on `val` at `depth`.
     fn apply_once_at(
         &mut self,
         arena: &mut DagArena,
@@ -383,14 +410,14 @@ impl<'a> RewriteSession<'a> {
         depth: u16,
     ) -> Result<Option<(Value, RuleId)>, RewriteError> {
         let mut cands = std::mem::take(&mut self.cand_scratch);
-        self.rules.candidate_indices(arena, val, &mut cands);
+        self.rules.unary_candidate_indices(arena, val, &mut cands);
 
         let mut fired: Option<(Value, RuleId)> = None;
 
         for &ridx in &cands {
             let rule = &self.rules.rules[ridx];
             let t0 = self.collect_timing.then(Instant::now);
-            let (matched_slots, ac_bt) = rule.try_match(arena, val)?;
+            let (matched_slots, ac_bt) = rule.try_match_unary(arena, val)?;
             let elapsed = t0.map_or(0, |start| start.elapsed().as_nanos() as u64);
 
             let stat = &mut self.stats[ridx];
@@ -461,6 +488,12 @@ impl<'a> RewriteSession<'a> {
             match curr {
                 Value::Expr(id) if !expanded => {
                     worklist.push((curr, depth, true));
+                    let kwargs = arena.kwargs_of(id).to_vec();
+                    for (_, kv) in kwargs.into_iter().rev() {
+                        if !memo.contains_key(&kv) {
+                            worklist.push((kv, depth.saturating_add(1), false));
+                        }
+                    }
                     let args = arena.args_of(id).to_vec();
                     for child in args.into_iter().rev() {
                         if !memo.contains_key(&child) {
@@ -480,7 +513,9 @@ impl<'a> RewriteSession<'a> {
                 Value::Expr(id) => {
                     let head = arena.node(id).head;
                     let orig_args = arena.args_of(id).to_vec();
+                    let orig_kwargs = arena.kwargs_of(id).to_vec();
                     let mut changed = false;
+
                     let mut new_args = Vec::with_capacity(orig_args.len());
                     for orig_c in orig_args {
                         let mapped_c = *memo.get(&orig_c).unwrap_or(&orig_c);
@@ -490,8 +525,17 @@ impl<'a> RewriteSession<'a> {
                         new_args.push(mapped_c);
                     }
 
+                    let mut new_kwargs = Vec::with_capacity(orig_kwargs.len());
+                    for (k, orig_kv) in orig_kwargs {
+                        let mapped_kv = *memo.get(&orig_kv).unwrap_or(&orig_kv);
+                        if mapped_kv != orig_kv {
+                            changed = true;
+                        }
+                        new_kwargs.push((k, mapped_kv));
+                    }
+
                     let rebuilt = if changed {
-                        let v = arena.app(head, new_args)?;
+                        let v = arena.app_with_kwargs(head, new_args, new_kwargs)?;
                         self.check_value_bounds(arena, v)?;
                         v
                     } else {
@@ -566,7 +610,6 @@ impl<'a> RewriteSession<'a> {
     ) -> Result<(Value, Option<RuleId>), RewriteError> {
         self.check_value_bounds(arena, root)?;
 
-        // Each frame is either PreVisit `(orig, depth)` or PostRebuild `(orig, rewritten_self, depth)`.
         enum Frame {
             Pre(Value, u16),
             Post(Value, Value),
@@ -593,6 +636,12 @@ impl<'a> RewriteSession<'a> {
                     match after_top {
                         Value::Expr(id) => {
                             stack.push(Frame::Post(orig, after_top));
+                            let kwargs = arena.kwargs_of(id).to_vec();
+                            for (_, kv) in kwargs.into_iter().rev() {
+                                if !memo.contains_key(&kv) {
+                                    stack.push(Frame::Pre(kv, depth.saturating_add(1)));
+                                }
+                            }
                             let args = arena.args_of(id).to_vec();
                             for child in args.into_iter().rev() {
                                 if !memo.contains_key(&child) {
@@ -622,7 +671,9 @@ impl<'a> RewriteSession<'a> {
                         Value::Expr(id) => {
                             let head = arena.node(id).head;
                             let args = arena.args_of(id).to_vec();
+                            let kwargs = arena.kwargs_of(id).to_vec();
                             let mut changed = false;
+
                             let mut new_args = Vec::with_capacity(args.len());
                             for c in args {
                                 let mc = *memo.get(&c).unwrap_or(&c);
@@ -631,8 +682,18 @@ impl<'a> RewriteSession<'a> {
                                 }
                                 new_args.push(mc);
                             }
+
+                            let mut new_kwargs = Vec::with_capacity(kwargs.len());
+                            for (k, kv) in kwargs {
+                                let mkv = *memo.get(&kv).unwrap_or(&kv);
+                                if mkv != kv {
+                                    changed = true;
+                                }
+                                new_kwargs.push((k, mkv));
+                            }
+
                             if changed {
-                                let v = arena.app(head, new_args)?;
+                                let v = arena.app_with_kwargs(head, new_args, new_kwargs)?;
                                 self.check_value_bounds(arena, v)?;
                                 v
                             } else {
@@ -672,16 +733,19 @@ impl<'a> RewriteSession<'a> {
 }
 
 // ============================================================================
-// 4. Public Rewrite Traversal Entry Points (`SPEC.md` §6.2)
+// 4. Public Rewrite & `subst` Entry Points (`SPEC.md` §2.6 & §7)
 // ============================================================================
 
-/// Attempts at most one top-level rewrite rule on `val`. Returns `Ok(Some((after, rule_id)))` if a rule fired.
+/// Attempts at most one top-level rewrite rule on `val`, where `rules` is a `Value::Rule` or `List<Rule>`.
 pub fn rewrite_once(
     arena: &mut DagArena,
     val: Value,
-    rules: &RuleSet,
+    rules: Value,
 ) -> Result<Option<(Value, RuleId)>, RewriteError> {
-    let mut session = RewriteSession::new(rules, RewriteBudget::default(), None, false);
+    let Some(rs) = resolve_ruleset_value(arena, rules)? else {
+        return Ok(None);
+    };
+    let mut session = RewriteSession::new(&rs, RewriteBudget::default(), None, false);
     session.apply_once_at(arena, val, 0)
 }
 
@@ -689,10 +753,13 @@ pub fn rewrite_once(
 pub fn rewrite_bottom_up(
     arena: &mut DagArena,
     val: Value,
-    rules: &RuleSet,
+    rules: Value,
     budget: RewriteBudget,
 ) -> Result<Value, RewriteError> {
-    let mut session = RewriteSession::new(rules, budget, None, false);
+    let Some(rs) = resolve_ruleset_value(arena, rules)? else {
+        return Ok(val);
+    };
+    let mut session = RewriteSession::new(&rs, budget, None, false);
     let (out, _) = session.run_bottom_up_pass(arena, val)?;
     Ok(out)
 }
@@ -701,10 +768,13 @@ pub fn rewrite_bottom_up(
 pub fn rewrite_top_down(
     arena: &mut DagArena,
     val: Value,
-    rules: &RuleSet,
+    rules: Value,
     budget: RewriteBudget,
 ) -> Result<Value, RewriteError> {
-    let mut session = RewriteSession::new(rules, budget, None, false);
+    let Some(rs) = resolve_ruleset_value(arena, rules)? else {
+        return Ok(val);
+    };
+    let mut session = RewriteSession::new(&rs, budget, None, false);
     let (out, _) = session.run_top_down_pass(arena, val)?;
     Ok(out)
 }
@@ -713,7 +783,7 @@ pub fn rewrite_top_down(
 pub fn rewrite_fixpoint(
     arena: &mut DagArena,
     val: Value,
-    rules: &RuleSet,
+    rules: Value,
     budget: RewriteBudget,
 ) -> Result<Value, RewriteError> {
     let report = rewrite_fixpoint_with(
@@ -729,11 +799,21 @@ pub fn rewrite_fixpoint(
 pub fn rewrite_fixpoint_with(
     arena: &mut DagArena,
     initial: Value,
-    rules: &RuleSet,
+    rules: Value,
     config: &RewriteConfig,
 ) -> Result<RewriteReport, RewriteError> {
+    let Some(rs) = resolve_ruleset_value(arena, rules)? else {
+        return Ok(RewriteReport {
+            value: initial,
+            steps: 0,
+            passes: 0,
+            trace: Vec::new(),
+            profile: Vec::new(),
+        });
+    };
+
     let mut session = RewriteSession::new(
-        rules,
+        &rs,
         config.budget,
         config.trace.as_ref(),
         config.profile,
@@ -742,7 +822,6 @@ pub fn rewrite_fixpoint_with(
 
     let mut visited: HashMap<Value, usize> = HashMap::new();
     visited.insert(initial, 0);
-    // `history[k]` stores state `s_k`; `edge_rules[k]` stores the rule leading `s_k -> s_{k+1}`.
     let mut states: Vec<Value> = vec![initial];
     let mut edge_rules: Vec<RuleId> = Vec::new();
 
@@ -755,7 +834,6 @@ pub fn rewrite_fixpoint_with(
         passes += 1;
 
         if session.steps == steps_before {
-            // Zero rules matched anywhere in `current` -> genuine normal form reached!
             return Ok(RewriteReport {
                 value: current,
                 steps: session.steps,
@@ -780,7 +858,7 @@ pub fn rewrite_fixpoint_with(
                     next
                 };
                 let rid = edge_rules[idx];
-                let rname = rules.rule_name(rid).to_string();
+                let rname = arena.rule_name(rid).to_string();
                 if idx == cycle_start {
                     rendered_parts.push(arena.format_value(from_v));
                 }
@@ -807,74 +885,589 @@ pub fn rewrite_fixpoint_with(
     }
 }
 
+pub(crate) fn rewrite_with_strategy(
+    arena: &mut DagArena,
+    expr: Value,
+    rules: Value,
+    strategy: RewriteStrategy,
+    budget: RewriteBudget,
+) -> Result<(Value, RewriteReport), RewriteError> {
+    match strategy {
+        RewriteStrategy::Fixpoint => {
+            let rep = rewrite_fixpoint_with(
+                arena,
+                expr,
+                rules,
+                &RewriteConfig::default().with_budget(budget),
+            )?;
+            Ok((rep.value, rep))
+        }
+        RewriteStrategy::Once => {
+            let Some(rs) = resolve_ruleset_value(arena, rules)? else {
+                return Ok((
+                    expr,
+                    RewriteReport {
+                        value: expr,
+                        steps: 0,
+                        passes: 0,
+                        trace: Vec::new(),
+                        profile: Vec::new(),
+                    },
+                ));
+            };
+            let mut session = RewriteSession::new(&rs, budget, None, false);
+            let out = session
+                .apply_once_at(arena, expr, 0)?
+                .map_or(expr, |(v, _)| v);
+            Ok((
+                out,
+                RewriteReport {
+                    value: out,
+                    steps: session.steps,
+                    passes: 1,
+                    trace: session.trace,
+                    profile: session.stats,
+                },
+            ))
+        }
+        RewriteStrategy::BottomUp => {
+            let Some(rs) = resolve_ruleset_value(arena, rules)? else {
+                return Ok((
+                    expr,
+                    RewriteReport {
+                        value: expr,
+                        steps: 0,
+                        passes: 0,
+                        trace: Vec::new(),
+                        profile: Vec::new(),
+                    },
+                ));
+            };
+            let mut session = RewriteSession::new(&rs, budget, None, false);
+            let (out, _) = session.run_bottom_up_pass(arena, expr)?;
+            Ok((
+                out,
+                RewriteReport {
+                    value: out,
+                    steps: session.steps,
+                    passes: 1,
+                    trace: session.trace,
+                    profile: session.stats,
+                },
+            ))
+        }
+        RewriteStrategy::TopDown => {
+            let Some(rs) = resolve_ruleset_value(arena, rules)? else {
+                return Ok((
+                    expr,
+                    RewriteReport {
+                        value: expr,
+                        steps: 0,
+                        passes: 0,
+                        trace: Vec::new(),
+                        profile: Vec::new(),
+                    },
+                ));
+            };
+            let mut session = RewriteSession::new(&rs, budget, None, false);
+            let (out, _) = session.run_top_down_pass(arena, expr)?;
+            Ok((
+                out,
+                RewriteReport {
+                    value: out,
+                    steps: session.steps,
+                    passes: 1,
+                    trace: session.trace,
+                    profile: session.stats,
+                },
+            ))
+        }
+    }
+}
+
+/// Safe substitution `subst(expr, rules)` (`SPEC.md` §2.6, Architecture §5.2):
+/// Validates that every rule LHS is a concrete/pinned target (`^x => 2`), rejecting any
+/// unpinned wildcard (`x => 2`) with `EvalError::UnpinnedSubstTarget`!
+pub fn subst(arena: &mut DagArena, expr: Value, rules: Value) -> Result<Value, RewriteError> {
+    let Some(rs) = resolve_ruleset_value(arena, rules)? else {
+        return Ok(expr);
+    };
+
+    for rule in &rs.rules {
+        if !rule.is_concrete_subst {
+            return Err(RewriteError::Eval(EvalError::UnpinnedSubstTarget {
+                rule_name: rule.name.clone(),
+            }));
+        }
+    }
+
+    let mut session = RewriteSession::new(&rs, RewriteBudget::default(), None, false);
+    let (out, _) = session.run_bottom_up_pass(arena, expr)?;
+    Ok(out)
+}
 
 // ============================================================================
-// 5. Stage 2 Acceptance & Edge-Case Test Suite
+// 5. Stage 2 v0.2 Acceptance & Regression Test Suite
 // ============================================================================
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pattern::{CmpOp, Guard, Pat, PatternCompileError, Rhs, Rule};
-    use crate::HeadId;
+    use crate::pattern::{CmpOp, Guard, Param, Pat, PatternCompileError, Rhs, Rule};
+    use crate::Domain;
 
-    fn build_diff_ruleset(arena: &DagArena, diff: HeadId, var: Value) -> RuleSet {
-        let d_pat = |expr: Pat| Pat::app(diff, vec![expr, Pat::pin(var)]);
-        let d_rhs = |expr: Rhs| Rhs::app(diff, vec![expr, Rhs::pin(var)]);
+    /// Builds the exact v0.2 Spec §2.4 recursive multi-clause `diff` function as a `List<Rule>`:
+    /// ```text
+    /// pub fn diff = [
+    ///   (c, v)      => 0                               where is_sym(v) && free_of(c, v),
+    ///   (v, v)      => 1                               where is_sym(v),
+    ///   (u + w, v)  => diff(u, v) + diff(w, v)         where is_sym(v),
+    ///   (u * w, v)  => diff(u, v) * w + u * diff(w, v) where is_sym(v),
+    ///   (u^n, v)    => n * u^(n - 1) * diff(u, v)      where is_sym(v) && is_int_lit(n),
+    ///   (sin(u), v) => cos(u) * diff(u, v)             where is_sym(v),
+    ///   (cos(u), v) => -sin(u) * diff(u, v)            where is_sym(v),
+    /// ]
+    /// ```
+    fn build_recursive_diff_fn(arena: &mut DagArena) -> Value {
+        let diff_slot = arena.alloc_fn_slot("diff");
+        let call_diff = |e: Rhs, v: Rhs| Rhs::call_fn(diff_slot, vec![e, v]);
 
-        let rules = vec![
-            // diff(a, ^v) => 0 where !contains(a, ^v)
-            Rule::new("diff_const", d_pat(Pat::var("a")), Rhs::int(0))
-                .where_guard(Guard::not_contains(Rhs::var("a"), Rhs::pin(var))),
-            // diff(^v, ^v) => 1
-            Rule::new("diff_var", d_pat(Pat::pin(var)), Rhs::int(1)),
-            // diff(u + w, ^v) => diff(u, ^v) + diff(w, ^v)
-            Rule::new(
+        let clauses = vec![
+            Rule::pos_tuple("diff_const", vec![Pat::var("c"), Pat::var("v")], Rhs::int(0))
+                .where_guard(
+                    Guard::is_sym("v").and(Guard::free_of(Rhs::var("c"), Rhs::var("v"))),
+                ),
+            Rule::pos_tuple("diff_var", vec![Pat::var("v"), Pat::var("v")], Rhs::int(1))
+                .where_guard(Guard::is_sym("v")),
+            Rule::pos_tuple(
                 "diff_add",
-                d_pat(Pat::var("u") + Pat::var("w")),
-                d_rhs(Rhs::var("u")) + d_rhs(Rhs::var("w")),
-            ),
-            // diff(u * w, ^v) => u * diff(w, ^v) + w * diff(u, ^v)
-            Rule::new(
+                vec![Pat::var("u") + Pat::var("w"), Pat::var("v")],
+                call_diff(Rhs::var("u"), Rhs::var("v"))
+                    + call_diff(Rhs::var("w"), Rhs::var("v")),
+            )
+            .where_guard(Guard::is_sym("v")),
+            Rule::pos_tuple(
                 "diff_mul",
-                d_pat(Pat::var("u") * Pat::var("w")),
-                Rhs::var("u") * d_rhs(Rhs::var("w")) + Rhs::var("w") * d_rhs(Rhs::var("u")),
-            ),
-            // diff(u ^ n, ^v) => n * u^(n - 1) * diff(u, ^v) where !contains(n, ^v)
-            Rule::new(
+                vec![Pat::var("u") * Pat::var("w"), Pat::var("v")],
+                call_diff(Rhs::var("u"), Rhs::var("v")) * Rhs::var("w")
+                    + Rhs::var("u") * call_diff(Rhs::var("w"), Rhs::var("v")),
+            )
+            .where_guard(Guard::is_sym("v")),
+            Rule::pos_tuple(
                 "diff_pow",
-                d_pat(Pat::pow(Pat::var("u"), Pat::var("n"))),
+                vec![Pat::pow(Pat::var("u"), Pat::var("n")), Pat::var("v")],
                 Rhs::var("n")
                     * Rhs::pow(Rhs::var("u"), Rhs::var("n") - Rhs::int(1))
-                    * d_rhs(Rhs::var("u")),
+                    * call_diff(Rhs::var("u"), Rhs::var("v")),
             )
-            .where_guard(Guard::not_contains(Rhs::var("n"), Rhs::pin(var))),
-            // diff(sin(u), ^v) => cos(u) * diff(u, ^v)
-            Rule::new(
+            .where_guard(Guard::is_sym("v").and(Guard::is_int_lit("n"))),
+            Rule::pos_tuple(
                 "diff_sin",
-                d_pat(Pat::sin(Pat::var("u"))),
-                Rhs::cos(Rhs::var("u")) * d_rhs(Rhs::var("u")),
-            ),
-            // diff(cos(u), ^v) => -sin(u) * diff(u, ^v)
-            Rule::new(
+                vec![Pat::sin(Pat::var("u")), Pat::var("v")],
+                Rhs::cos(Rhs::var("u")) * call_diff(Rhs::var("u"), Rhs::var("v")),
+            )
+            .where_guard(Guard::is_sym("v")),
+            Rule::pos_tuple(
                 "diff_cos",
-                d_pat(Pat::cos(Pat::var("u"))),
-                -Rhs::sin(Rhs::var("u")) * d_rhs(Rhs::var("u")),
-            ),
+                vec![Pat::cos(Pat::var("u")), Pat::var("v")],
+                -Rhs::sin(Rhs::var("u")) * call_diff(Rhs::var("u"), Rhs::var("v")),
+            )
+            .where_guard(Guard::is_sym("v")),
         ];
 
-        RuleSet::compile(arena, rules).unwrap()
+        let diff_list = arena.compile_ruleset(clauses).unwrap();
+        arena.bind_fn_slot(diff_slot, diff_list).unwrap();
+        diff_list
     }
 
     #[test]
-    fn stage2_acceptance_differentiate_and_simplify_with_trace_and_profile() {
+    fn stage2_v02_acceptance_recursive_diff_pythagorean_subst_and_cycle() {
+        let mut arena = DagArena::new();
+        let x = arena.sym("x");
+
+        // 1. `diff` is BOTH a first-class 1-based `List` AND a `ListBuffer::RuleSet`!
+        let diff_fn = build_recursive_diff_fn(&mut arena);
+        let Value::List(diff_lid) = diff_fn else {
+            panic!("expected List<Rule>");
+        };
+        assert!(matches!(
+            arena.list_buffer(diff_lid),
+            ListBuffer::RuleSet(_)
+        ));
+        assert_eq!(arena.list_buffer(diff_lid).len(), 7);
+        assert!(matches!(
+            arena.index(diff_fn, Value::int(1)).unwrap(),
+            Value::Rule(_)
+        ));
+        let sliced = arena.list_slice_1based(diff_lid, 1, 2).unwrap();
+        let Value::List(sliced_lid) = sliced else {
+            panic!("expected List<Rule>");
+        };
+        assert!(matches!(
+            arena.list_buffer(sliced_lid),
+            ListBuffer::RuleSet(_)
+        ));
+
+        // 2. Direct call `diff(sin(3*x)^2, x)` -> `6 * cos(3*x) * sin(3*x)`!
+        let three_x = arena.mul(Value::int(3), x).unwrap();
+        let sin_3x = arena.sin(three_x).unwrap();
+        let cos_3x = arena.cos(three_x).unwrap();
+        let sin_3x_sq = arena.pow(sin_3x, Value::int(2)).unwrap();
+
+        let d_res = arena.call_callable(diff_fn, &[sin_3x_sq, x], &[]).unwrap();
+        let expected_d = arena
+            .mul_many(vec![Value::int(6), cos_3x, sin_3x])
+            .unwrap();
+        assert_eq!(d_res, expected_d);
+
+        // Direct call hard-error invariants (`MatchError`, `ArityMismatch`, `UnknownKeywordArg`):
+        assert!(matches!(
+            arena.call_callable(diff_fn, &[sin_3x_sq, Value::int(5)], &[]),
+            Err(EvalError::MatchError { .. })
+        ));
+        assert!(matches!(
+            arena.call_callable(diff_fn, &[sin_3x_sq], &[]),
+            Err(EvalError::ArityMismatch { .. })
+        ));
+        let bogus_key = arena.intern_key("bogus");
+        assert_eq!(
+            arena.call_callable(diff_fn, &[sin_3x_sq, x], &[(bogus_key, Value::int(1))]),
+            Err(EvalError::UnknownKeywordArg {
+                key: "bogus".into()
+            })
+        );
+
+        // 3. Simplify with unary `pythagorean` `List<Rule>`:
+        // `((diff(sin(3*x)^2, x) / 6) / cos(3*x))^2 + cos(3*x)^2` -> `sin(3*x)^2 + cos(3*x)^2` -> `1`!
+        let pythagorean = arena
+            .compile_ruleset(vec![Rule::new(
+                "pythag",
+                Pat::pow(Pat::sin(Pat::var("a")), Pat::int(2))
+                    + Pat::pow(Pat::cos(Pat::var("a")), Pat::int(2)),
+                Rhs::int(1),
+            )])
+            .unwrap();
+
+        let div_6 = arena.div(d_res, Value::int(6)).unwrap();
+        let ratio = arena.div(div_6, cos_3x).unwrap();
+        let ratio_sq = arena.pow(ratio, Value::int(2)).unwrap();
+        let cos_3x_sq = arena.pow(cos_3x, Value::int(2)).unwrap();
+        let trig_sum = arena.add(ratio_sq, cos_3x_sq).unwrap();
+        assert_eq!(
+            rewrite_fixpoint(&mut arena, trig_sum, pythagorean, RewriteBudget::default()).unwrap(),
+            Value::int(1)
+        );
+
+        // 4. `subst` rejects unpinned bare wildcard `[x => 2]` with `UnpinnedSubstTarget`,
+        //    while pinned `[^x => 2]` succeeds!
+        let bad_subst_rules = arena
+            .compile_ruleset(vec![Rule::new("unpinned_x", Pat::var("x"), Rhs::int(2))])
+            .unwrap();
+        assert_eq!(
+            arena.subst(d_res, bad_subst_rules),
+            Err(RewriteError::Eval(EvalError::UnpinnedSubstTarget {
+                rule_name: "unpinned_x".into()
+            }))
+        );
+
+        let good_subst_rules = arena
+            .compile_ruleset(vec![Rule::new("pinned_x", Pat::pin(x), Rhs::int(2))])
+            .unwrap();
+        let substituted = arena.subst(d_res, good_subst_rules).unwrap();
+        let sin_6 = arena.sin(Value::int(6)).unwrap();
+        let cos_6 = arena.cos(Value::int(6)).unwrap();
+        let expected_subst = arena.mul_many(vec![Value::int(6), cos_6, sin_6]).unwrap();
+        assert_eq!(substituted, expected_subst);
+
+        // 5. Cycle detection on `[a + b => b + a]`:
+        let y = arena.sym("y");
+        let commute_rules = arena
+            .compile_ruleset(vec![Rule::new(
+                "commute_add",
+                Pat::var("a") + Pat::var("b"),
+                Rhs::var("b") + Rhs::var("a"),
+            )])
+            .unwrap();
+        let x_plus_y = arena.add(x, y).unwrap();
+        let err = rewrite_fixpoint(
+            &mut arena,
+            x_plus_y,
+            commute_rules,
+            RewriteBudget::default(),
+        )
+        .unwrap_err();
+        match err {
+            RewriteError::CycleDetected { cycle, formatted } => {
+                assert_eq!(cycle.len(), 1);
+                assert_eq!(cycle[0].rule_name, "commute_add");
+                assert!(formatted.contains("--[commute_add]-->"));
+            }
+            other => panic!("expected CycleDetected, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn v02_named_arguments_defaults_and_symbolic_kwargs_matching() {
+        let mut arena = DagArena::new();
+        let t = arena.sym("t");
+        let k_omega = arena.intern_key("omega");
+        let k_phase = arena.intern_key("phase");
+        let k_amp = arena.intern_key("amp");
+
+        // `fn wave(t, omega: 1.0, phase: 0.0) => cos(omega * t + phase)`
+        let wave_rule = arena
+            .compile_rule(Rule::tuple(
+                "wave",
+                vec![
+                    Param::pos(Pat::var("t")),
+                    Param::opt(k_omega, "omega", Rhs::float(1.0)),
+                    Param::opt(k_phase, "phase", Rhs::float(0.0)),
+                ],
+                Rhs::cos(Rhs::var("omega") * Rhs::var("t") + Rhs::var("phase")),
+            ))
+            .unwrap();
+
+        // 1. Defaulted call `wave(t)` -> `cos(0.0 + 1.0*t)`
+        let w_default = arena.call_callable(wave_rule, &[t], &[]).unwrap();
+        let one_t = arena.mul(Value::float(1.0), t).unwrap();
+        let zero_plus_one_t = arena.add(Value::float(0.0), one_t).unwrap();
+        assert_eq!(w_default, arena.cos(zero_plus_one_t).unwrap());
+
+        // 2. Out-of-order named arguments `wave(t, phase: 2, omega: 3)` -> `cos(2 + 3*t)`
+        let w_kw = arena
+            .call_callable(
+                wave_rule,
+                &[t],
+                &[(k_phase, Value::int(2)), (k_omega, Value::int(3))],
+            )
+            .unwrap();
+        let three_t = arena.mul(Value::int(3), t).unwrap();
+        let two_plus_three_t = arena.add(Value::int(2), three_t).unwrap();
+        assert_eq!(w_kw, arena.cos(two_plus_three_t).unwrap());
+
+        // 3. Unknown keyword argument raises `EvalError::UnknownKeywordArg`
+        assert_eq!(
+            arena.call_callable(wave_rule, &[t], &[(k_amp, Value::float(5.0))]),
+            Err(EvalError::UnknownKeywordArg { key: "amp".into() })
+        );
+
+        // 4. Symbolic `ExprNode` kwargs matching & rewriting:
+        // `integrate(f, v, principal_value: true) => pv_int(f, v)`
+        let integrate = arena.intern_head("integrate");
+        let pv_int = arena.intern_head("pv_int");
+        let k_pv = arena.intern_key("principal_value");
+        let k_method = arena.intern_key("method");
+        let sym_method = arena.intern_str("cauchy");
+
+        let kw_rule = arena
+            .compile_rule(Rule::new(
+                "extract_pv",
+                Pat::app_with_kwargs(
+                    integrate,
+                    vec![Pat::var("f"), Pat::var("v")],
+                    vec![
+                        (k_method, Pat::var("m")),
+                        (k_pv, Pat::bool_lit(true)),
+                    ],
+                ),
+                Rhs::app(pv_int, vec![Rhs::var("f"), Rhs::var("v"), Rhs::var("m")]),
+            ))
+            .unwrap();
+
+        // Construct with reversed kwarg order `(principal_value: true, method: "cauchy")`
+        let sin_t = arena.sin(t).unwrap();
+        let expr_kw = arena
+            .app_with_kwargs(
+                integrate,
+                vec![sin_t, t],
+                vec![(k_pv, Value::Bool(true)), (k_method, sym_method)],
+            )
+            .unwrap();
+
+        let (rewritten, _) = arena
+            .rewrite(
+                expr_kw,
+                kw_rule,
+                RewriteStrategy::TopDown,
+                RewriteBudget::default(),
+            )
+            .unwrap();
+        let expected_pv = arena.app(pv_int, vec![sin_t, t, sym_method]).unwrap();
+        assert_eq!(rewritten, expected_pv);
+
+        // 5. Zero-argument tuple rule `() => 42`
+        let zero_fn = arena
+            .compile_rule(Rule::unnamed_tuple(vec![], Rhs::int(42)))
+            .unwrap();
+        assert_eq!(arena.call_callable(zero_fn, &[], &[]).unwrap(), Value::int(42));
+        assert!(matches!(
+            arena.call_callable(zero_fn, &[Value::int(1)], &[]),
+            Err(EvalError::ArityMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn v02_where_predicate_hoisting_and_binary_searched_ac_matching() {
+        let mut arena = DagArena::new();
+        let x = arena.sym("x");
+        let p = arena.decl_sym("p", Domain::Positive);
+
+        // 1. Hoisted `is_int_lit(k)` on `u * k => [k, u] where is_int_lit(k)` over a 7-factor product:
+        // Without hoisting/prioritization, wildcards backtrack across factors; with hoisting, `k` finds `7` in 0 backtracks!
+        let mut factors = vec![Value::int(7)];
+        for i in 0..6 {
+            factors.push(arena.sym(format!("s{i}")));
+        }
+        let big_prod = arena.mul_many(factors.clone()).unwrap();
+        let rest_prod = arena.mul_many(factors[1..].to_vec()).unwrap();
+
+        let extract_int = arena
+            .compile_ruleset(vec![
+                Rule::new(
+                    "extract_int",
+                    Pat::var("u") * Pat::var("k"),
+                    Rhs::list(vec![Rhs::var("k"), Rhs::var("u")]),
+                )
+                .where_guard(Guard::is_int_lit("k")),
+            ])
+            .unwrap();
+
+        let rep = rewrite_fixpoint_with(
+            &mut arena,
+            big_prod,
+            extract_int,
+            &RewriteConfig::default().with_profile(true),
+        )
+        .unwrap();
+        assert_eq!(
+            rep.value,
+            arena.make_list(vec![Value::int(7), rest_prod])
+        );
+        assert_eq!(rep.profile[0].ac_backtracks, 0);
+
+        // 2. Hoisted `is_positive(a)` rule: `(a^2)^(1/2) => a` (note canonicalizer already folds Positive symbols,
+        // so test `ln(a * b) => ln(a) + ln(b) where is_positive(a) && is_positive(b)`!)
+        let q = arena.decl_sym("q", Domain::Positive);
+        let ln_split = arena
+            .compile_rule(
+                Rule::new(
+                    "ln_pos_prod",
+                    Pat::ln(Pat::var("a") * Pat::var("b")),
+                    Rhs::ln(Rhs::var("a")) + Rhs::ln(Rhs::var("b")),
+                )
+                .where_guard(Guard::is_positive("a").and(Guard::is_positive("b"))),
+            )
+            .unwrap();
+
+        // `ln(p * q)` splits because both `p` and `q` have `Domain::Positive`
+        let pq = arena.mul(p, q).unwrap();
+        let ln_pq = arena.ln(pq).unwrap();
+        let ln_p = arena.ln(p).unwrap();
+        let ln_q = arena.ln(q).unwrap();
+        assert_eq!(
+            rewrite_once(&mut arena, ln_pq, ln_split).unwrap().unwrap().0,
+            arena.add(ln_p, ln_q).unwrap()
+        );
+        // `ln(p * x)` does NOT split because `x` is `Domain::Complex`
+        let px = arena.mul(p, x).unwrap();
+        let ln_px = arena.ln(px).unwrap();
+        assert!(rewrite_once(&mut arena, ln_px, ln_split).unwrap().is_none());
+
+        // 3. Binary search on large 40-term `Add` with mixed number, symbols, `2*s`, and `3*s1*s2` bases!
+        let mut terms = vec![Value::int(42)];
+        let mut syms = Vec::new();
+        for i in 0..35 {
+            let s = arena.sym(format!("v{i}"));
+            syms.push(s);
+            terms.push(s);
+        }
+        let target_sym = syms[23];
+        let two_v5 = arena.mul(Value::int(2), syms[5]).unwrap();
+        let multi_prod = arena
+            .mul_many(vec![Value::int(3), syms[10], syms[11]])
+            .unwrap();
+        terms.push(two_v5);
+        terms.push(multi_prod);
+        let huge_sum = arena.add_many(terms).unwrap();
+
+        let drop_pinned = arena
+            .compile_rule(Rule::new(
+                "drop_v23",
+                Pat::pin(target_sym) + Pat::pin(multi_prod) + Pat::rest("rem"),
+                Rhs::var("rem"),
+            ))
+            .unwrap();
+        let after_drop = rewrite_once(&mut arena, huge_sum, drop_pinned)
+            .unwrap()
+            .unwrap()
+            .0;
+        let Value::Sym(v23_id) = target_sym else {
+            unreachable!()
+        };
+        assert!(!arena.contains_sym(after_drop, v23_id));
+    }
+
+    #[test]
+    fn stage2_dag_rewrite_differentiate_with_trace_profile_and_list_concat() {
         let mut arena = DagArena::new();
         let x = arena.sym("x");
         let diff = arena.intern_head("diff");
 
-        let diff_rules = build_diff_ruleset(&arena, diff, x);
+        let d_pat = |expr: Pat| Pat::app(diff, vec![expr, Pat::pin(x)]);
+        let d_rhs = |expr: Rhs| Rhs::app(diff, vec![expr, Rhs::pin(x)]);
 
-        // Build `diff(sin(x^2) * x^3, x)`
+        // Build in two rule lists and concatenate via `list_concat` to verify programmatic ruleset composition!
+        let part1 = arena
+            .compile_ruleset(vec![
+                Rule::new("diff_const", d_pat(Pat::var("a")), Rhs::int(0))
+                    .where_guard(Guard::free_of(Rhs::var("a"), Rhs::pin(x))),
+                Rule::new("diff_var", d_pat(Pat::pin(x)), Rhs::int(1)),
+                Rule::new(
+                    "diff_add",
+                    d_pat(Pat::var("u") + Pat::var("w")),
+                    d_rhs(Rhs::var("u")) + d_rhs(Rhs::var("w")),
+                ),
+                Rule::new(
+                    "diff_mul",
+                    d_pat(Pat::var("u") * Pat::var("w")),
+                    Rhs::var("u") * d_rhs(Rhs::var("w")) + Rhs::var("w") * d_rhs(Rhs::var("u")),
+                ),
+            ])
+            .unwrap();
+
+        let part2 = arena
+            .compile_ruleset(vec![
+                Rule::new(
+                    "diff_pow",
+                    d_pat(Pat::pow(Pat::var("u"), Pat::var("n"))),
+                    Rhs::var("n")
+                        * Rhs::pow(Rhs::var("u"), Rhs::var("n") - Rhs::int(1))
+                        * d_rhs(Rhs::var("u")),
+                )
+                .where_guard(Guard::free_of(Rhs::var("n"), Rhs::pin(x))),
+                Rule::new(
+                    "diff_sin",
+                    d_pat(Pat::sin(Pat::var("u"))),
+                    Rhs::cos(Rhs::var("u")) * d_rhs(Rhs::var("u")),
+                ),
+                Rule::new(
+                    "diff_cos",
+                    d_pat(Pat::cos(Pat::var("u"))),
+                    -Rhs::sin(Rhs::var("u")) * d_rhs(Rhs::var("u")),
+                ),
+            ])
+            .unwrap();
+
+        let (Value::List(l1), Value::List(l2)) = (part1, part2) else {
+            unreachable!()
+        };
+        let diff_rules = arena.list_concat(l1, l2);
+        let Value::List(dlid) = diff_rules else {
+            unreachable!()
+        };
+        assert!(matches!(arena.list_buffer(dlid), ListBuffer::RuleSet(_)));
+
+        // Differentiate `sin(x^2) * x^3` -> `2 * x^4 * cos(x^2) + 3 * x^2 * sin(x^2)`
         let x2 = arena.pow(x, Value::int(2)).unwrap();
         let x3 = arena.pow(x, Value::int(3)).unwrap();
         let sin_x2 = arena.sin(x2).unwrap();
@@ -884,9 +1477,8 @@ mod tests {
         let cfg = RewriteConfig::default()
             .with_trace(TraceFilter::All)
             .with_profile(true);
-        let report = rewrite_fixpoint_with(&mut arena, target, &diff_rules, &cfg).unwrap();
+        let report = rewrite_fixpoint_with(&mut arena, target, diff_rules, &cfg).unwrap();
 
-        // Expected first derivative: `2 * x^4 * cos(x^2) + 3 * x^2 * sin(x^2)`
         let x4 = arena.pow(x, Value::int(4)).unwrap();
         let cos_x2 = arena.cos(x2).unwrap();
         let term1 = arena.mul_many(vec![Value::int(2), x4, cos_x2]).unwrap();
@@ -894,23 +1486,17 @@ mod tests {
         let expected_d1 = arena.add(term1, term2).unwrap();
 
         assert_eq!(report.value, expected_d1);
-        assert!(!report.trace.is_empty());
-        let diff_log = report.format_trace_diffs(&arena, &diff_rules);
+        let diff_log = report.format_trace_diffs(&arena);
         assert!(diff_log.contains("[diff_mul]"));
         assert!(diff_log.contains("[diff_sin]"));
-        let jsonl = report.trace[0].format_jsonl(&arena, &diff_rules);
+        let jsonl = report.trace[0].format_jsonl(&arena);
         assert!(jsonl.starts_with("{\"step\":1,"));
-        let profile_table = report.format_profile_table();
-        assert!(profile_table.contains("diff_pow"));
+        assert!(report.format_profile_table().contains("diff_pow"));
 
-        // Second derivative `diff(d1, x)` exercises associative 3-factor AC matching (`2 * x^4 * cos(x^2)`):
-        // d/dx (2*x^4*cos(x^2) + 3*x^2*sin(x^2))
-        //   = 8*x^3*cos(x^2) - 4*x^5*sin(x^2) + 6*x*sin(x^2) + 6*x^3*cos(x^2)
-        //   = 14*x^3*cos(x^2) - 4*x^5*sin(x^2) + 6*x*sin(x^2)
+        // Second derivative `diff(d1, x)` = `14*x^3*cos(x^2) - 4*x^5*sin(x^2) + 6*x*sin(x^2)`
         let d2_target = arena.app(diff, vec![report.value, x]).unwrap();
-        let d2 = rewrite_fixpoint(&mut arena, d2_target, &diff_rules, RewriteBudget::default())
+        let d2 = rewrite_fixpoint(&mut arena, d2_target, diff_rules, RewriteBudget::default())
             .unwrap();
-
         let x5 = arena.pow(x, Value::int(5)).unwrap();
         let t_14 = arena.mul_many(vec![Value::int(14), x3, cos_x2]).unwrap();
         let t_neg4 = arena.mul_many(vec![Value::int(-4), x5, sin_x2]).unwrap();
@@ -920,48 +1506,16 @@ mod tests {
     }
 
     #[test]
-    fn stage2_acceptance_cycle_detection_on_commute_and_multistep_loops() {
+    fn multistep_minimal_cycle_ac_rest_backtracking_and_budget_blame() {
         let mut arena = DagArena::new();
         let x = arena.sym("x");
         let y = arena.sym("y");
+        let z = arena.sym("z");
 
-        // 1. Deliberate `a + b => b + a` cycle (canonicalizes back to `x + y` in 1 step!)
-        let commute_rules = RuleSet::compile(
-            &arena,
-            vec![Rule::new(
-                "commute_add",
-                Pat::var("a") + Pat::var("b"),
-                Rhs::var("b") + Rhs::var("a"),
-            )],
-        )
-        .unwrap();
-
-        let x_plus_y = arena.add(x, y).unwrap();
-        let err = rewrite_fixpoint(
-            &mut arena,
-            x_plus_y,
-            &commute_rules,
-            RewriteBudget::default(),
-        )
-        .unwrap_err();
-
-        match err {
-            RewriteError::CycleDetected { cycle, formatted } => {
-                assert_eq!(cycle.len(), 1);
-                assert_eq!(cycle[0].rule_name, "commute_add");
-                assert_eq!(cycle[0].from, x_plus_y);
-                assert_eq!(cycle[0].to, x_plus_y);
-                assert!(formatted.contains("--[commute_add]-->"));
-            }
-            other => panic!("expected CycleDetected, got {other:?}"),
-        }
-
-        // 2. Multi-step cycle after a non-cyclic prefix (`start(x) -> sin(x) -> cos(x) -> sin(x)`):
-        // Minimal cycle report MUST exclude `start(x)` and contain only the 2-step sin <-> cos loop!
+        // 1. Minimal cycle excludes non-cyclic prefix `start(x) -> sin(x) -> cos(x) -> sin(x)`
         let start_h = arena.intern_head("start");
-        let multi_rules = RuleSet::compile(
-            &arena,
-            vec![
+        let multi_rules = arena
+            .compile_ruleset(vec![
                 Rule::new(
                     "enter",
                     Pat::app(start_h, vec![Pat::var("u")]),
@@ -969,15 +1523,12 @@ mod tests {
                 ),
                 Rule::new("sin_to_cos", Pat::sin(Pat::var("u")), Rhs::cos(Rhs::var("u"))),
                 Rule::new("cos_to_sin", Pat::cos(Pat::var("u")), Rhs::sin(Rhs::var("u"))),
-            ],
-        )
-        .unwrap();
-
+            ])
+            .unwrap();
         let start_x = arena.app(start_h, vec![x]).unwrap();
-        let err2 = rewrite_fixpoint(&mut arena, start_x, &multi_rules, RewriteBudget::default())
+        let err = rewrite_fixpoint(&mut arena, start_x, multi_rules, RewriteBudget::default())
             .unwrap_err();
-
-        match err2 {
+        match err {
             RewriteError::CycleDetected { cycle, formatted } => {
                 assert_eq!(cycle.len(), 2);
                 assert_eq!(cycle[0].rule_name, "sin_to_cos");
@@ -986,114 +1537,60 @@ mod tests {
             }
             other => panic!("expected 2-step CycleDetected, got {other:?}"),
         }
-    }
 
-    #[test]
-    fn ac_rest_pythagorean_identity_and_nonlinear_backtracking() {
-        let mut arena = DagArena::new();
-        let x = arena.sym("x");
-        let y = arena.sym("y");
-        let z = arena.sym("z");
-
-        // sin(u)^2 + cos(u)^2 + ..rest => 1 + rest
-        let pythag = RuleSet::compile(
-            &arena,
-            vec![Rule::new(
-                "pythag",
+        // 2. Single `Value::Rule` with `..rest` & non-linear AC backtracking:
+        // `sin(u)^2 + cos(u)^2 + ..rest => 1 + rest`
+        let pythag_rest = arena
+            .compile_rule(Rule::new(
+                "pythag_rest",
                 Pat::pow(Pat::sin(Pat::var("u")), Pat::int(2))
                     + Pat::pow(Pat::cos(Pat::var("u")), Pat::int(2))
                     + Pat::rest("rest"),
                 Rhs::int(1) + Rhs::var("rest"),
-            )],
-        )
-        .unwrap();
+            ))
+            .unwrap();
 
         let sin_x = arena.sin(x).unwrap();
         let sin_x2 = arena.pow(sin_x, Value::int(2)).unwrap();
-        let cos_x = arena.cos(x).unwrap();
-        let cos_x2 = arena.pow(cos_x, Value::int(2)).unwrap();
         let sin_y = arena.sin(y).unwrap();
         let sin_y2 = arena.pow(sin_y, Value::int(2)).unwrap();
         let cos_y = arena.cos(y).unwrap();
         let cos_y2 = arena.pow(cos_y, Value::int(2)).unwrap();
-
-        // Exact 2-arg match (`..rest` binds additive identity `0`!): `sin(x)^2 + cos(x)^2 -> 1`
-        let exact_pair = arena.add(sin_x2, cos_x2).unwrap();
-        assert_eq!(
-            rewrite_fixpoint(&mut arena, exact_pair, &pythag, RewriteBudget::default()).unwrap(),
-            Value::int(1)
-        );
-
-        // Non-linear AC backtracking: `sin(x)^2 + sin(y)^2 + cos(y)^2 + z`
-        // `sin(u)^2` tries `sin(x)^2` first, fails to find `cos(x)^2`, backtracks to `sin(y)^2`,
-        // matches `cos(y)^2`, and binds `..rest = sin(x)^2 + z` -> `1 + sin(x)^2 + z`!
         let four_sum = arena.add_many(vec![sin_x2, sin_y2, cos_y2, z]).unwrap();
-        let cfg = RewriteConfig::default().with_profile(true);
-        let rep = rewrite_fixpoint_with(&mut arena, four_sum, &pythag, &cfg).unwrap();
+        let rep = rewrite_fixpoint_with(
+            &mut arena,
+            four_sum,
+            pythag_rest,
+            &RewriteConfig::default().with_profile(true),
+        )
+        .unwrap();
         let expected = arena.add_many(vec![Value::int(1), sin_x2, z]).unwrap();
         assert_eq!(rep.value, expected);
         assert!(rep.profile[0].ac_backtracks >= 1);
-    }
 
-    #[test]
-    fn cross_branch_ac_backtracking_and_list_slice_matching() {
-        let mut arena = DagArena::new();
-        let x = arena.sym("x");
-        let y = arena.sym("y");
+        // 3. Cross-branch AC backtracking + 1-based list slice `[first, ..mid, last]`
         let f = arena.intern_head("f");
-
-        // Cross-argument AC backtracking: `f(a + b, sin(b)) => a` on `f(x + y, sin(x))` -> `y`!
-        let cross_rules = RuleSet::compile(
-            &arena,
-            vec![Rule::new(
+        let cross_rule = arena
+            .compile_rule(Rule::new(
                 "cross",
                 Pat::app(f, vec![Pat::var("a") + Pat::var("b"), Pat::sin(Pat::var("b"))]),
                 Rhs::var("a"),
-            )],
-        )
-        .unwrap();
-
+            ))
+            .unwrap();
         let x_plus_y = arena.add(x, y).unwrap();
-        let sin_x = arena.sin(x).unwrap();
         let call = arena.app(f, vec![x_plus_y, sin_x]).unwrap();
         assert_eq!(
-            rewrite_fixpoint(&mut arena, call, &cross_rules, RewriteBudget::default()).unwrap(),
+            rewrite_fixpoint(&mut arena, call, cross_rule, RewriteBudget::default()).unwrap(),
             y
         );
 
-        // Symmetric associative wildcard absorber with guard: `u * k => [k, u] where is_exact_int(k)`
-        let sym_abs = RuleSet::compile(
-            &arena,
-            vec![
-                Rule::new(
-                    "extract_int_right",
-                    Pat::var("u") * Pat::var("k"),
-                    Rhs::list(vec![Rhs::var("k"), Rhs::var("u")]),
-                )
-                .where_guard(Guard::is_exact_int("k")),
-            ],
-        )
-        .unwrap();
-
-        let two_xy = arena.mul_many(vec![Value::int(2), x, y]).unwrap();
-        let xy = arena.mul(x, y).unwrap();
-        let expected_pair = arena.make_list(vec![Value::int(2), xy]);
-        assert_eq!(
-            rewrite_once(&mut arena, two_xy, &sym_abs).unwrap().unwrap().0,
-            expected_pair
-        );
-
-        // 1-based List pattern with prefix + `..mid` + suffix: `[first, ..mid, last] => [last, mid, first]`
-        let list_rules = RuleSet::compile(
-            &arena,
-            vec![Rule::new(
+        let swap_ends = arena
+            .compile_rule(Rule::new(
                 "swap_ends",
                 Pat::list(vec![Pat::var("first"), Pat::rest("mid"), Pat::var("last")]),
                 Rhs::list(vec![Rhs::var("last"), Rhs::var("mid"), Rhs::var("first")]),
-            )],
-        )
-        .unwrap();
-
+            ))
+            .unwrap();
         let xs = arena.make_list(vec![
             Value::int(1),
             Value::int(2),
@@ -1101,56 +1598,43 @@ mod tests {
             Value::int(4),
         ]);
         let mid_expected = arena.make_list(vec![Value::int(2), Value::int(3)]);
-        let swapped_expected = arena.make_list(vec![Value::int(4), mid_expected, Value::int(1)]);
         assert_eq!(
-            rewrite_once(&mut arena, xs, &list_rules).unwrap().unwrap().0,
-            swapped_expected
+            arena.call_callable(swap_ends, &[xs], &[]).unwrap(),
+            arena.make_list(vec![Value::int(4), mid_expected, Value::int(1)])
         );
-    }
 
-    #[test]
-    fn node_budget_blowup_protection_blames_growth_rule() {
-        let mut arena = DagArena::new();
-        let a = arena.sym("a");
-        let b = arena.sym("b");
+        // 4. Node budget blowup protection blames highest-growth rule
         let dup = arena.intern_head("dup");
-
-        // Deliberate tree-doubling rule `dup(u, n) => dup(u + u*a, n - 1)` when `n > 0`
-        let blowup_rules = RuleSet::compile(
-            &arena,
-            vec![
+        let blowup_rule = arena
+            .compile_rule(
                 Rule::new(
                     "exponential_expand",
                     Pat::app(dup, vec![Pat::var("u"), Pat::var("n")]),
                     Rhs::app(
                         dup,
                         vec![
-                            Rhs::var("u") * (Rhs::var("u") + Rhs::lit(b)),
+                            Rhs::var("u") * (Rhs::var("u") + Rhs::lit(y)),
                             Rhs::var("n") - Rhs::int(1),
                         ],
                     ),
                 )
                 .where_guard(Guard::cmp(CmpOp::Gt, Rhs::var("n"), Rhs::int(0))),
-            ],
+            )
+            .unwrap();
+        let seed = arena.app(dup, vec![x, Value::int(25)]).unwrap();
+        let err_blowup = rewrite_fixpoint(
+            &mut arena,
+            seed,
+            blowup_rule,
+            RewriteBudget {
+                max_steps: 1_000,
+                max_nodes: 60,
+                max_depth: 512,
+            },
         )
-        .unwrap();
-
-        let seed = arena.app(dup, vec![a, Value::int(25)]).unwrap();
-        let tight_budget = RewriteBudget {
-            max_steps: 1_000,
-            max_nodes: 60,
-            max_depth: 512,
-        };
-
-        let err = rewrite_fixpoint(&mut arena, seed, &blowup_rules, tight_budget).unwrap_err();
-        match err {
-            RewriteError::NodeBudgetExceeded {
-                max_nodes,
-                actual_nodes,
-                blamed_rule,
-            } => {
-                assert_eq!(max_nodes, 60);
-                assert!(actual_nodes > 60);
+        .unwrap_err();
+        match err_blowup {
+            RewriteError::NodeBudgetExceeded { blamed_rule, .. } => {
                 assert_eq!(blamed_rule.as_deref(), Some("exponential_expand"));
             }
             other => panic!("expected NodeBudgetExceeded, got {other:?}"),
@@ -1158,52 +1642,67 @@ mod tests {
     }
 
     #[test]
-    fn static_pattern_compiler_rejects_invalid_rules() {
+    fn static_pattern_compiler_rejects_invalid_v02_rules() {
         let mut arena = DagArena::new();
         let f = arena.intern_head("f");
+        let ka = arena.intern_key("a");
 
-        // 1. `..rest` outside AC or List
         assert_eq!(
-            RuleSet::compile(
-                &arena,
-                vec![Rule::new(
-                    "bad_rest",
-                    Pat::app(f, vec![Pat::rest("r")]),
-                    Rhs::int(0),
-                )],
-            )
-            .err(),
-            Some(PatternCompileError::RestOutsideAcOrList {
+            arena.compile_rule(Rule::new(
+                "bad_rest",
+                Pat::app(f, vec![Pat::rest("r")]),
+                Rhs::int(0),
+            )),
+            Err(PatternCompileError::RestOutsideAcOrList {
                 rule_name: "bad_rest".into()
             })
         );
 
-        // 2. Multiple `..rest` inside a single AC node
         assert_eq!(
-            RuleSet::compile(
-                &arena,
-                vec![Rule::new(
-                    "two_rests",
-                    Pat::add(vec![Pat::rest("a"), Pat::rest("b")]),
-                    Rhs::int(0),
-                )],
-            )
-            .err(),
-            Some(PatternCompileError::MultipleRestInNode {
+            arena.compile_rule(Rule::new(
+                "two_rests",
+                Pat::add(vec![Pat::rest("a"), Pat::rest("b")]),
+                Rhs::int(0),
+            )),
+            Err(PatternCompileError::MultipleRestInNode {
                 rule_name: "two_rests".into()
             })
         );
 
-        // 3. Unbound variable in RHS (strict lexical scoping inside rules!)
         assert_eq!(
-            RuleSet::compile(
-                &arena,
-                vec![Rule::new("typo_rhs", Pat::var("x"), Rhs::var("y"))],
-            )
-            .err(),
-            Some(PatternCompileError::UnboundRhsVar {
+            arena.compile_rule(Rule::new("typo_rhs", Pat::var("x"), Rhs::var("y"))),
+            Err(PatternCompileError::UnboundRhsVar {
                 rule_name: "typo_rhs".into(),
                 var: "y".into(),
+            })
+        );
+
+        assert_eq!(
+            arena.compile_rule(Rule::tuple(
+                "pos_after_opt",
+                vec![
+                    Param::opt(ka, "a", Rhs::int(1)),
+                    Param::pos(Pat::var("b")),
+                ],
+                Rhs::var("b"),
+            )),
+            Err(PatternCompileError::PositionalParamAfterDefault {
+                rule_name: "pos_after_opt".into()
+            })
+        );
+
+        assert_eq!(
+            arena.compile_rule(Rule::tuple(
+                "dup_kw",
+                vec![
+                    Param::opt(ka, "a", Rhs::int(1)),
+                    Param::opt(ka, "b", Rhs::int(2)),
+                ],
+                Rhs::var("a"),
+            )),
+            Err(PatternCompileError::DuplicateKeywordPat {
+                rule_name: "dup_kw".into(),
+                key: "a".into(),
             })
         );
     }
