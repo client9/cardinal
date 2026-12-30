@@ -1,0 +1,38 @@
+# Cardinal (`cardinal-core`) — Agent Guide
+
+## Canonical Docs (v0.4)
+- **`SPEC.md`**: Canonical language specification (v0.4 semantics & EBNF §8).
+- **`ARCHITECTURE_HANDOFF.md`**: Canonical architecture, verified Stage 1–2.5 summary, and Stage 3–5 roadmap.
+- Ignore historical root drafts (`cardinal_*_v0_*.md`, `SPEC_v0.4.md`, `ARCHITECTURE_HANDOFF_v0.4.md`) unless explicitly asked, and **do not delete prior files without asking**.
+
+## Build, Test & Lint Commands
+Use `/tmp/cardinal-target` so Cargo lockfiles work cleanly inside the default sandbox (`< 1s` cold test runs):
+```sh
+cargo test --target-dir /tmp/cardinal-target
+cargo clippy --target-dir /tmp/cardinal-target --all-targets -- -D warnings
+```
+Keep `[dependencies]` in `Cargo.toml` empty (zero external crates) through Stages 1–4.
+
+## Project Status
+- **Stage 1, Stage 2 & Stage 2.5 (v0.4 Runtime Foundations): COMPLETE**
+- **Stage 3 (v0.4 Surface Compiler — Lexer, Pratt Parser & Scope/Pin/`_` Resolver): COMPLETE** (`29/29` tests passing, zero clippy warnings).
+- **Stage 4 (NEXT):** AST Evaluator wired to `DagArena`, `{ ... }` lexical blocks, `|` pipes, `index_with_end`, and `piecewise([...])`.
+
+## Source Module Map (`src/`)
+- `src/lib.rs`: `DagArena`, `Value` (`Int`, `Rational`, `Float`, `Bool`, `Str`, `Sym`, `Expr`, `List`, `Rule`, `Builtin`), `HeadId` (`ADD`..`END`), `Domain`, `EvalError`, exact `Rational`/`cmp_rational_f64`, `total_cmp`, `logical_eq`, AC canonicalizer (`add_many`, `mul_many`, `pow`), `chop`, `pipe` / `pipe_chain`, `range_inclusive`, `format_value`.
+- `src/lexer.rs`: `Span` (`line_col`), `TokenKind`, `Token` (`adjacent_to_prev`, `had_newline_before`), `LexError`, `tokenize` (handling `2x`/`2exp(x)`/`2e-x` adjacency, `1..5` vs scientific floats, and nested `/* ... */` comments).
+- `src/ast.rs`: Surface AST (`Module`, `Stmt`, `Block`, `Expr`, `PatAst`, `ParamAst`, `RuleLhsAst`) and static diagnostics (`CompileError`, `CompileWarning::PatternShadowsSymbol`).
+- `src/parser.rs`: EBNF v0.4 Pratt parser (`parse_module`, `parse_expr`) implementing full v0.4 precedence (`Postfix > ^ > Juxtaposition > Unary > * / > + - > .. > Cmp > && > || > | > =>`), pattern lowering (including `-2x` and exact `1/2` literal folding), and multi-line statement/pipeline disambiguation.
+- `src/resolve.rs`: Lexical scope, `^pin`, `PatternShadowsSymbol` warning, contextual `end`, and hygienic left-to-right `_` call-argument desugaring resolver (`compile_module`, `compile_expr`, `resolve_module`, `resolve_expr`, `ResolvedModule`, `ResolvedExpr`, `ResolvedRule`, `ResolvedPat`, `PreludeId`).
+- `src/builtin.rs`: `BuiltinId` registry (`BuiltinId::from_name`, `BuiltinId::ALL`) and `call_builtin_impl` unifying math heads, generators, combinators, `subst`, and `rewrite*` under `DagArena::call_callable`.
+- `src/pattern.rs`: `Pat` (`Any`, `Var`, `Pin`, `Lit`, `Rest`, `App`, `List`), `Param`, `RuleLhs` (`Unary`, `Tuple`), `Rhs`, `Guard`, `Rule`, `PatternCompileError` (`MAX_SLOTS = 32`).
+- `src/matcher.rs`: `MatchOp` bytecode compiler/VM, `HoistedGuards` (0-slot, 1-slot on `Bind`, bitmask multi-slot), binary-searched `AcPlan`, `CompiledRuleSet` discrimination tree, `call_callable_impl`.
+- `src/rewrite.rs`: `rewrite_once`, `rewrite_bottom_up`, `rewrite_top_down`, `rewrite_fixpoint[_with]`, `subst` (enforcing `is_concrete_subst_target`), `RewriteBudget`, `RewriteError` (minimal `CycleStep` loop + `blamed_rule`), `TraceEvent`, `RuleProfileStats`.
+- `src/tensor.rs`: `SliceBuf<T>`, `StridedBuf<T>`, `ListBuffer` (`DenseInt`, `DenseFloat`, `Generic`, `RuleSet`, `TensorInt`, `TensorFloat`, `TensorGeneric`), `IndexSpec`, `IndexArg`, `index_with_end` / `index_args` / `slice_nd` / `index_multi`, `part` / `set_part` / `update_part`, and eager generators/combinators (`range`, `linspace`, `logspace`, `tabulate`, `zeros`, `ones`, `eye`, `diag`, `sym_vec`, `sym_mat`, `flatten`, `flatten_head`, `reshape`, `transpose`, `permute_axes_1based`, `chunk`, `zip*`, `outer`, `map*`, `filter`, `fold`, `scan`, `collect`).
+
+## Non-Negotiable Invariants
+1. **Strict Lexical Scoping & Zero `HoldAll`:** Undeclared identifiers are compile errors; all iteration/dummy-variable APIs use eager evaluation + `=>` rules/HOAS.
+2. **Strict `0` vs. `0.0`:** Exact `Int(0)` annihilates (`0 * x -> 0`); inexact `Float(0.0)` preserves symbolic structure (`0.0 * x -> Mul(0.0, x)`). Never coerce mixed `0` / `0.0` rows to `TensorFloat` (use `TensorGeneric`).
+3. **Unified `=>` Callables:** Direct calls (`f(...)` / `call_callable`) raise `MatchError` / `ArityMismatch` / `UnknownKeywordArg` on miss; tree rewrites (`rewrite*`) leave unmatched nodes untouched; `subst` rejects unpinned wildcards (`UnpinnedSubstTarget`).
+4. **Strict Unary `|` & Flat `_`:** `lhs | rhs` lowers strictly to unary `rhs(lhs)`. Direct call-arg `_` desugars left-to-right (`f(_, b)` -> `__p1 => f(__p1, b)`); nested `_` (`map(_, _[1]^2)`) or bare expression `_` is a compile-time error. On `=>` LHS, `_` is `Pat::Any`.
+5. **1-Based Inclusive `..`, `end` & Zero-Copy Slicing:** `a..b` binds looser than `+`/`-` (`1..5 -> [1, 2, 3, 4, 5]`; non-unit steps use `range(a, b, step: s)`). Inside `target[...]`, `end` binds per axis and `a..b` lowers via `IndexArg` / `index_with_end` to $O(1)$ zero-copy `SliceBuf`/`StridedBuf` views (`a > b -> []`; `a <= b` strictly bounds-checked), while `..rest` in pattern position is `Pat::Rest`.

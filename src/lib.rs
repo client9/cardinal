@@ -1,4 +1,4 @@
-//! `cardinal-core`: Stages 1, 2 & 2.5 Symbolic & Tensor Engine for the Cardinal Language (v0.4).
+//! `cardinal-core`: Stages 1, 2, 2.5 & 3 Symbolic, Tensor & Surface Compiler Engine for Cardinal (v0.4).
 //!
 //! Implements:
 //! - Exact numeric tower (`Int` + reduced `Rational`) strictly separated from inexact `Float(f64)`
@@ -14,17 +14,32 @@
 //! - First-class `Value::Rule`, `ListBuffer::RuleSet` (`=>`), and `Value::Builtin(BuiltinId)` callables,
 //!   strict unary `|` pipe (`DagArena::pipe`), zero-copy/symbolic `IndexArg` slicing with contextual `end`,
 //!   auto-hoisted `where` predicates, `subst` safety, and bounded DAG rewriting
+//! - Stage 3 Lexer (with safe `2x` juxtaposition), EBNF v0.4 Pratt Parser, strict lexical scope/`^pin` resolver,
+//!   `PatternShadowsSymbol` diagnostics, contextual `end` validation, and hygienic `_` call-argument desugaring
 
+pub mod ast;
 pub mod builtin;
+pub mod lexer;
 pub mod matcher;
+pub mod parser;
 pub mod pattern;
+pub mod resolve;
 pub mod rewrite;
 pub mod tensor;
 
+pub use ast::{CompileError, CompileWarning};
 pub use builtin::BuiltinId;
+pub use lexer::{LexError, Span, Token, TokenKind};
 pub use matcher::{CompiledRule, CompiledRuleSet, MatchHit, MatchStats, RuleSet};
+pub use parser::{parse_expr, parse_module};
 pub use pattern::{
     BoundVars, CmpOp, Guard, Param, Pat, PatternCompileError, Rhs, Rule, RuleLhs, Slot, MAX_SLOTS,
+};
+pub use resolve::{
+    compile_expr, compile_module, resolve_expr, resolve_module, LocalId, LocalKind, PreludeId,
+    ResolveOutput, ResolvedBlock, ResolvedCallArg, ResolvedExpr, ResolvedExprKind, ResolvedModule,
+    ResolvedParam, ResolvedPat, ResolvedPatHead, ResolvedPatKind, ResolvedRule, ResolvedRuleId,
+    ResolvedRuleLhs, ResolvedStmt, ResolvedSymDecl, VarRef,
 };
 pub use rewrite::{
     rewrite_bottom_up, rewrite_fixpoint, rewrite_fixpoint_with, rewrite_once, rewrite_top_down,
