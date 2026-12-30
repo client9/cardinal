@@ -1,0 +1,975 @@
+//! First-class built-in callables (`Value::Builtin(BuiltinId)`) for Cardinal v0.4 (`SPEC.md` §3.1 & §4.3).
+//!
+//! Unifies elementary math heads (`sin`, `cos`, `exp`, `ln`), structural inspectors/mutators,
+//! eager list/tensor generators & combinators (`range`, `tabulate`, `map`, `filter`, `fold`, ...),
+//! and bounded rewriting (`subst`, `rewrite`, ...) under `DagArena::call_callable` so strict unary
+//! pipes (`x | sin | exp`), `_`-desugared closures (`expr | subst(_, ^t => 0.5)`), and higher-order
+//! combinators (`map(xs, sin)`) work without special cases.
+
+use crate::rewrite::{
+    rewrite_bottom_up, rewrite_fixpoint, rewrite_once, rewrite_top_down, RewriteBudget,
+    RewriteError,
+};
+use crate::{DagArena, Domain, EvalError, HeadId, KeyId, Value};
+
+/// Compact `Copy` identifier for a built-in function or symbolic constructor (`Value::Builtin`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub struct BuiltinId(pub u16);
+
+impl BuiltinId {
+    // --- Algebraic & Relational Heads ---
+    pub const ADD: Self = Self(1);
+    pub const SUB: Self = Self(2);
+    pub const MUL: Self = Self(3);
+    pub const DIV: Self = Self(4);
+    pub const POW: Self = Self(5);
+    pub const NEG: Self = Self(6);
+    pub const EQ: Self = Self(7);
+    pub const NE: Self = Self(8);
+    pub const LT: Self = Self(9);
+    pub const LE: Self = Self(10);
+    pub const GT: Self = Self(11);
+    pub const GE: Self = Self(12);
+
+    // --- Elementary Math & Numeric Intrinsics ---
+    pub const SIN: Self = Self(13);
+    pub const COS: Self = Self(14);
+    pub const EXP: Self = Self(15);
+    pub const LN: Self = Self(16);
+    pub const CHOP: Self = Self(17);
+
+    // --- List / Tensor Generators & Shape Builders ---
+    pub const RANGE: Self = Self(20);
+    pub const LINSPACE: Self = Self(21);
+    pub const LOGSPACE: Self = Self(22);
+    pub const TABULATE: Self = Self(23);
+    pub const FILL: Self = Self(24);
+    pub const ZEROS: Self = Self(25);
+    pub const ONES: Self = Self(26);
+    pub const EYE: Self = Self(27);
+    pub const DIAG: Self = Self(28);
+    pub const SYM_VEC: Self = Self(29);
+    pub const SYM_MAT: Self = Self(30);
+
+    // --- Structural Inspection, Updates & Restructuring ---
+    pub const LEN: Self = Self(40);
+    pub const SHAPE: Self = Self(41);
+    pub const HEAD: Self = Self(42);
+    pub const ARGS: Self = Self(43);
+    pub const KWARGS: Self = Self(44);
+    pub const WITH_HEAD: Self = Self(45);
+    pub const SYMBOLS: Self = Self(46);
+    pub const PART: Self = Self(47);
+    pub const SET_PART: Self = Self(48);
+    pub const UPDATE_PART: Self = Self(49);
+    pub const FLATTEN: Self = Self(50);
+    pub const FLATTEN_HEAD: Self = Self(51);
+    pub const RESHAPE: Self = Self(52);
+    pub const TRANSPOSE: Self = Self(53);
+    pub const PERMUTE_AXES: Self = Self(54);
+    pub const CHUNK: Self = Self(55);
+
+    // --- Higher-Order & Iterative Combinators ---
+    pub const ZIP: Self = Self(60);
+    pub const ZIP_WITH: Self = Self(61);
+    pub const OUTER: Self = Self(62);
+    pub const MAP: Self = Self(63);
+    pub const MAP_ELEMENTS: Self = Self(64);
+    pub const FILTER: Self = Self(65);
+    pub const FOLD: Self = Self(66);
+    pub const SCAN: Self = Self(67);
+    pub const NEST: Self = Self(68);
+    pub const NEST_LIST: Self = Self(69);
+    pub const NEST_WHILE: Self = Self(70);
+    pub const COLLECT: Self = Self(71);
+
+    // --- Substitution & Bounded Rewriting ---
+    pub const SUBST: Self = Self(80);
+    pub const REWRITE: Self = Self(81);
+    pub const REWRITE_ONCE: Self = Self(82);
+    pub const REWRITE_BOTTOM_UP: Self = Self(83);
+    pub const REWRITE_TOP_DOWN: Self = Self(84);
+    pub const REWRITE_FIXPOINT: Self = Self(85);
+
+    /// All standard library builtins registered in Cardinal's default lexical prelude.
+    pub const ALL: &'static [Self] = &[
+        Self::ADD,
+        Self::SUB,
+        Self::MUL,
+        Self::DIV,
+        Self::POW,
+        Self::NEG,
+        Self::EQ,
+        Self::NE,
+        Self::LT,
+        Self::LE,
+        Self::GT,
+        Self::GE,
+        Self::SIN,
+        Self::COS,
+        Self::EXP,
+        Self::LN,
+        Self::CHOP,
+        Self::RANGE,
+        Self::LINSPACE,
+        Self::LOGSPACE,
+        Self::TABULATE,
+        Self::FILL,
+        Self::ZEROS,
+        Self::ONES,
+        Self::EYE,
+        Self::DIAG,
+        Self::SYM_VEC,
+        Self::SYM_MAT,
+        Self::LEN,
+        Self::SHAPE,
+        Self::HEAD,
+        Self::ARGS,
+        Self::KWARGS,
+        Self::WITH_HEAD,
+        Self::SYMBOLS,
+        Self::PART,
+        Self::SET_PART,
+        Self::UPDATE_PART,
+        Self::FLATTEN,
+        Self::FLATTEN_HEAD,
+        Self::RESHAPE,
+        Self::TRANSPOSE,
+        Self::PERMUTE_AXES,
+        Self::CHUNK,
+        Self::ZIP,
+        Self::ZIP_WITH,
+        Self::OUTER,
+        Self::MAP,
+        Self::MAP_ELEMENTS,
+        Self::FILTER,
+        Self::FOLD,
+        Self::SCAN,
+        Self::NEST,
+        Self::NEST_LIST,
+        Self::NEST_WHILE,
+        Self::COLLECT,
+        Self::SUBST,
+        Self::REWRITE,
+        Self::REWRITE_ONCE,
+        Self::REWRITE_BOTTOM_UP,
+        Self::REWRITE_TOP_DOWN,
+        Self::REWRITE_FIXPOINT,
+    ];
+
+    /// Canonical surface identifier of this builtin.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::ADD => "Add",
+            Self::SUB => "Sub",
+            Self::MUL => "Mul",
+            Self::DIV => "Div",
+            Self::POW => "Pow",
+            Self::NEG => "Neg",
+            Self::EQ => "Eq",
+            Self::NE => "Ne",
+            Self::LT => "Lt",
+            Self::LE => "Le",
+            Self::GT => "Gt",
+            Self::GE => "Ge",
+            Self::SIN => "sin",
+            Self::COS => "cos",
+            Self::EXP => "exp",
+            Self::LN => "ln",
+            Self::CHOP => "chop",
+            Self::RANGE => "range",
+            Self::LINSPACE => "linspace",
+            Self::LOGSPACE => "logspace",
+            Self::TABULATE => "tabulate",
+            Self::FILL => "fill",
+            Self::ZEROS => "zeros",
+            Self::ONES => "ones",
+            Self::EYE => "eye",
+            Self::DIAG => "diag",
+            Self::SYM_VEC => "sym_vec",
+            Self::SYM_MAT => "sym_mat",
+            Self::LEN => "len",
+            Self::SHAPE => "shape",
+            Self::HEAD => "head",
+            Self::ARGS => "args",
+            Self::KWARGS => "kwargs",
+            Self::WITH_HEAD => "with_head",
+            Self::SYMBOLS => "symbols",
+            Self::PART => "part",
+            Self::SET_PART => "set_part",
+            Self::UPDATE_PART => "update_part",
+            Self::FLATTEN => "flatten",
+            Self::FLATTEN_HEAD => "flatten_head",
+            Self::RESHAPE => "reshape",
+            Self::TRANSPOSE => "transpose",
+            Self::PERMUTE_AXES => "permute_axes",
+            Self::CHUNK => "chunk",
+            Self::ZIP => "zip",
+            Self::ZIP_WITH => "zip_with",
+            Self::OUTER => "outer",
+            Self::MAP => "map",
+            Self::MAP_ELEMENTS => "map_elements",
+            Self::FILTER => "filter",
+            Self::FOLD => "fold",
+            Self::SCAN => "scan",
+            Self::NEST => "nest",
+            Self::NEST_LIST => "nest_list",
+            Self::NEST_WHILE => "nest_while",
+            Self::COLLECT => "collect",
+            Self::SUBST => "subst",
+            Self::REWRITE => "rewrite",
+            Self::REWRITE_ONCE => "rewrite_once",
+            Self::REWRITE_BOTTOM_UP => "rewrite_bottom_up",
+            Self::REWRITE_TOP_DOWN => "rewrite_top_down",
+            Self::REWRITE_FIXPOINT => "rewrite_fixpoint",
+            _ => "<builtin>",
+        }
+    }
+
+    /// Resolves a standard prelude identifier to its `BuiltinId`.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "Add" => Some(Self::ADD),
+            "Sub" => Some(Self::SUB),
+            "Mul" => Some(Self::MUL),
+            "DIV" | "Div" => Some(Self::DIV),
+            "Pow" => Some(Self::POW),
+            "Neg" => Some(Self::NEG),
+            "Eq" => Some(Self::EQ),
+            "Ne" => Some(Self::NE),
+            "Lt" => Some(Self::LT),
+            "Le" => Some(Self::LE),
+            "Gt" => Some(Self::GT),
+            "Ge" => Some(Self::GE),
+            "sin" => Some(Self::SIN),
+            "cos" => Some(Self::COS),
+            "exp" => Some(Self::EXP),
+            "ln" => Some(Self::LN),
+            "chop" => Some(Self::CHOP),
+            "range" => Some(Self::RANGE),
+            "linspace" => Some(Self::LINSPACE),
+            "logspace" => Some(Self::LOGSPACE),
+            "tabulate" => Some(Self::TABULATE),
+            "fill" => Some(Self::FILL),
+            "zeros" => Some(Self::ZEROS),
+            "ones" => Some(Self::ONES),
+            "eye" => Some(Self::EYE),
+            "diag" => Some(Self::DIAG),
+            "sym_vec" => Some(Self::SYM_VEC),
+            "sym_mat" => Some(Self::SYM_MAT),
+            "len" => Some(Self::LEN),
+            "shape" => Some(Self::SHAPE),
+            "head" => Some(Self::HEAD),
+            "args" => Some(Self::ARGS),
+            "kwargs" => Some(Self::KWARGS),
+            "with_head" => Some(Self::WITH_HEAD),
+            "symbols" => Some(Self::SYMBOLS),
+            "part" => Some(Self::PART),
+            "set_part" => Some(Self::SET_PART),
+            "update_part" => Some(Self::UPDATE_PART),
+            "flatten" => Some(Self::FLATTEN),
+            "flatten_head" => Some(Self::FLATTEN_HEAD),
+            "reshape" => Some(Self::RESHAPE),
+            "transpose" => Some(Self::TRANSPOSE),
+            "permute_axes" => Some(Self::PERMUTE_AXES),
+            "chunk" => Some(Self::CHUNK),
+            "zip" => Some(Self::ZIP),
+            "zip_with" => Some(Self::ZIP_WITH),
+            "outer" => Some(Self::OUTER),
+            "map" => Some(Self::MAP),
+            "map_elements" => Some(Self::MAP_ELEMENTS),
+            "filter" => Some(Self::FILTER),
+            "fold" => Some(Self::FOLD),
+            "scan" => Some(Self::SCAN),
+            "nest" => Some(Self::NEST),
+            "nest_list" => Some(Self::NEST_LIST),
+            "nest_while" => Some(Self::NEST_WHILE),
+            "collect" => Some(Self::COLLECT),
+            "subst" => Some(Self::SUBST),
+            "rewrite" => Some(Self::REWRITE),
+            "rewrite_once" => Some(Self::REWRITE_ONCE),
+            "rewrite_bottom_up" => Some(Self::REWRITE_BOTTOM_UP),
+            "rewrite_top_down" => Some(Self::REWRITE_TOP_DOWN),
+            "rewrite_fixpoint" => Some(Self::REWRITE_FIXPOINT),
+            _ => None,
+        }
+    }
+
+    /// Returns the corresponding `HeadId` if this builtin directly represents an expression head.
+    pub const fn head_id(self) -> Option<HeadId> {
+        match self {
+            Self::ADD => Some(HeadId::ADD),
+            Self::MUL => Some(HeadId::MUL),
+            Self::POW => Some(HeadId::POW),
+            Self::EQ => Some(HeadId::EQ),
+            Self::NE => Some(HeadId::NE),
+            Self::LT => Some(HeadId::LT),
+            Self::LE => Some(HeadId::LE),
+            Self::GT => Some(HeadId::GT),
+            Self::GE => Some(HeadId::GE),
+            Self::SIN => Some(HeadId::SIN),
+            Self::COS => Some(HeadId::COS),
+            Self::EXP => Some(HeadId::EXP),
+            Self::LN => Some(HeadId::LN),
+            Self::RANGE => Some(HeadId::RANGE),
+            _ => None,
+        }
+    }
+
+    /// Inverse mapping from built-in `HeadId` to `BuiltinId` when applicable.
+    pub const fn from_head_id(head: HeadId) -> Option<Self> {
+        match head {
+            HeadId::ADD => Some(Self::ADD),
+            HeadId::MUL => Some(Self::MUL),
+            HeadId::POW => Some(Self::POW),
+            HeadId::EQ => Some(Self::EQ),
+            HeadId::NE => Some(Self::NE),
+            HeadId::LT => Some(Self::LT),
+            HeadId::LE => Some(Self::LE),
+            HeadId::GT => Some(Self::GT),
+            HeadId::GE => Some(Self::GE),
+            HeadId::SIN => Some(Self::SIN),
+            HeadId::COS => Some(Self::COS),
+            HeadId::EXP => Some(Self::EXP),
+            HeadId::LN => Some(Self::LN),
+            HeadId::RANGE => Some(Self::RANGE),
+            _ => None,
+        }
+    }
+}
+
+// ============================================================================
+// Argument Extraction & Validation Helpers
+// ============================================================================
+
+fn reject_all_kwargs(arena: &DagArena, kw_args: &[(KeyId, Value)]) -> Result<(), EvalError> {
+    if let Some(&(k, _)) = kw_args.first() {
+        return Err(EvalError::UnknownKeywordArg {
+            key: arena.resolve_key(k).to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn check_pos_arity(
+    name: &'static str,
+    pos_args: &[Value],
+    min: usize,
+    max: Option<usize>,
+) -> Result<(), EvalError> {
+    let found = pos_args.len();
+    if found < min || max.is_some_and(|m| found > m) {
+        return Err(EvalError::ArityMismatch {
+            callable: name.to_string(),
+            expected_min: min,
+            expected_max: max,
+            found,
+        });
+    }
+    Ok(())
+}
+
+/// Extracts a single optional parameter (bindable either positionally at `opt_pos_idx` or via `kw_name`).
+fn extract_single_opt_arg(
+    arena: &DagArena,
+    fn_name: &'static str,
+    pos_args: &[Value],
+    kw_args: &[(KeyId, Value)],
+    req_pos: usize,
+    kw_name: &'static str,
+) -> Result<Option<Value>, EvalError> {
+    for &(k, _) in kw_args {
+        if arena.resolve_key(k) != kw_name {
+            return Err(EvalError::UnknownKeywordArg {
+                key: arena.resolve_key(k).to_string(),
+            });
+        }
+    }
+    let kw_val = kw_args.first().map(|&(_, v)| v);
+    let max_pos = req_pos + 1;
+    let found = pos_args.len();
+    if found < req_pos || found > max_pos || (found == max_pos && kw_val.is_some()) {
+        return Err(EvalError::ArityMismatch {
+            callable: fn_name.to_string(),
+            expected_min: req_pos,
+            expected_max: Some(max_pos),
+            found,
+        });
+    }
+    if found == max_pos {
+        Ok(Some(pos_args[req_pos]))
+    } else {
+        Ok(kw_val)
+    }
+}
+
+fn expect_nonneg_usize(val: Value, err_msg: &'static str) -> Result<usize, EvalError> {
+    match val {
+        Value::Int(n) if n >= 0 => Ok(n as usize),
+        Value::Int(_) => Err(EvalError::DomainError(err_msg)),
+        _ => Err(EvalError::TypeError(err_msg)),
+    }
+}
+
+fn expect_shape_arg(arena: &DagArena, val: Value, fn_name: &'static str) -> Result<Vec<usize>, EvalError> {
+    match val {
+        Value::Int(n) => {
+            if n < 0 {
+                return Err(EvalError::DomainError("shape dimension must be >= 0"));
+            }
+            Ok(vec![n as usize])
+        }
+        Value::List(lid) => {
+            let raw = arena.extract_1d_index_vec(lid)?;
+            if raw.is_empty() {
+                return Err(EvalError::DomainError("shape list must be non-empty"));
+            }
+            let mut out = Vec::with_capacity(raw.len());
+            for d in raw {
+                if d < 0 {
+                    return Err(EvalError::DomainError("shape dimensions must be >= 0"));
+                }
+                out.push(d as usize);
+            }
+            Ok(out)
+        }
+        _ => Err(EvalError::TypeError(match fn_name {
+            "reshape" => "`reshape` shape must be an integer length or 1D integer list",
+            _ => "shape argument must be a non-negative integer or 1D integer list",
+        })),
+    }
+}
+
+fn expect_path_arg(arena: &DagArena, val: Value) -> Result<Vec<i64>, EvalError> {
+    match val {
+        Value::Int(i) => Ok(vec![i]),
+        Value::List(lid) => arena.extract_1d_index_vec(lid),
+        _ => Err(EvalError::TypeError(
+            "part path must be a 1-based integer index or list of integers",
+        )),
+    }
+}
+
+fn expect_head_arg(arena: &mut DagArena, val: Value) -> Result<HeadId, EvalError> {
+    match val {
+        Value::Builtin(bid) => bid.head_id().ok_or(EvalError::TypeError(
+            "builtin does not correspond to a symbolic expression head",
+        )),
+        Value::Str(sid) => {
+            let s = arena.resolve_str(sid).to_string();
+            Ok(resolve_or_intern_head_name(arena, &s))
+        }
+        Value::Sym(sym_id) => {
+            let name = arena.sym_meta(sym_id).name.clone();
+            Ok(resolve_or_intern_head_name(arena, &name))
+        }
+        _ => Err(EvalError::TypeError(
+            "head argument must be a builtin head, string, or symbol",
+        )),
+    }
+}
+
+fn resolve_or_intern_head_name(arena: &mut DagArena, name: &str) -> HeadId {
+    match name {
+        "Add" => HeadId::ADD,
+        "Mul" => HeadId::MUL,
+        "Pow" => HeadId::POW,
+        "Eq" => HeadId::EQ,
+        "Ne" => HeadId::NE,
+        "Lt" => HeadId::LT,
+        "Le" => HeadId::LE,
+        "Gt" => HeadId::GT,
+        "Ge" => HeadId::GE,
+        "sin" => HeadId::SIN,
+        "cos" => HeadId::COS,
+        "exp" => HeadId::EXP,
+        "ln" => HeadId::LN,
+        "Index" => HeadId::INDEX,
+        "List" => HeadId::LIST,
+        "Range" => HeadId::RANGE,
+        other => arena.intern_head(other),
+    }
+}
+
+fn expect_domain_arg(arena: &DagArena, val: Value) -> Result<Domain, EvalError> {
+    let s = match val {
+        Value::Str(sid) => arena.resolve_str(sid),
+        Value::Sym(sym_id) => arena.sym_meta(sym_id).name.as_str(),
+        _ => {
+            return Err(EvalError::TypeError(
+                "domain must be `Complex`, `Real`, `Positive`, or `Integer`",
+            ))
+        }
+    };
+    match s {
+        "Complex" => Ok(Domain::Complex),
+        "Real" => Ok(Domain::Real),
+        "Positive" => Ok(Domain::Positive),
+        "Integer" => Ok(Domain::Integer),
+        _ => Err(EvalError::DomainError(
+            "unknown domain (expected `Complex`, `Real`, `Positive`, or `Integer`)",
+        )),
+    }
+}
+
+fn parse_rewrite_budget(
+    arena: &DagArena,
+    kw_args: &[(KeyId, Value)],
+) -> Result<RewriteBudget, EvalError> {
+    let mut budget = RewriteBudget::default();
+    for &(k, v) in kw_args {
+        match arena.resolve_key(k) {
+            "max_steps" => {
+                budget.max_steps = expect_nonneg_usize(v, "`max_steps` must be a non-negative integer")?;
+            }
+            "max_nodes" => {
+                let n = expect_nonneg_usize(v, "`max_nodes` must be a non-negative integer")?;
+                budget.max_nodes = u32::try_from(n).unwrap_or(u32::MAX);
+            }
+            "max_depth" => {
+                let d = expect_nonneg_usize(v, "`max_depth` must be a non-negative integer")?;
+                budget.max_depth = u16::try_from(d).unwrap_or(u16::MAX);
+            }
+            other => {
+                return Err(EvalError::UnknownKeywordArg {
+                    key: other.to_string(),
+                });
+            }
+        }
+    }
+    Ok(budget)
+}
+
+fn map_rewrite_err(err: RewriteError) -> EvalError {
+    match err {
+        RewriteError::Eval(e) => e,
+        other => EvalError::RewriteFailed(Box::new(other)),
+    }
+}
+
+// ============================================================================
+// Builtin Dispatch Implementation
+// ============================================================================
+
+pub(crate) fn call_builtin_impl(
+    arena: &mut DagArena,
+    bid: BuiltinId,
+    pos_args: &[Value],
+    kw_args: &[(KeyId, Value)],
+) -> Result<Value, EvalError> {
+    let fname = bid.name();
+    match bid {
+        BuiltinId::ADD => {
+            reject_all_kwargs(arena, kw_args)?;
+            arena.add_many(pos_args.to_vec())
+        }
+        BuiltinId::SUB => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(2))?;
+            if pos_args.len() == 1 {
+                arena.neg(pos_args[0])
+            } else {
+                arena.sub(pos_args[0], pos_args[1])
+            }
+        }
+        BuiltinId::MUL => {
+            reject_all_kwargs(arena, kw_args)?;
+            arena.mul_many(pos_args.to_vec())
+        }
+        BuiltinId::DIV => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 2, Some(2))?;
+            arena.div(pos_args[0], pos_args[1])
+        }
+        BuiltinId::POW => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 2, Some(2))?;
+            arena.pow(pos_args[0], pos_args[1])
+        }
+        BuiltinId::NEG => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            arena.neg(pos_args[0])
+        }
+        BuiltinId::EQ => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 2, Some(2))?;
+            arena.eq_rel(pos_args[0], pos_args[1])
+        }
+        BuiltinId::NE => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 2, Some(2))?;
+            arena.ne_rel(pos_args[0], pos_args[1])
+        }
+        BuiltinId::LT => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 2, Some(2))?;
+            arena.lt_rel(pos_args[0], pos_args[1])
+        }
+        BuiltinId::LE => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 2, Some(2))?;
+            arena.le_rel(pos_args[0], pos_args[1])
+        }
+        BuiltinId::GT => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 2, Some(2))?;
+            arena.gt_rel(pos_args[0], pos_args[1])
+        }
+        BuiltinId::GE => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 2, Some(2))?;
+            arena.ge_rel(pos_args[0], pos_args[1])
+        }
+        BuiltinId::SIN => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            arena.sin(pos_args[0])
+        }
+        BuiltinId::COS => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            arena.cos(pos_args[0])
+        }
+        BuiltinId::EXP => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            arena.exp(pos_args[0])
+        }
+        BuiltinId::LN => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            arena.ln(pos_args[0])
+        }
+        BuiltinId::CHOP => {
+            let tol_val = extract_single_opt_arg(arena, fname, pos_args, kw_args, 1, "tol")?;
+            let tol = match tol_val {
+                Some(v) => v
+                    .as_f64_lossy()
+                    .ok_or(EvalError::TypeError("`chop` tolerance must be numeric"))?,
+                None => 1e-12,
+            };
+            arena.chop(pos_args[0], tol)
+        }
+        BuiltinId::RANGE => {
+            let step = extract_single_opt_arg(arena, fname, pos_args, kw_args, 2, "step")?
+                .unwrap_or(Value::Int(1));
+            arena.range(pos_args[0], pos_args[1], step)
+        }
+        BuiltinId::LINSPACE => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 3, Some(3))?;
+            let n = expect_nonneg_usize(pos_args[2], "`linspace` count `n` must be a non-negative integer")?;
+            arena.linspace(pos_args[0], pos_args[1], n)
+        }
+        BuiltinId::LOGSPACE => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 3, Some(3))?;
+            let n = expect_nonneg_usize(pos_args[2], "`logspace` count `n` must be a non-negative integer")?;
+            arena.logspace(pos_args[0], pos_args[1], n)
+        }
+        BuiltinId::TABULATE => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 2, Some(2))?;
+            arena.tabulate_callable(pos_args[0], pos_args[1])
+        }
+        BuiltinId::FILL => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 2, Some(2))?;
+            let shape = expect_shape_arg(arena, pos_args[0], fname)?;
+            arena.fill(&shape, pos_args[1])
+        }
+        BuiltinId::ZEROS => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            let shape = expect_shape_arg(arena, pos_args[0], fname)?;
+            arena.zeros(&shape)
+        }
+        BuiltinId::ONES => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            let shape = expect_shape_arg(arena, pos_args[0], fname)?;
+            arena.ones(&shape)
+        }
+        BuiltinId::EYE => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            let n = expect_nonneg_usize(pos_args[0], "`eye` dimension must be a non-negative integer")?;
+            arena.eye(n)
+        }
+        BuiltinId::DIAG => {
+            let k_val = extract_single_opt_arg(arena, fname, pos_args, kw_args, 1, "k")?;
+            let k = match k_val {
+                Some(Value::Int(i)) => i as isize,
+                Some(_) => return Err(EvalError::TypeError("`diag` offset `k` must be an integer")),
+                None => 0,
+            };
+            arena.diag(pos_args[0], k)
+        }
+        BuiltinId::SYM_VEC => {
+            let dom_val = extract_single_opt_arg(arena, fname, pos_args, kw_args, 2, "domain")?;
+            let Value::Str(sid) = pos_args[0] else {
+                return Err(EvalError::TypeError("`sym_vec` prefix must be a string"));
+            };
+            let prefix = arena.resolve_str(sid).to_string();
+            let n = expect_nonneg_usize(pos_args[1], "`sym_vec` length must be a non-negative integer")?;
+            let domain = match dom_val {
+                Some(dv) => expect_domain_arg(arena, dv)?,
+                None => Domain::Complex,
+            };
+            Ok(arena.sym_vec(&prefix, n, domain))
+        }
+        BuiltinId::SYM_MAT => {
+            let dom_val = extract_single_opt_arg(arena, fname, pos_args, kw_args, 2, "domain")?;
+            let Value::Str(sid) = pos_args[0] else {
+                return Err(EvalError::TypeError("`sym_mat` prefix must be a string"));
+            };
+            let prefix = arena.resolve_str(sid).to_string();
+            let shape = expect_shape_arg(arena, pos_args[1], fname)?;
+            if shape.len() != 2 {
+                return Err(EvalError::DomainError("`sym_mat` shape must have rank 2 (`[m, n]`)"));
+            }
+            let domain = match dom_val {
+                Some(dv) => expect_domain_arg(arena, dv)?,
+                None => Domain::Complex,
+            };
+            arena.sym_mat(&prefix, [shape[0], shape[1]], domain)
+        }
+        BuiltinId::LEN => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            match pos_args[0] {
+                Value::List(lid) => Ok(Value::Int(arena.list_buffer(lid).len() as i64)),
+                _ => Err(EvalError::TypeError("`len` requires a `List`")),
+            }
+        }
+        BuiltinId::SHAPE => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            match pos_args[0] {
+                Value::List(lid) => {
+                    let dims: Vec<Value> = arena
+                        .list_buffer(lid)
+                        .shape()
+                        .into_iter()
+                        .map(|d| Value::Int(d as i64))
+                        .collect();
+                    Ok(arena.make_list(dims))
+                }
+                _ => Err(EvalError::TypeError("`shape` requires a `List`")),
+            }
+        }
+        BuiltinId::HEAD => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            let Some(hid) = arena.value_head(pos_args[0]) else {
+                return Err(EvalError::TypeError("`head` requires an `Expr` or `List`"));
+            };
+            if let Some(b) = BuiltinId::from_head_id(hid) {
+                Ok(Value::Builtin(b))
+            } else {
+                let hname = arena.head_name(hid).to_string();
+                Ok(arena.intern_str(&hname))
+            }
+        }
+        BuiltinId::ARGS => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            match pos_args[0] {
+                Value::Expr(eid) => Ok(arena.expr_args_list(eid)),
+                Value::List(_) => Ok(pos_args[0]),
+                _ => Err(EvalError::TypeError("`args` requires an `Expr` or `List`")),
+            }
+        }
+        BuiltinId::KWARGS => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            match pos_args[0] {
+                Value::Expr(eid) => Ok(arena.expr_kwargs_list(eid)),
+                Value::List(_) => Ok(arena.make_list(Vec::new())),
+                _ => Err(EvalError::TypeError("`kwargs` requires an `Expr` or `List`")),
+            }
+        }
+        BuiltinId::WITH_HEAD => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 2, Some(2))?;
+            let hid = expect_head_arg(arena, pos_args[1])?;
+            arena.with_head(pos_args[0], hid)
+        }
+        BuiltinId::SYMBOLS => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            Ok(arena.symbols(pos_args[0]))
+        }
+        BuiltinId::PART => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 2, Some(2))?;
+            let path = expect_path_arg(arena, pos_args[1])?;
+            arena.part(pos_args[0], &path)
+        }
+        BuiltinId::SET_PART => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 3, Some(3))?;
+            let path = expect_path_arg(arena, pos_args[1])?;
+            arena.set_part(pos_args[0], &path, pos_args[2])
+        }
+        BuiltinId::UPDATE_PART => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 3, Some(3))?;
+            let path = expect_path_arg(arena, pos_args[1])?;
+            arena.update_part_callable(pos_args[0], &path, pos_args[2])
+        }
+        BuiltinId::FLATTEN => {
+            let depth_val = extract_single_opt_arg(arena, fname, pos_args, kw_args, 1, "depth")?;
+            let max_depth = match depth_val {
+                Some(v) => Some(expect_nonneg_usize(
+                    v,
+                    "`flatten` depth must be a non-negative integer",
+                )?),
+                None => None,
+            };
+            arena.flatten(pos_args[0], max_depth)
+        }
+        BuiltinId::FLATTEN_HEAD => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 2, Some(2))?;
+            let hid = expect_head_arg(arena, pos_args[1])?;
+            arena.flatten_head(pos_args[0], hid)
+        }
+        BuiltinId::RESHAPE => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 2, Some(2))?;
+            let shape = expect_shape_arg(arena, pos_args[1], fname)?;
+            arena.reshape(pos_args[0], &shape)
+        }
+        BuiltinId::TRANSPOSE => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            arena.transpose(pos_args[0])
+        }
+        BuiltinId::PERMUTE_AXES => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 2, Some(2))?;
+            let axes = expect_shape_arg(arena, pos_args[1], fname)?;
+            arena.permute_axes_1based(pos_args[0], &axes)
+        }
+        BuiltinId::CHUNK => {
+            let step_val = extract_single_opt_arg(arena, fname, pos_args, kw_args, 2, "step")?;
+            let size = expect_nonneg_usize(pos_args[1], "`chunk` size must be a positive integer")?;
+            let step = match step_val {
+                Some(sv) => Some(expect_nonneg_usize(
+                    sv,
+                    "`chunk` step must be a positive integer",
+                )?),
+                None => None,
+            };
+            arena.chunk(pos_args[0], size, step)
+        }
+        BuiltinId::ZIP => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, None)?;
+            arena.zip(pos_args)
+        }
+        BuiltinId::ZIP_WITH => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 3, Some(3))?;
+            arena.zip_with_callable(pos_args[0], pos_args[1], pos_args[2])
+        }
+        BuiltinId::OUTER => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 3, Some(3))?;
+            arena.outer_callable(pos_args[0], pos_args[1], pos_args[2])
+        }
+        BuiltinId::MAP => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 2, Some(2))?;
+            arena.map_callable(pos_args[0], pos_args[1])
+        }
+        BuiltinId::MAP_ELEMENTS => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 2, Some(2))?;
+            arena.map_elements_callable(pos_args[0], pos_args[1])
+        }
+        BuiltinId::FILTER => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 2, Some(2))?;
+            arena.filter_callable(pos_args[0], pos_args[1])
+        }
+        BuiltinId::FOLD => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 3, Some(3))?;
+            arena.fold_callable(pos_args[0], pos_args[1], pos_args[2])
+        }
+        BuiltinId::SCAN => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 3, Some(3))?;
+            arena.scan_callable(pos_args[0], pos_args[1], pos_args[2])
+        }
+        BuiltinId::NEST => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 3, Some(3))?;
+            let n = expect_nonneg_usize(pos_args[2], "`nest` step count `n` must be >= 0")?;
+            arena.nest_callable(pos_args[0], pos_args[1], n)
+        }
+        BuiltinId::NEST_LIST => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 3, Some(3))?;
+            let n = expect_nonneg_usize(pos_args[2], "`nest_list` step count `n` must be >= 0")?;
+            arena.nest_list_callable(pos_args[0], pos_args[1], n)
+        }
+        BuiltinId::NEST_WHILE => {
+            let max_val =
+                extract_single_opt_arg(arena, fname, pos_args, kw_args, 3, "max_steps")?;
+            let max_steps = match max_val {
+                Some(mv) => {
+                    expect_nonneg_usize(mv, "`nest_while` `max_steps` must be a non-negative integer")?
+                }
+                None => 1000,
+            };
+            arena.nest_while_callable(pos_args[0], pos_args[1], pos_args[2], max_steps)
+        }
+        BuiltinId::COLLECT => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 2, Some(2))?;
+            arena.collect(pos_args[0], pos_args[1])
+        }
+        BuiltinId::SUBST => {
+            // Supports both `subst(expr, [^x => 2, ^y => 5])` and variadic `subst(expr, ^x => 2, ^y => 5)` (`SPEC.md` §2.6).
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 2, None)?;
+            let rules_val = if pos_args.len() == 2 {
+                pos_args[1]
+            } else {
+                if !pos_args[1..].iter().all(|v| matches!(v, Value::Rule(_))) {
+                    return Err(EvalError::NotCallable);
+                }
+                arena.make_list(pos_args[1..].to_vec())
+            };
+            arena.subst(pos_args[0], rules_val).map_err(map_rewrite_err)
+        }
+        BuiltinId::REWRITE | BuiltinId::REWRITE_FIXPOINT => {
+            check_pos_arity(fname, pos_args, 2, Some(2))?;
+            let budget = parse_rewrite_budget(arena, kw_args)?;
+            rewrite_fixpoint(arena, pos_args[0], pos_args[1], budget).map_err(map_rewrite_err)
+        }
+        BuiltinId::REWRITE_ONCE => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 2, Some(2))?;
+            let out = rewrite_once(arena, pos_args[0], pos_args[1])
+                .map_err(map_rewrite_err)?
+                .map_or(pos_args[0], |(v, _)| v);
+            Ok(out)
+        }
+        BuiltinId::REWRITE_BOTTOM_UP => {
+            check_pos_arity(fname, pos_args, 2, Some(2))?;
+            let budget = parse_rewrite_budget(arena, kw_args)?;
+            rewrite_bottom_up(arena, pos_args[0], pos_args[1], budget).map_err(map_rewrite_err)
+        }
+        BuiltinId::REWRITE_TOP_DOWN => {
+            check_pos_arity(fname, pos_args, 2, Some(2))?;
+            let budget = parse_rewrite_budget(arena, kw_args)?;
+            rewrite_top_down(arena, pos_args[0], pos_args[1], budget).map_err(map_rewrite_err)
+        }
+        _ => Err(EvalError::NotCallable),
+    }
+}

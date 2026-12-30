@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
+use crate::builtin::call_builtin_impl;
 use crate::pattern::{
     BoundVars, CmpOp, CustomGuardFn, Guard, Param, Pat, PatternCompileError, Rhs, Rule, RuleLhs,
     Slot, MAX_SLOTS,
@@ -1702,7 +1703,7 @@ fn cmp_mul_slice_vs_value(arena: &DagArena, slice: &[Value], other: Value) -> Or
     match other {
         Value::Int(_) | Value::Rational(_) | Value::Float(_) | Value::Bool(_) | Value::Str(_)
         | Value::Sym(_) => Ordering::Greater,
-        Value::List(_) | Value::Rule(_) => Ordering::Less,
+        Value::List(_) | Value::Rule(_) | Value::Builtin(_) => Ordering::Less,
         Value::Expr(oid) => {
             let onode = arena.node(oid);
             let ord = HeadId::MUL
@@ -2571,6 +2572,7 @@ pub(crate) fn call_callable_impl(
                 args: format_call_args(arena, pos_args, kw_args),
             })
         }
+        Value::Builtin(bid) => call_builtin_impl(arena, bid, pos_args, kw_args),
         _ => Err(EvalError::NotCallable),
     }
 }

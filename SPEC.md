@@ -1,6 +1,6 @@
-# Cardinal Language — Core Semantic Specification (v0.3)
+# Cardinal Language — Core Semantic Specification (v0.4)
 
-**Status:** Draft v0.3 (Unified Rules, Windowed CoW Lists, Packed Tensors & Eager Generators)  
+**Status:** Draft v0.4 (Unified Rules, Windowed CoW Lists, Packed Tensors, Strict Unary Pipes, `_` Placeholders & Inclusive `..` Ranges)  
 **Target Implementation:** Rust (`cardinal-core`)
 
 ---
@@ -29,23 +29,23 @@ Evaluates `expr` eagerly (without `x` in scope on the RHS) and binds the resulti
 
 ### 2.2 Symbolic Bindings (`sym`)
 ```text
-sym x, y: Real, z: Positive
+sym x, y: Real, z: Positive, k: Integer
 ```
-Allocates a fresh symbolic atom (`SymId`) with display name `"x"` and optional domain metadata (defaulting to `Complex`), binding `Value::Sym` to `x` in the current lexical scope. Separate `sym x` declarations in distinct scopes produce distinct `SymId`s.
+Allocates a fresh symbolic atom (`SymId`) with display name `"x"` and `Domain` metadata (`Complex` by default, or `Real`, `Positive`, `Integer`), binding `Value::Sym(SymId)` to `x` in the current lexical scope. Separate `sym x` declarations in distinct scopes produce distinct `SymId`s.
 
 ### 2.3 First-Class Rules (`=>`) & Lists of Rules (`[...]`)
-There is no separate `rules` keyword, `match` keyword, or `|x|` closure syntax. Instead, `=>` is a fundamental binding operator producing a `Value::Rule`:
+There is no separate `rules` keyword, `match` keyword, or `|x|` closure syntax. Instead, `=>` is a fundamental right-associative binding operator producing a first-class `Value::Rule(RuleId)`:
 
 ```text
 pattern => body (where guard)?
 ```
 
-* **1-Argument Lambda / Single Rule:** `x => x^2 + 1` or `sin(2x) => 2 * sin(x) * cos(x) where is_sym(x)`.
-* **Multi-Argument / Named-Option Rule:** Uses an argument tuple on the LHS:
+* **1-Argument Lambda / Single Rule (`RuleLhs::Unary`):** `x => x^2 + 1` or `sin(2x) => 2 * sin(x) * cos(x) where is_sym(x)`.
+* **Multi-Argument / Named-Option Rule (`RuleLhs::Tuple`):** Uses an argument tuple on the LHS:
   ```text
   (a, b, tol: 1e-9) => abs(a - b) < tol
   ```
-* **Multi-Clause Functions & Rulesets (`List` of `Rule`s):** A standard `[ ... ]` list whose elements are `Value::Rule` acts simultaneously as an indexable/composable 1-based `List` and a compiled multi-clause partial function (`ListBuffer::RuleSet`):
+* **Multi-Clause Functions & Rulesets (`List` of `Rule`s):** A standard `[ ... ]` list whose elements are `Value::Rule` acts simultaneously as an indexable/composable 1-based `List` and a lazily compiled, discrimination-tree-indexed multi-clause partial function (`ListBuffer::RuleSet(SliceBuf<RuleId>, OnceLock<Arc<CompiledRuleSet>>)`):
   ```text
   let pythagorean = [
     sin(a)^2 + cos(a)^2 => 1,
@@ -53,7 +53,7 @@ pattern => body (where guard)?
   ```
 
 ### 2.4 Recursive Function Bindings (`fn`)
-`fn` is strict lexical sugar for a **recursive** binding of a single `Rule` or a `List` of `Rule`s (bringing `name` into scope inside the RHS):
+`fn` is strict lexical sugar for a **recursive** binding (`FnSlotId`) of a single `Rule` or a `List` of `Rule`s, bringing `name` into scope inside the RHS:
 
 ```text
 // Single-clause shorthand:
@@ -71,95 +71,128 @@ pub fn diff = [
 
 ### 2.5 Application Semantics: Direct Call vs. Tree Rewrite
 A `Rule` or `List<Rule>` (`f`) supports two distinct invocation modes:
-1. **Direct Call (`f(arg1, ..., key: val)`):** Attempts clauses sequentially (via discrimination-tree index) at the root argument tuple.
+1. **Direct Call (`f(arg1, ..., key: val)` / `DagArena::call_callable`):** Attempts clauses sequentially (pre-filtered via discrimination-tree index) at the root argument tuple.
    * If a clause matches and its `where` guard evaluates to concrete `true`, evaluates and returns `body`.
-   * If **no** clause matches, immediately raises `EvalError::MatchError` (or `ArityMismatch` / `UnknownKeywordArg`). Direct calls never silently return unevaluated inputs.
+   * If **no** clause matches, immediately raises `EvalError::MatchError` (or `ArityMismatch`, `UnknownKeywordArg`, `DuplicateKeywordArg`, `NotCallable`). Direct calls never silently return unevaluated inputs.
    * *(Note: Traditional `match expr { ... }` is simply `[ pat1 => rhs1, ... ](expr)`.)*
-2. **Tree Traversal (`rewrite(expr, f, ...)`):** Walks `expr` using the specified strategy (`bottom_up`, `top_down`, `fixpoint`). At each visited DAG node, invokes `f.try_apply_unary(node)`: matching nodes are replaced; non-matching nodes remain untouched.
+2. **Tree Traversal (`rewrite(expr, f, ...)`):** Walks `expr` using the specified `RewriteStrategy` (`Once`, `BottomUp`, `TopDown`, `Fixpoint`). At each visited DAG node, attempts unary matching: matching nodes are replaced; non-matching nodes remain untouched.
 
-### 2.6 Pattern Scope, Pinning (`^`), Rest (`..`), and Shadowing Safety
-Inside the LHS of `=>`:
-* **Wildcard Slots:** Any bare identifier `p` introduces a local pattern slot scoped to that `=>` arm. Repeating `p` in the same LHS enforces $O(1)$ canonical structural equality.
-* **Pinned Outer Variables (`^ident`):** Prefixing an identifier with `^` resolves `ident` from the enclosing lexical scope and matches only values structurally equal (`==`) to that outer binding.
+### 2.6 Pattern Scope, Wildcards (`_`), Pinning (`^`), Rest (`..`), and Shadowing Safety
+Inside the LHS of `=>` (`Pat`):
+* **Anonymous Wildcard (`_` / `Pat::Any`):** Matches any single `Value` without allocating or binding a pattern slot.
+* **Named Wildcard Slots (`Pat::Var`):** Any bare identifier `p` introduces a local pattern slot (`Slot`, up to `MAX_SLOTS = 32` per rule) scoped to that `=>` arm. Repeating `p` in the same LHS enforces structural/logical equality (`CheckEq`).
+* **Pinned Outer Variables (`^ident` / `Pat::Pin`):** Prefixing an identifier with `^` resolves `ident` from the enclosing lexical scope and matches only values equal (`==`) to that outer binding.
 * **Shadowing Diagnostic & `subst` Guard:**
   * If an unpinned pattern variable `x` on the LHS of `=>` shadows an in-scope `sym x`, the compiler emits a static warning (`PatternShadowsSymbol`) recommending `^x` (to match the outer symbol) or renaming the slot.
-  * `subst(expr, ^x => 2, ^y => 5)` (or `subst(expr, [^x => 2])`) validates that every rule LHS is a concrete/pinned target (`Sym` or non-wildcard `Expr`), rejecting unpinned bare wildcards (`x => 2`) with `EvalError::UnpinnedSubstTarget`.
-* **Rest / Multiset Wildcards (`..name` or `..`):** Inside `Add`, `Mul`, or `List` patterns, binds 0 or more remaining unmatched elements back into `Add` (identity `0`), `Mul` (identity `1`), or `List` (a zero-copy `SliceBuf` view when matching 1D `List` suffixes/prefixes!). At most **one** `..rest` pattern is permitted per AC or `List` node.
-* **Auto-Hoisted `where` Guards:** Pattern trees remain free of inline `: Type` annotations. All type, domain, and relational constraints live in the `where` clause (`is_int_lit(n)`, `is_sym(v)`, `is_positive(x)`, `free_of(c, v)`). Single-slot predicates in a `where` conjunction (`&&`) are **automatically hoisted** by the rule compiler onto that slot's `Bind` instruction to prune AC backtracking immediately.
+  * `subst(expr, ^x => 2, ^y => 5)` (or `subst(expr, [^x => 2])`) validates that every rule LHS is a concrete/pinned target (`Pat::is_concrete_subst_target`: `Pin`, `Lit`, or compound patterns thereof with zero unpinned wildcards), rejecting unpinned bare wildcards (`x => 2`) with `EvalError::UnpinnedSubstTarget`.
+* **Rest / Multiset Wildcards (`..name` or `..` / `Pat::Rest`):** Inside `Add`, `Mul`, or `List` patterns, binds 0 or more remaining unmatched elements back into `Add` (identity `0`), `Mul` (identity `1`), or `List` (an $O(1)$ zero-copy `SliceBuf` view when matching 1D `List` prefixes/suffixes, or a sub-`StridedBuf` row slice on packed tensors). At most **one** `..rest` pattern is permitted per AC or `List` node (`PatternCompileError::MultipleRestInNode`); using `..rest` under non-AC/non-List heads is rejected statically (`PatternCompileError::RestOutsideAcOrList`).
+* **Auto-Hoisted `where` Guards:** Pattern trees remain free of inline `: Type` annotations. All type, domain, and relational constraints live in `where` (`is_number(x)`, `is_int_lit(n)` / `is_exact_int(n)`, `is_rational(x)`, `is_float(x)`, `is_sym(v)`, `is_positive(x)`, `is_real(x)`, `contains(e, v)`, `free_of(c, v)`). Top-level `&&` conjuncts are partitioned by the rule compiler into:
+  1. **0-slot guards:** checked once before matching starts.
+  2. **1-slot guards:** hoisted directly onto that slot's `Bind` instruction and AC multiset candidate checks to prune AC backtracking immediately.
+  3. **Multi-slot guards:** bitmask-triggered as soon as their required slot mask is bound.
 
 ---
 
-## 3. Named Arguments & Lexical Juxtaposition
+## 3. Pipes (`|`), Placeholder Partial Application (`_`), Named Arguments & Juxtaposition
 
-### 3.1 Named Arguments (Calls & Symbolic `ExprNode`s)
-* **Function Parameters:** Any parameter in a multi-arg rule tuple `(a, b, tol: 1e-9)` with `: default_expr` is an optional named parameter (bindable positionally or by name `tol: 1e-6`). Passing an undeclared keyword name raises `EvalError::UnknownKeywordArg`.
-* **Symbolic `ExprNode` Storage:** If a symbolic constructor or unevaluated intrinsic is called with keyword arguments (e.g., `integrate(f(x), x, principal_value: true)`), keyword arguments are interned in **canonical sorted order by key ID** alongside positional `args` in `DagArena`. Thus `h(x, a: 1, b: 2)` and `h(x, b: 2, a: 1)` hash-cons to the exact same `ExprId`.
+### 3.1 Strict Unary Pipe (`|`)
+```text
+lhs | rhs
+```
+* **Semantics:** Evaluates `lhs` and `rhs`, requires `rhs` to be a **unary callable** (a 1-argument `Rule`, a `List<Rule>`, a unary intrinsic/constructor, or a 1-hole `_`-desugared closure), and invokes `rhs(lhs)` directly.
+* **No Implicit Argument Insertion:** Unlike Elixir `|>` or R pipes, `|` **never** implicitly inserts `lhs` as the first or last argument of a syntactic call expression. Multi-argument pipeline stages use explicit `_` partial application:
+  ```text
+  x | sin | exp
+  expr | diff(_, t) | subst(_, ^t => 0.5)
+  ```
+* **Precedence & Associativity:** Left-associative, binding tighter than `=>` and looser than `||`:
+  `Postfix / Juxtaposition > ^ > Unary (-, !) > *, / > +, - > .. > Comparisons (==, !=, <, <=, >, >=) > && > || > | > =>`.
 
-### 3.2 Safe Numeric Coefficient Juxtaposition
+### 3.2 Placeholder Partial Application (`_`)
+* **Call-Argument Desugaring:** Within a single call argument list (positional or keyword value slot), each direct `_` placeholder desugars **left-to-right** into a fresh synthetic parameter of an immediately enclosing `Rule`:
+  * `f(_, b)` $\longrightarrow$ `__p1 => f(__p1, b)`
+  * `f(_, _)` $\longrightarrow$ `(__p1, __p2) => f(__p1, __p2)`
+  * `f(a, tol: _)` $\longrightarrow$ `__p1 => f(a, tol: __p1)`
+* **Hard Compile Error on Nested or Bare `_`:**
+  * A `_` appearing anywhere inside an argument expression of a call that already contains `_` is a **compile-time error** (e.g., `f(_, g(_))` and `pairs | map(_, _[1]^2)` are rejected at compile time).
+  * A bare `_` in expression position outside a direct call argument slot (e.g., `_ + 1`, `_[1]`) is likewise a **compile-time error**.
+  * Diagnostics recommend introducing an explicit `p => ...` rule (e.g., `pairs | map(_, p => p[1]^2)`), a `let` binding, or a separate helper function.
+* **Pattern vs. Expression Disambiguation:** On the LHS of `=>` (pattern context), `_` denotes `Pat::Any` (wildcard match). In expression call arguments, `_` denotes placeholder partial application.
+
+### 3.3 Named Arguments (Calls & Symbolic `ExprNode`s)
+* **Function Parameters:** Any parameter in a multi-arg rule tuple `(a, b, tol: 1e-9)` with `: default_expr` is an optional named parameter (bindable positionally or by keyword `tol: 1e-6`). Required positional parameters cannot follow optional parameters (`PatternCompileError::PositionalParamAfterDefault`). Passing an undeclared or duplicate keyword raises `EvalError::UnknownKeywordArg` / `EvalError::DuplicateKeywordArg`.
+* **Symbolic `ExprNode` Storage:** If a symbolic constructor or unevaluated head is called with keyword arguments (e.g., `integrate(f(x), x, principal_value: true)`), keyword arguments (`KwargSpan`) are interned in **canonical sorted order by `KeyId`** alongside positional `ArgSpan` in `DagArena`. Thus `h(x, a: 1, b: 2)` and `h(x, b: 2, a: 1)` hash-cons to the exact same `ExprId`.
+
+### 3.4 Safe Numeric Coefficient Juxtaposition
 * In the lexer/parser, an integer or float literal immediately adjacent (with **no intervening whitespace**) to an identifier or `(` inserts multiplication: `2x` $\rightarrow$ `2 * x`, `3sin(x)` $\rightarrow$ `3 * sin(x)`, `2(x + 1)` $\rightarrow$ `2 * (x + 1)`.
 * Whitespace-separated identifiers (`x y`) are **never** implicit multiplication.
 
 ---
 
-## 4. Runtime Data Model, Lists/Tensors & Numeric Tower
+## 4. Runtime Data Model, Lists/Tensors, Ranges & Numeric Tower
 
-### 4.1 Unified `Value` Representation
-* **Primitives:** `Bool`, `Int`, `Rational`, `Float`, `String`, `Sym(SymId)`, `Rule(RuleId)`
-* **Expressions (`Expr(ExprId)`):** 32-bit index into an immutable, hash-consed `DagArena`.
-* **Lists & Packed Tensors (`List(ListId)`):** Copy-on-write (`Arc`) containers with **one unified `List` user type** covering 1D vectors, ragged nested lists, rulesets, and rectangular N-D matrices/tensors:
+### 4.1 Unified `Value` Representation & `DagArena`
+* **Compact `Copy` Handles (`Value`):** `Int(i64)`, `Rational(Rational)`, `Float(Float64)`, `Bool(bool)`, `Str(StrId)`, `Sym(SymId)`, `Expr(ExprId)`, `List(ListId)`, `Rule(RuleId)`, `Builtin(BuiltinId)`.
+* **Hash-Consed Expressions (`Expr(ExprId)`):** Non-zero 32-bit index into `DagArena`, storing `head: HeadId`, contiguous `args: ArgSpan`, `KeyId`-sorted `kwargs: KwargSpan`, `depth: u16`, `size: u32`, `has_list: bool`, and a 64-bit symbol bloom filter (`sym_bloom: u64`) for $O(1)$ symbol-absence fast paths (`contains_sym` / `free_of`).
+* **Lists & Packed Tensors (`List(ListId)`):** Copy-on-write (`Arc`) containers with **one unified `List` user type** covering 1D vectors, ragged nested lists, rulesets, and rectangular N-D matrices/tensors (`ListBuffer`):
   * **1D Windowed Buffers (`SliceBuf<T> = { data: Arc<Vec<T>>, offset, len }`):**
-    * `DenseInt(SliceBuf<i64>)` & `DenseFloat(SliceBuf<f64>)` for SIMD-friendly numeric vectors.
-    * `RuleSet(SliceBuf<RuleId>, OnceLock<Arc<CompiledRuleSet>>)` for indexable, composable rule lists.
+    * `DenseInt(SliceBuf<i64>)` & `DenseFloat(SliceBuf<f64>)` for unboxed numeric vectors.
+    * `RuleSet(SliceBuf<RuleId>, OnceLock<Arc<CompiledRuleSet>>)` for indexable, zero-copy-sliceable rule lists.
     * `Generic(SliceBuf<Value>)` for heterogeneous, symbolic, or ragged nested lists.
   * **Packed N-D Strided Buffers (`StridedBuf<T> = { data: Arc<Vec<T>>, offset, shape, strides }`, rank $\ge 2$):**
-    * `TensorInt(StridedBuf<i64>)`, `TensorFloat(StridedBuf<f64>)`, and `TensorGeneric(StridedBuf<Value>)` (e.g., symbolic Jacobians or exact rational matrices).
-    * **Semantic Transparency:** A `Tensor*` of shape `[M, N]` behaves identically to a length-`M` `List` of length-`N` `List`s. Row access `M[i]` returns a zero-copy `SliceBuf` view when contiguous; `transpose(M)` swaps `shape` and `strides` in $O(1)$ without copying data. Mutating a row to a non-matching length via `set_part` automatically demotes the outer container to a ragged `Generic` list via CoW.
+    * `TensorInt(StridedBuf<i64>)`, `TensorFloat(StridedBuf<f64>)`, and `TensorGeneric(StridedBuf<Value>)` (e.g., symbolic Jacobians or exact rational matrices; mixed `Int`/`Float` rows pack into `TensorGeneric` so exact `0` vs. inexact `0.0` is strictly preserved).
+    * **Semantic Transparency:** A `Tensor*` of shape `[M, N]` behaves identically to a length-`M` `List` of length-`N` `List`s (`NodeView` / `LogicalVal`). Row access `M[i]` returns an $O(1)$ zero-copy `SliceBuf` view when row-contiguous (and a rank $K-1$ `StridedBuf` view for rank $> 2$); `transpose(M)` and `permute_axes(M, axes)` permute `shape` and `strides` in $O(1)$ without copying data. Mutating a row to a non-matching shape via `set_part` automatically demotes the outer container to a ragged `Generic` list via CoW, wrapping untouched rows as zero-copy `SliceBuf` views.
 
-### 4.2 Indexing, Slicing & Structural Access (1-Based)
-* **1D Indexing & Slicing:** `xs[1]` is the first element; `xs[end]` is the last element.
-  * Range slice `xs[a..b]` returns an $O(1)$ zero-copy `SliceBuf` view.
-  * Gather slice `xs[[3, 1, 3]]` picks elements at the specified 1-based index list.
-* **Multi-Dimensional / Deep Indexing (`M[i, j, ...]`):**
-  * On packed `Tensor*`, computes the strided flat offset directly in $O(1)$ (or slices sub-views when ranges like `M[2, 1..end]` are supplied).
-  * On ragged `Generic` nested lists, chains 1-based indexing sequentially (`M[i][j]`).
-* **Out-of-Bounds & Symbolic Lifting:** Concrete indices `< 1` or `> len` raise `EvalError::OneBasedIndexOutOfBounds`. Symbolic targets or indices (`v[i]`, `A[i, j]`) lift to canonical `Index(v, i, ...)` DAG nodes.
+### 4.2 Inclusive Ranges (`..`), `end`, Indexing & Slicing (1-Based)
+* **Inclusive Range Operator (`a..b`):**
+  * **1-Based Inclusive Bounds:** `1..5` evaluates to `[1, 2, 3, 4, 5]`; if `a > b`, `a..b` evaluates to `[]`.
+  * **Precedence:** Non-associative binary operator binding **looser than `+` and `-`** and tighter than comparisons (`==`, `<`, etc.), so `(i+1)..(n-1)` / `i + 1 .. n - 1` and `xs[2..end-1]` parse cleanly without extra parentheses.
+  * **Non-Unit / Rational / Float Steps:** Chained `a..b..c` is not valid syntax; non-unit, negative, rational, or floating-point steps use `range(start, stop, step: s)`.
+  * **Pattern Disambiguation:** Prefix `..` / `..ident` in pattern position (`[first, ..rest] => rest`, `a + ..rest => rest`) is lexically/syntactically distinct from binary `a..b` in expression and index positions.
+* **Contextual `end` Keyword in `xs[...]`:**
+  * Inside `target[idx_1, idx_2, ...]`, `end` resolves to the 1-based length of `target` along the corresponding axis (`len(xs)` for 1D `xs[...]`; `shape(M)[k]` for axis `k` of `M[...]`, e.g., `xs[end]`, `xs[2..end-1]`, `M[2, 1..end]`).
+* **1D & Multi-Dimensional Indexing / Slicing:**
+  * **Scalar Indexing:** `xs[1]` is the first element; `M[i, j, ...]` computes the strided flat offset directly in $O(1)$ on packed `Tensor*`, and chains 1-based indexing sequentially (`M[i][j]`) on ragged `Generic` nested lists.
+  * **Zero-Copy Range Slicing & Empty-Slice Rule:** In index position, `xs[a..b]` and `M[r1..r2, c1..c2]` lower directly via `IndexArg` / `index_with_end` to `SliceBuf` / `StridedBuf` sub-view slicing (`list_slice_1based_zero_copy`, `slice_nd`) in $O(1)$ without materializing an intermediate index vector (and direct `range(a, b, step: s)` in `[...]` lowers to `IndexArg::SteppedRange`). Whenever `a > b` (e.g., `xs[2..end-1]` on length $\le 2$), `xs[a..b]` returns `[]`; whenever `a <= b`, `a < 1` or `b > len` raises `EvalError::OneBasedIndexOutOfBounds`. Symbolic bounds or targets (`xs[1..n]`, `A[1..n, j]`, `v[2..end-1]`) lift cleanly to `HeadId::INDEX` / `HeadId::RANGE` / `HeadId::END` DAG nodes.
+  * **Gather Slicing:** `xs[[3, 1, 3]]` (`IndexSpec::Gather`) picks elements at the specified 1-based integer index list.
+* **Out-of-Bounds & Symbolic Lifting:** Concrete scalar indices `< 1` or `> len` raise `EvalError::OneBasedIndexOutOfBounds`. Symbolic targets or symbolic indices (`v[i]`, `A[i, j]`) lift to canonical `Index(v, i, ...)` DAG nodes (`HeadId::INDEX`).
 * **Functional Structural Updates (`part`, `set_part`, `update_part`):**
-  * `set_part(target, [i, j], val)` updates `List`/`Tensor` elements via compacting CoW (`Arc::make_mut` when uniquely owned; clones only the active `[offset..offset+len]` window when shared) and updates `Expr` nodes by re-interning modified argument slices through `DagArena` (preserving full canonicalization).
-* **AST Inspection:** `e.head` (or `head(e)`), `e.args` (1-based `List`), `e.kwargs`, `with_head(e, h)`, `symbols(e)`.
+  * `set_part(target, [i, j], val)` updates `List`/`Tensor` elements via compacting CoW (`Arc::make_mut` when uniquely owned at `offset == 0`; clones only the active window when shared or sub-sliced) and updates `Expr` nodes by re-interning modified argument slices through `DagArena::app_with_kwargs` (preserving full canonicalization).
+* **AST Inspection:** `e.head` (or `head(e)`), `e.args` (1-based `List`), `e.kwargs` (1-based `List` of `[key_str, val]` pairs), `with_head(e, h)`, `symbols(e)`.
 
 ### 4.3 List & Matrix Generators (Strictly Eager, Closure-Based)
 No generator uses non-standard evaluation; all iteration variables are bound via standard `=>` rules/closures or HOAS (fresh `Sym` injection):
-* **Ranges & Grids:** `a..b` and `a..b..step` (or `range(a, b, step: 1)`), `linspace(a, b, n)`, `logspace(a, b, n)`.
+* **Ranges & Grids:** `a..b`, `range(start, stop, step: 1)` (supporting `Int`, `Rational`, and `Float` steps), `linspace(a, b, n)`, `logspace(a, b, n)`.
 * **Functional Tabulation (`tabulate`):**
-  * 1D: `tabulate(n, i => expr)` $\rightarrow$ pre-allocates length `n`, auto-selecting `DenseInt`, `DenseFloat`, or `Generic`.
-  * N-D: `tabulate([m, n], (i, j) => expr)` $\rightarrow$ pre-allocates a flat `m * n` packed `TensorInt`, `TensorFloat`, or `TensorGeneric` in a single pass.
-* **Constant & Structural Builders:** `fill(shape, val)`, `zeros(shape)` (exact `0` by default), `ones(shape)` (exact `1`), `eye(n)`, `diag(v_or_mat, k: 0)`.
-* **Symbolic Array Builders:** `sym_vec(prefix, n, domain?)` (`[x_1, ..., x_n]`) and `sym_mat(prefix, [m, n], domain?)` (packed `TensorGeneric` of fresh `SymId`s).
-* **Iterative & Shape Combinators:** `nest(f, x, n)`, `nest_list(f, x, n)`, `nest_while(f, x, cond, max_steps: 1000)`, `flatten(xs, depth?)`, `flatten_head(expr, head)`, `reshape(xs, shape)`, `transpose(xs)`, `chunk(xs, size, step?)`, `zip`, `zip_with`, `outer`, `map`, `map_elements`, `filter`, `fold`, `scan`, `collect`.
+  * 1D: `tabulate(n, i => expr)` $\rightarrow$ pre-allocates length `n`, optimistically filling unboxed `DenseInt` or `DenseFloat` and promoting on the fly to `Generic` if needed.
+  * N-D: `tabulate([m, n], (i, j) => expr)` $\rightarrow$ pre-allocates a flat `m * n` buffer in a single pass, packing into `TensorInt`, `TensorFloat`, or `TensorGeneric`.
+* **Constant & Structural Builders:** `fill(shape, val)`, `zeros(shape)` (exact `0`), `ones(shape)` (exact `1`), `eye(n)`, `diag(v_or_mat, k: 0)`.
+* **Symbolic Array Builders:** `sym_vec(prefix, n, domain?)` (`[x_1, ..., x_n]`) and `sym_mat(prefix, [m, n], domain?)` (packed `TensorGeneric` of fresh `SymId`s `x_{i,j}`).
+* **Iterative & Shape Combinators:** `nest(f, x, n)`, `nest_list(f, x, n)`, `nest_while(f, x, cond, max_steps: 1000)`, `flatten(xs, depth?)`, `flatten_head(expr, head)`, `reshape(xs, shape)`, `transpose(xs)`, `permute_axes(xs, axes)`, `chunk(xs, size, step?)`, `zip`, `zip_with`, `outer`, `map`, `map_elements`, `filter`, `fold`, `scan`, and `ExprId`-memoized DAG postorder `collect(expr_or_list, rule)`.
 
 ### 4.4 Numeric Tower & Exactness Invariants
 
 | Tier | Type | Produced By | Promotion & Exactness Rules |
 | :--- | :--- | :--- | :--- |
-| **1. Integer** | `Int` (`i64`, auto-promoting to `BigInt` on overflow) | Integer literals (`42`) | Exact; closed under `+`, `-`, `*`. |
-| **2. Rational** | `Rational(BigInt, BigInt)` ($\gcd(\|p\|, q) = 1, q > 0$) | Exact integer division (`1 / 3`) | Exact; `Rational(n, 1)` auto-demotes to `Int(n)`. |
+| **1. Integer** | `Int` (`i64` fast path; planned `BigInt` promotion on overflow) | Integer literals (`42`) | Exact; closed under `+`, `-`, `*` (checked overflow raises `IntegerOverflow` until `BigInt` backend). |
+| **2. Rational** | `Rational` ($\gcd(\|p\|, q) = 1, q > 0$; `i128` fast path) | Exact integer division (`1 / 3`) | Exact; `Rational(n, 1)` auto-demotes to `Int(n)`. Exact dyadic comparison against `Float`. |
 | **3. Symbolic Exact** | `Expr` (`sqrt(2)`, `pi`, `sin(1)`) | Constants & exact intrinsics | Exact; never coerced to float unless mixed with `Float` or passed to `eval_f64()`. |
-| **4. Inexact Float** | `Float` (`f64`) | Float literals (`1.0`, `1e-5`) | Contagious: `Float` combined with `Int` or `Rational` evaluates to `Float` (`0.5 + 1/2 -> 1.0`). |
+| **4. Inexact Float** | `Float` (`Float64`: canonical `+0.0` / quiet NaN `f64`) | Float literals (`1.0`, `1e-5`) | Contagious: `Float` combined with `Int` or `Rational` evaluates to `Float` (`0.5 + 1/2 -> 1.0`). |
 
-* **Strict `0` vs. `0.0` Separation:** Exact `0` annihilates (`0 * x -> 0`, `x + 0 -> x`). Inexact `0.0` **does not** annihilate symbols (`0.0 * x -> Mul(0.0, x)`, `0.0 + x -> Add(0.0, x)`). Use `chop(expr, tol: 1e-12)` to replace small floats with exact `0`.
+* **Strict `0` vs. `0.0` Separation:** Exact `0` annihilates (`0 * x -> 0`, `x + 0 -> x`). Inexact `0.0` **does not** annihilate symbols (`0.0 * x -> Mul(0.0, x)`, `0.0 + x -> Add(0.0, x)`). Use `chop(expr, tol: 1e-12)` to replace small floats (`|v| < tol`) with exact `0` across expressions, lists, and packed tensors.
 * **Division by Zero:** Division by literal `0` or `0.0` (and `0 ^ 0`) raises `EvalError::DivisionByZero` / `EvalError::DomainError`.
 
 ---
 
 ## 5. Canonicalization Invariants (Auto-Simplification)
 
-Runs automatically inside `DagArena::intern_node` in $O(k \log k)$ time:
+Runs automatically inside `DagArena` node construction in $O(k \log k)$ time:
 
 1. **Operator Lowering:** `-a` $\rightarrow$ `Mul(-1, a)`; `a - b` $\rightarrow$ `Add(a, Mul(-1, b))`; symbolic `a / b` $\rightarrow$ `Mul(a, Pow(b, -1))`.
-2. **Total Term Ordering (`<`):** `Numbers` (by value; exact `<` inexact on ties) `<` `Bool` `<` `Symbols` (by `SymId`) `<` `Expressions` (by `HeadId`, positional arity, lexicographic `args`, then sorted `kwargs`) `<` `Lists` (lexicographically by logical elements, independent of backing `SliceBuf`/`StridedBuf` layout) `<` `Rules`.
-3. **`Add([...])`:** Flatten nested `Add`; sum numeric constants (drop exact `0`, retain `0.0`); group `(coeff, base)` terms, sort by `base`, sum coefficients of equal bases (omit if exact `0`); unwrap `Add([]) -> 0` and `Add([x]) -> x`.
-4. **`Mul([...])`:** Flatten nested `Mul`; multiply numeric constants (return exact `0` immediately if factor is exact `0`; drop exact `1`); group `(base, exp)` factors, sort by `base`, sum exponents via `Add(e1, e2)` (omit if exact `0`, unwrap `Pow(b, 1) -> b`); unwrap `Mul([]) -> 1` and `Mul([x]) -> x`.
-5. **`Pow(base, exp)`:** Fold concrete numbers; `Pow(x, 0) -> 1`; `Pow(x, 1) -> x`; `Pow(1, x) -> 1`; fold `Pow(Pow(x, a), b) -> Pow(x, Mul(a, b))` **iff** `b` is exact `Int` OR `x` has domain `Positive`.
+2. **Total Term Ordering (`DagArena::total_cmp`):** `Numbers` (by exact mathematical value; exact `<` inexact on ties; NaN last) `<` `Bool` `<` `Str` (lexicographically) `<` `Symbols` (by `SymId`) `<` `Expressions` (by `HeadId`, positional arity, keyword arity, sorted `KeyId`s, lexicographic `args`, then `kwargs` values) `<` `Lists` (lexicographically by logical elements, independent of backing `SliceBuf`/`StridedBuf` layout) `<` `Rules` (by `RuleId`) `<` `Builtins` (by `BuiltinId`).
+3. **`Add([...])`:** Flatten nested `Add`; sum numeric constants (drop exact `0`, retain `0.0`); group `(coeff, base)` terms, sort by `base`, sum coefficients of equal bases (omit if exact `0`, reflattening if unit-coefficient unwrapping exposes `Add`); unwrap `Add([]) -> 0` and `Add([x]) -> x`.
+4. **`Mul([...])`:** Flatten nested `Mul`; multiply numeric constants (return exact `0` immediately if any factor is exact `0`; drop exact `1`); group `(base, exp)` factors, sort by `base`, sum exponents via `Add(e1, e2)` (omit if exact `0`, unwrap `Pow(b, 1) -> b`, reflattening if unwrapping exposes `Mul`); unwrap `Mul([]) -> 1` and `Mul([x]) -> x`.
+5. **`Pow(base, exp)`:** Fold concrete numbers; `Pow(x, 0) -> 1`; `Pow(x, 1) -> x`; `Pow(1, x) -> 1`; fold `Pow(Pow(x, a), b) -> Pow(x, Mul(a, b))` **iff** `b` is an exact integer OR `x` is known `Positive` (branch-cut safety: `(x^2)^(1/2)` does not collapse to `x` for general real/complex `x`).
 
 ---
 
@@ -167,11 +200,11 @@ Runs automatically inside `DagArena::intern_node` in $O(k \log k)$ time:
 
 * **Sequential Code Blocks (`{ ... }`):** `{ stmt1; stmt2; final_expr }` is **strictly** a lexically scoped statement/expression block. It never denotes a set, dictionary, or ruleset.
 * **Concrete Operators (`==`, `!=`, `<`, `<=`, `>`, `>=`) & `if`:**
-  * `a == b` tests canonical structural/logical equality (`Bool`). Note: a packed `TensorInt` `[[1, 2], [3, 4]]` compares `==` (`true`) to an equivalent nested `Generic` list of `DenseInt` rows.
-  * `<`, `<=`, `>`, `>=` require concrete real numbers; symbolic inputs raise `TypeError::SymbolicComparison`.
+  * `a == b` (`DagArena::logical_eq`) tests canonical structural/logical equality (`Bool`), preserving strict `0 != 0.0` separation while comparing packed `Tensor*` equal (`true`) to logically identical nested `Generic` lists.
+  * `<`, `<=`, `>`, `>=` require concrete real numbers; symbolic inputs raise `EvalError::SymbolicConditionInConcreteBranch` / `TypeError`.
   * `if cond { a } else { b }`, `&&`, `||`, `!` require concrete `Bool`.
 * **Symbolic Relations (`Eq`, `Ne`, `Lt`, `Le`, `Gt`, `Ge`) & `piecewise`:**
-  * Explicit 2-arity constructors (e.g., `Eq(x^2 + 1, 0)`), folding to `Bool` when concrete.
+  * Explicit 2-arity constructors (e.g., `Eq(x^2 + 1, 0)`), folding to concrete `Bool` when both arguments are concrete numbers (`Eq` also folds identical canonical values to `true`).
   * `piecewise` takes a standard list of `guard => value` rules:
     ```text
     let abs_x = piecewise([
@@ -184,17 +217,18 @@ Runs automatically inside `DagArena::intern_node` in $O(k \log k)$ time:
 
 ## 7. Bounded Rewriting & Observability
 
-All multi-step rewrites take a `Rule` or `List<Rule>` and execute under named budget options (`max_steps: 1000`, `max_nodes: 50_000`, `max_depth: 256`, `trace: false`):
+All multi-step rewrites accept a `Value::Rule` or `List<Rule>` and execute under explicit `RewriteBudget` bounds (`max_steps`, `max_nodes`, `max_depth`, defaulting in `cardinal-core` to `10_000` steps, `100_000` nodes, depth `512` and configurable via named options) plus optional `TraceFilter` and profiler flags (`RewriteConfig` / `RewriteReport`):
 * `rewrite_once(expr, rules)`
-* `rewrite_bottom_up(expr, rules)` (iterative worklist + `ExprId` memoization so shared DAG subgraphs are visited once)
-* `rewrite_top_down(expr, rules)`
-* `rewrite_fixpoint(expr, rules, max_steps: 1000) -> Result<Value, RewriteError>` (or `rewrite(...)` alias)
-  * Tracks visited root `ExprId`s in `HashSet<ExprId>`, halting immediately on cycles with `RewriteError::CycleDetected(minimal_cycle)`.
-  * Halts on DAG size blowups with `RewriteError::NodeBudgetExceeded`.
+* `rewrite_bottom_up(expr, rules, ...)` (iterative post-order worklist + per-pass `Value` memoization so shared DAG subgraphs are visited once)
+* `rewrite_top_down(expr, rules, ...)` (iterative pre-order worklist + per-pass `Value` memoization)
+* `rewrite_fixpoint(expr, rules, ...)` / `rewrite(expr, rules, ...)` -> `Result<Value, RewriteError>`
+  * Tracks visited root values to halt immediately on cycles with `RewriteError::CycleDetected { cycle, formatted }` reporting the minimal loop.
+  * Halts on DAG size/depth blowups with `RewriteError::NodeBudgetExceeded` / `DepthBudgetExceeded`, blaming the rule with the highest cumulative positive node-size growth (`blamed_rule`), or `StepBudgetExceeded`.
+  * Supports scoped subtree-diff and JSONL `TraceEvent` emission plus per-rule `RuleProfileStats` (attempts, matches, AC backtracks, elapsed time share, average net AST size delta).
 
 ---
 
-## 8. Surface Grammar (EBNF v0.3)
+## 8. Surface Grammar (EBNF v0.4)
 
 ```ebnf
 Module      := Stmt*
@@ -207,14 +241,14 @@ RuleBody    := Expr ("where" OrExpr)?
 ExprStmt    := Expr
 
 Expr        := RuleExpr | PipeExpr
-RuleExpr    := RuleLhs "=>" Expr ("where" OrExpr)?   (* right-associative *)
+RuleExpr    := RuleLhs "=>" Expr ("where" OrExpr)?   (* right-associative; lowest precedence *)
 RuleLhs     := ParamTuple | Pattern
 
-PipeExpr    := OrExpr ("|>" OrExpr)*
+PipeExpr    := OrExpr ("|" OrExpr)*                  (* left-associative strict unary pipe *)
 OrExpr      := AndExpr ("||" AndExpr)*
 AndExpr     := CmpExpr ("&&" AndExpr)*
 CmpExpr     := RangeExpr (("==" | "!=" | "<" | "<=" | ">" | ">=") RangeExpr)?
-RangeExpr   := AddExpr (".." AddExpr (".." AddExpr)?)? (* `1..10` or `1..10..2` *)
+RangeExpr   := AddExpr (".." AddExpr)?               (* inclusive 1-based `a..b`; looser than `+`/`-` *)
 AddExpr     := MulExpr (("+" | "-") MulExpr)*
 MulExpr     := UnaryExpr (("*" | "/") UnaryExpr)*
 UnaryExpr   := ("-" | "!") UnaryExpr | PowExpr
@@ -225,12 +259,16 @@ PostfixExpr := Primary (CallSuffix | IndexSuffix | FieldSuffix)*
 
 CallSuffix  := "(" ArgList? ")"
 ArgList     := CallArg ("," CallArg)* ","?
-CallArg     := (IDENT ":" Expr) | Expr               (* positional before named *)
-IndexSuffix := "[" IndexArg ("," IndexArg)* ","? "]" (* 1D & multi-dim `M[i, 1..end]` *)
-IndexArg    := Expr                                  (* `end` & `a..b` valid in IndexArg *)
+CallArg     := (IDENT ":" CallVal) | CallVal         (* positional before named *)
+CallVal     := "_"                                   (* partial-application slot; compile error if nested *)
+             | Expr
+
+IndexSuffix := "[" IndexArg ("," IndexArg)* ","? "]" (* 1D & multi-dim `xs[2..end-1]`, `M[i, 1..end]` *)
+IndexArg    := Expr                                  (* `end` resolves to axis length inside `[...]` *)
 FieldSuffix := "." IDENT
 
 Primary     := NUMBER | STRING | "true" | "false"
+             | "end"                                 (* valid only inside enclosing IndexSuffix `[...]` *)
              | IDENT
              | "[" (Expr ("," Expr)* ","?)? "]"      (* list of values, matrices, or Rules *)
              | "if" Expr Block ("else" (IfExpr | Block))?
@@ -247,8 +285,9 @@ AddPat      := MulPat (("+" | "-") MulPat)*
 MulPat      := UnaryPat (("*" | "/") UnaryPat)*
 UnaryPat    := "-" UnaryPat | PowPat
 PowPat      := PrimaryPat ("^" UnaryPat)?
-PrimaryPat  := "^" IDENT                             (* pinned outer lexical binding *)
-             | ".." IDENT?                           (* AC / List rest slice *)
+PrimaryPat  := "_"                                   (* `Pat::Any` anonymous single-value wildcard *)
+             | "^" IDENT                             (* `Pat::Pin` pinned outer lexical binding *)
+             | ".." IDENT?                           (* `Pat::Rest` AC / List rest slice binder *)
              | NUM_LIT_ADJACENT PrimaryPat           (* `2x` in pattern -> `2 * x` *)
              | IDENT ("(" PatList? ")")?
              | NUMBER | "true" | "false" | STRING

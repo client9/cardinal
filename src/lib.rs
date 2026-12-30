@@ -1,4 +1,4 @@
-//! `cardinal-core`: Stages 1, 2 & 2.5 Symbolic & Tensor Engine for the Cardinal Language (v0.3).
+//! `cardinal-core`: Stages 1, 2 & 2.5 Symbolic & Tensor Engine for the Cardinal Language (v0.4).
 //!
 //! Implements:
 //! - Exact numeric tower (`Int` + reduced `Rational`) strictly separated from inexact `Float(f64)`
@@ -11,14 +11,17 @@
 //!   `O(1)` `transpose`/`reshape`, automatic rectangular packing, and ragged CoW demotion (`set_part`)
 //! - Strictly eager list/matrix generators (`range`, `linspace`, `logspace`, `tabulate`, `zeros`, `ones`,
 //!   `eye`, `diag`, `sym_vec`, `sym_mat`, `nest`, `nest_list`, `nest_while`) and DAG combinators (`collect`)
-//! - Unified first-class `Value::Rule` & `ListBuffer::RuleSet` (`=>`), named parameter defaults,
-//!   auto-hoisted `where` predicates, direct calls (`call_callable`), `subst` safety, and bounded DAG rewriting
+//! - First-class `Value::Rule`, `ListBuffer::RuleSet` (`=>`), and `Value::Builtin(BuiltinId)` callables,
+//!   strict unary `|` pipe (`DagArena::pipe`), zero-copy/symbolic `IndexArg` slicing with contextual `end`,
+//!   auto-hoisted `where` predicates, `subst` safety, and bounded DAG rewriting
 
+pub mod builtin;
 pub mod matcher;
 pub mod pattern;
 pub mod rewrite;
 pub mod tensor;
 
+pub use builtin::BuiltinId;
 pub use matcher::{CompiledRule, CompiledRuleSet, MatchHit, MatchStats, RuleSet};
 pub use pattern::{
     BoundVars, CmpOp, Guard, Param, Pat, PatternCompileError, Rhs, Rule, RuleLhs, Slot, MAX_SLOTS,
@@ -28,7 +31,7 @@ pub use rewrite::{
     subst, CycleStep, RewriteBudget, RewriteConfig, RewriteError, RewriteReport, RewriteStrategy,
     RuleProfileStats, TraceEvent, TraceFilter,
 };
-pub use tensor::{IndexSpec, ListBuffer, SliceBuf, StridedBuf};
+pub use tensor::{IndexArg, IndexSpec, ListBuffer, SliceBuf, StridedBuf};
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -89,6 +92,8 @@ impl HeadId {
     pub const LN: Self = Self(13);
     pub const INDEX: Self = Self(14);
     pub const LIST: Self = Self(15);
+    pub const RANGE: Self = Self(16);
+    pub const END: Self = Self(17);
 
     pub const FIRST_USER_HEAD: u16 = 64;
 
@@ -163,6 +168,7 @@ pub enum EvalError {
     StepLimitExceeded {
         max_steps: usize,
     },
+    RewriteFailed(Box<RewriteError>),
 }
 
 impl fmt::Display for EvalError {
@@ -222,7 +228,10 @@ impl fmt::Display for EvalError {
                 write!(f, "recursive function slot `{name}` has not been bound yet")
             }
             Self::NotCallable => {
-                write!(f, "target value is not callable (expected `Rule` or `List` of `Rule`s)")
+                write!(
+                    f,
+                    "target value is not callable (expected `Rule`, `List` of `Rule`s, or builtin function)"
+                )
             }
             Self::ArityLimitExceeded { found, max } => {
                 write!(f, "node arity {found} exceeds maximum {max}")
@@ -230,6 +239,7 @@ impl fmt::Display for EvalError {
             Self::StepLimitExceeded { max_steps } => {
                 write!(f, "iteration step limit exceeded ({max_steps} steps)")
             }
+            Self::RewriteFailed(err) => write!(f, "{err}"),
         }
     }
 }
@@ -548,7 +558,7 @@ impl Hash for Float64 {
 // 4. Unified Runtime Value (v0.2)
 // ============================================================================
 
-/// Core runtime value in Cardinal v0.2 (`SPEC.md` §4.1).
+/// Core runtime value in Cardinal v0.4 (`SPEC.md` §4.1).
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum Value {
     Int(i64),
@@ -560,12 +570,18 @@ pub enum Value {
     Expr(ExprId),
     List(ListId),
     Rule(RuleId),
+    Builtin(BuiltinId),
 }
 
 impl Value {
     #[inline]
     pub const fn int(v: i64) -> Self {
         Self::Int(v)
+    }
+
+    #[inline]
+    pub const fn builtin(b: BuiltinId) -> Self {
+        Self::Builtin(b)
     }
 
     #[inline]
@@ -887,6 +903,8 @@ impl DagArena {
         head_names.insert(HeadId::LN, "ln".into());
         head_names.insert(HeadId::INDEX, "Index".into());
         head_names.insert(HeadId::LIST, "List".into());
+        head_names.insert(HeadId::RANGE, "Range".into());
+        head_names.insert(HeadId::END, "end".into());
 
         Self {
             nodes: Vec::new(),
@@ -1021,10 +1039,10 @@ impl DagArena {
         id
     }
 
-    /// Binds a previously allocated recursive function slot to a callable (`Value::Rule` or `List` of `Rule`s).
+    /// Binds a previously allocated recursive function slot to a callable (`Value::Rule`, `List<Rule>`, or `Value::Builtin`).
     pub fn bind_fn_slot(&mut self, slot: FnSlotId, callable: Value) -> Result<(), EvalError> {
         let valid = match callable {
-            Value::Rule(_) => true,
+            Value::Rule(_) | Value::Builtin(_) => true,
             Value::List(lid) => matches!(self.list_buffer(lid), ListBuffer::RuleSet(..)),
             _ => false,
         };
@@ -1038,6 +1056,52 @@ impl DagArena {
     pub fn resolve_fn_slot(&self, slot: FnSlotId) -> Result<Value, EvalError> {
         let (name, val_opt) = &self.fn_slots[slot.0 as usize];
         val_opt.ok_or_else(|| EvalError::UnboundFnSlot { name: name.clone() })
+    }
+
+    /// Resolves a standard prelude identifier (`"sin"`, `"exp"`, `"map"`, `"subst"`, ...) to `Value::Builtin`.
+    #[inline]
+    pub fn builtin(&self, name: &str) -> Option<Value> {
+        BuiltinId::from_name(name).map(Value::Builtin)
+    }
+
+    /// Strict unary pipe `lhs | rhs` (`SPEC.md` §3.1): invokes `rhs(lhs)` with zero implicit argument insertion.
+    #[inline]
+    pub fn pipe(&mut self, lhs: Value, rhs: Value) -> Result<Value, EvalError> {
+        self.call_callable(rhs, &[lhs], &[])
+    }
+
+    /// Left-associative unary pipeline `val | f_1 | f_2 | ... | f_n`.
+    pub fn pipe_chain(&mut self, mut val: Value, stages: &[Value]) -> Result<Value, EvalError> {
+        for &stage in stages {
+            val = self.pipe(val, stage)?;
+        }
+        Ok(val)
+    }
+
+    /// Inclusive binary range `start..stop` (`SPEC.md` §4.2):
+    /// - Evaluates eagerly to `[start, ..., stop]` (`DenseInt`, `DenseFloat`, or `Rational` list) when both bounds are concrete numbers.
+    /// - Lifts to a canonical `Expr(Range(start, stop))` DAG node when either bound is symbolic (`0..pi`, `1..n`).
+    pub fn range_inclusive(&mut self, start: Value, stop: Value) -> Result<Value, EvalError> {
+        if start.is_number() && stop.is_number() {
+            return self.range(start, stop, Value::Int(1));
+        }
+        let valid_bound = |v: Value| v.is_number() || matches!(v, Value::Sym(_) | Value::Expr(_));
+        if valid_bound(start) && valid_bound(stop) {
+            self.intern_raw(HeadId::RANGE, vec![start, stop])
+                .map(Value::Expr)
+        } else {
+            Err(EvalError::TypeError(
+                "`..` range bounds must be numeric or symbolic expressions",
+            ))
+        }
+    }
+
+    /// Returns the canonical symbolic `end` sentinel (`HeadId::END`) for lifting symbolic slices (`v[2..end-1]`).
+    pub fn end_sentinel(&mut self) -> Value {
+        Value::Expr(
+            self.intern_raw(HeadId::END, Vec::new())
+                .expect("0-arg HeadId::END interning cannot fail"),
+        )
     }
 
     /// Direct function/rule invocation (`f(arg1, ..., key: val)` — `SPEC.md` §2.5, Architecture §5.4).
@@ -1404,7 +1468,8 @@ impl DagArena {
                 | Value::Bool(_)
                 | Value::Str(_)
                 | Value::List(_)
-                | Value::Rule(_),
+                | Value::Rule(_)
+                | Value::Builtin(_),
             ) => Err(EvalError::TypeError(
                 "index must be an integer, integer gather list, or symbolic expression",
             )),
@@ -1544,6 +1609,7 @@ impl DagArena {
                 LogicalVal::Val(Value::Expr(_)) => 4,
                 LogicalVal::Val(Value::List(_)) | LogicalVal::TensorSubView { .. } => 5,
                 LogicalVal::Val(Value::Rule(_)) => 6,
+                LogicalVal::Val(Value::Builtin(_)) => 7,
             }
         };
 
@@ -1569,6 +1635,9 @@ impl DagArena {
                 }
                 (LogicalVal::Val(Value::Sym(x)), LogicalVal::Val(Value::Sym(y))) => Ok(x.cmp(&y)),
                 (LogicalVal::Val(Value::Rule(x)), LogicalVal::Val(Value::Rule(y))) => Ok(x.cmp(&y)),
+                (LogicalVal::Val(Value::Builtin(x)), LogicalVal::Val(Value::Builtin(y))) => {
+                    Ok(x.cmp(&y))
+                }
                 (LogicalVal::Val(Value::Expr(x)), LogicalVal::Val(Value::Expr(y))) => {
                     let nx = self.node(x);
                     let ny = self.node(y);
@@ -2558,6 +2627,38 @@ impl DagArena {
                 }
             }
             HeadId::LIST => Ok(self.make_list(args)),
+            HeadId::RANGE => match args.len() {
+                2 => self.range_inclusive(args[0], args[1]),
+                3 => {
+                    if args[0].is_number() && args[1].is_number() && args[2].is_number() {
+                        self.range(args[0], args[1], args[2])
+                    } else if args
+                        .iter()
+                        .all(|v| v.is_number() || matches!(v, Value::Sym(_) | Value::Expr(_)))
+                    {
+                        self.intern_raw(HeadId::RANGE, args).map(Value::Expr)
+                    } else {
+                        Err(EvalError::TypeError(
+                            "`Range` arguments must be numeric or symbolic expressions",
+                        ))
+                    }
+                }
+                found => Err(EvalError::ArityError {
+                    head: "Range",
+                    expected: 2,
+                    found,
+                }),
+            },
+            HeadId::END => {
+                if !args.is_empty() {
+                    return Err(EvalError::ArityError {
+                        head: "end",
+                        expected: 0,
+                        found: args.len(),
+                    });
+                }
+                self.intern_raw(HeadId::END, Vec::new()).map(Value::Expr)
+            }
             _ => self.intern_raw(head, args).map(Value::Expr),
         }
     }
@@ -2775,6 +2876,7 @@ impl DagArena {
             Value::Str(sid) => format!("{:?}", self.resolve_str(sid)),
             Value::Sym(sid) => self.sym_meta(sid).name.clone(),
             Value::Rule(rid) => format!("<rule:{}>", self.rule_name(rid)),
+            Value::Builtin(bid) => format!("<builtin:{}>", bid.name()),
             Value::Expr(_) | Value::List(_) => unreachable!(),
         }
     }
@@ -2885,6 +2987,38 @@ impl DagArena {
                     idx_strs.join(", ")
                 )
             }
+            HeadId::RANGE if kwargs.is_empty() && args.len() == 2 => {
+                let needs_range_parens = |v: Value| -> bool {
+                    matches!(
+                        v,
+                        Value::Expr(cid)
+                            if matches!(
+                                self.node(cid).head,
+                                HeadId::RANGE
+                                    | HeadId::EQ
+                                    | HeadId::NE
+                                    | HeadId::LT
+                                    | HeadId::LE
+                                    | HeadId::GT
+                                    | HeadId::GE
+                            )
+                    )
+                };
+                let l_raw = self.lookup_formatted(args[0], expr_memo, list_memo);
+                let r_raw = self.lookup_formatted(args[1], expr_memo, list_memo);
+                let l_s = if needs_range_parens(args[0]) {
+                    format!("({l_raw})")
+                } else {
+                    l_raw
+                };
+                let r_s = if needs_range_parens(args[1]) {
+                    format!("({r_raw})")
+                } else {
+                    r_raw
+                };
+                format!("{l_s}..{r_s}")
+            }
+            HeadId::END if kwargs.is_empty() && args.is_empty() => "end".to_string(),
             head => {
                 let name = self.head_name(head);
                 let mut rendered: Vec<String> = Vec::with_capacity(args.len() + kwargs.len());

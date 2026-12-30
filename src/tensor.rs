@@ -500,19 +500,40 @@ impl ListBuffer {
     }
 }
 
-/// Per-axis indexing/slicing descriptor for `DagArena::slice_nd` (`SPEC.md` §4.2).
+/// Per-axis concrete indexing/slicing descriptor for `DagArena::slice_nd` (`SPEC.md` §4.2).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum IndexSpec {
     /// Single 1-based coordinate `i` (drops this axis from result rank).
     Index(i64),
     /// Inclusive 1-based range `start..end` (`step = 1`).
     Range { start: i64, end: i64 },
-    /// Inclusive 1-based stepped range `start..end..step`.
+    /// Inclusive 1-based stepped range lowered from `range(start, stop, step: step)` in `[...]`.
     SteppedRange { start: i64, end: i64, step: i64 },
     /// Full axis `1..end`.
     All,
     /// Gather 1-based index list `[i_1, i_2, ...]`.
     Gather(Vec<i64>),
+}
+
+/// High-level evaluated argument inside `target[arg_1, arg_2, ...]` (`SPEC.md` §4.2, Architecture §7.2):
+/// - Routes concrete `a..b` (`Range`) and `range(a, b, step: s)` (`SteppedRange`) directly to `O(1)`
+///   zero-copy `SliceBuf` / `StridedBuf` views rather than `O(N)` `Gather` copies.
+/// - Lifts symbolic targets or symbolic bounds (`xs[1..n]`, `A[1..n, j]`, `v[2..end-1]`) cleanly to
+///   canonical `Index(...)` / `Range(...)` DAG nodes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum IndexArg {
+    /// Scalar 1-based integer index, 1D integer gather `List`, or symbolic index expression.
+    Scalar(Value),
+    /// Inclusive range `start..stop` (`a..b` inside `[...]`).
+    Range { start: Value, stop: Value },
+    /// Stepped range `range(start, stop, step: step)` inside `[...]`.
+    SteppedRange {
+        start: Value,
+        stop: Value,
+        step: Value,
+    },
+    /// Full axis (`1..end`).
+    All,
 }
 
 // ============================================================================
@@ -1060,22 +1081,29 @@ impl DagArena {
 
     // --- `O(1)` Slicing, Gather Slicing & Multi-Dimensional Indexing (`SPEC.md` §4.2) ---
 
-    /// Zero-copy `O(1)` 1-based inclusive slice `xs[start..end]` (`SPEC.md` §4.2, Architecture §6.1).
+    /// Zero-copy `O(1)` 1-based inclusive slice `xs[start..end]` (`SPEC.md` §4.2, Architecture §6.1 & §7.2).
+    /// Returns an empty list/view whenever `start > end` (e.g., `xs[2..end-1]` on length <= 2),
+    /// while strictly enforcing `1 <= start` and `end <= len` when `start <= end`.
     pub fn list_slice_1based_zero_copy(
         &mut self,
         id: ListId,
         start: i64,
         end: i64,
     ) -> Result<Value, EvalError> {
+        if start > end {
+            if self.lists[id.0 as usize].buffer.is_tensor() {
+                let mut empty_shape = self.lists[id.0 as usize].buffer.shape();
+                empty_shape[0] = 0;
+                return self.build_zero_dim_shape(&empty_shape);
+            }
+            return Ok(self.make_list(Vec::new()));
+        }
         let len = self.lists[id.0 as usize].buffer.len();
-        if start < 1 || start > (len as i64) + 1 {
+        if start < 1 {
             return Err(EvalError::OneBasedIndexOutOfBounds { index: start, len });
         }
-        if end < start - 1 || (end as usize) > len {
+        if (end as usize) > len {
             return Err(EvalError::OneBasedIndexOutOfBounds { index: end, len });
-        }
-        if start > end {
-            return Ok(self.make_list(Vec::new()));
         }
         let s0 = (start as usize) - 1;
         let sub_len = (end as usize) - s0;
@@ -1139,7 +1167,7 @@ impl DagArena {
         self.list_gather_indices(id, &indices)
     }
 
-    fn extract_1d_index_vec(&self, idx_list: ListId) -> Result<Vec<i64>, EvalError> {
+    pub(crate) fn extract_1d_index_vec(&self, idx_list: ListId) -> Result<Vec<i64>, EvalError> {
         match self.list_buffer(idx_list) {
             ListBuffer::DenseInt(sb) => Ok(sb.as_slice().to_vec()),
             ListBuffer::Generic(sb) if sb.is_empty() => Ok(Vec::new()),
@@ -1231,7 +1259,8 @@ impl DagArena {
                 | Value::Rational(_)
                 | Value::Bool(_)
                 | Value::Str(_)
-                | Value::Rule(_) => {
+                | Value::Rule(_)
+                | Value::Builtin(_) => {
                     return Err(EvalError::TypeError(
                         "index must be an integer, integer gather list, or symbolic expression",
                     ));
@@ -1529,6 +1558,260 @@ impl DagArena {
             out_rows.push(self.slice_nd(child, rest_specs)?);
         }
         Ok(self.make_list(out_rows))
+    }
+
+    /// Evaluates 1-based indexing/slicing `target[arg_1, arg_2, ...]` over `IndexArg` descriptors (`SPEC.md` §4.2):
+    /// - Concrete 1D `xs[a..b]` -> `list_slice_1based_zero_copy` (`O(1)` zero-copy `SliceBuf` view).
+    /// - Concrete N-D `M[r1..r2, c1..c2]` or `SteppedRange` -> `slice_nd` (`O(1)` zero-copy `StridedBuf` view).
+    /// - Symbolic `target` or any symbolic index/range bound (`xs[1..n]`, `A[1..n, j]`) -> lifts to `Index(...)`.
+    pub fn index_args(&mut self, target: Value, args: &[IndexArg]) -> Result<Value, EvalError> {
+        if args.is_empty() {
+            return Err(EvalError::ArityError {
+                head: "Index",
+                expected: 2,
+                found: 1,
+            });
+        }
+
+        let validate_int_or_sym_bound = |v: Value| -> Result<Option<i64>, EvalError> {
+            match v {
+                Value::Int(i) => Ok(Some(i)),
+                Value::Rational(r) if r.den() == 1 => {
+                    let clamped = if r.num() < 0 { i64::MIN } else { i64::MAX };
+                    Ok(Some(clamped))
+                }
+                Value::Sym(_) | Value::Expr(_) => Ok(None),
+                _ => Err(EvalError::TypeError(
+                    "slice range bounds must be integers or symbolic expressions",
+                )),
+            }
+        };
+
+        // Check argument validity and detect whether any bound or index is symbolic.
+        let mut any_symbolic_arg = false;
+        for arg in args {
+            match *arg {
+                IndexArg::Scalar(v) => match v {
+                    Value::Int(_) | Value::List(_) => {}
+                    Value::Rational(r) if r.den() == 1 => {}
+                    Value::Sym(_) | Value::Expr(_) => any_symbolic_arg = true,
+                    _ => {
+                        return Err(EvalError::TypeError(
+                            "index must be an integer, integer gather list, or symbolic expression",
+                        ));
+                    }
+                },
+                IndexArg::Range { start, stop } => {
+                    if validate_int_or_sym_bound(start)?.is_none()
+                        || validate_int_or_sym_bound(stop)?.is_none()
+                    {
+                        any_symbolic_arg = true;
+                    }
+                }
+                IndexArg::SteppedRange { start, stop, step } => {
+                    let s_opt = validate_int_or_sym_bound(step)?;
+                    if s_opt == Some(0) {
+                        return Err(EvalError::DomainError("slice step cannot be zero"));
+                    }
+                    if validate_int_or_sym_bound(start)?.is_none()
+                        || validate_int_or_sym_bound(stop)?.is_none()
+                        || s_opt.is_none()
+                    {
+                        any_symbolic_arg = true;
+                    }
+                }
+                IndexArg::All => {}
+            }
+        }
+
+        // Lift symbolic target or symbolic index/range bounds to `Expr(Index(target, ...))`:
+        if matches!(target, Value::Sym(_) | Value::Expr(_)) || any_symbolic_arg {
+            if !matches!(target, Value::Sym(_) | Value::Expr(_) | Value::List(_)) {
+                return Err(EvalError::TypeError("value is not indexable"));
+            }
+            let mut raw_args = Vec::with_capacity(1 + args.len());
+            raw_args.push(target);
+            for (ax, arg) in args.iter().enumerate() {
+                let lowered = match *arg {
+                    IndexArg::Scalar(v) => v,
+                    IndexArg::Range { start, stop } => self
+                        .intern_raw(HeadId::RANGE, vec![start, stop])
+                        .map(Value::Expr)?,
+                    IndexArg::SteppedRange { start, stop, step } => self
+                        .intern_raw(HeadId::RANGE, vec![start, stop, step])
+                        .map(Value::Expr)?,
+                    IndexArg::All => {
+                        let end_v = match target {
+                            Value::List(lid) if ax < self.lists[lid.0 as usize].buffer.rank() => {
+                                Value::Int(self.lists[lid.0 as usize].buffer.shape()[ax] as i64)
+                            }
+                            _ => self.end_sentinel(),
+                        };
+                        self.intern_raw(HeadId::RANGE, vec![Value::Int(1), end_v])
+                            .map(Value::Expr)?
+                    }
+                };
+                raw_args.push(lowered);
+            }
+            return self.intern_raw(HeadId::INDEX, raw_args).map(Value::Expr);
+        }
+
+        let Value::List(lid) = target else {
+            return Err(EvalError::TypeError("value is not indexable"));
+        };
+
+        // Fast 1D single-argument paths:
+        if args.len() == 1 {
+            match args[0] {
+                IndexArg::Scalar(v) => return self.index(target, v),
+                IndexArg::Range { start, stop } => {
+                    let a = validate_int_or_sym_bound(start)?.unwrap();
+                    let b = validate_int_or_sym_bound(stop)?.unwrap();
+                    return self.list_slice_1based_zero_copy(lid, a, b);
+                }
+                IndexArg::All => return Ok(target),
+                IndexArg::SteppedRange { .. } => {}
+            }
+        }
+
+        // Fast pure-scalar path (`M[i, j, ...]`):
+        if args.iter().all(|a| matches!(a, IndexArg::Scalar(_))) {
+            let scalars: Vec<Value> = args
+                .iter()
+                .map(|a| match *a {
+                    IndexArg::Scalar(v) => v,
+                    _ => unreachable!(),
+                })
+                .collect();
+            return self.index_multi(target, &scalars);
+        }
+
+        // Convert concrete `IndexArg`s into `IndexSpec`s and dispatch to `slice_nd`:
+        let mut specs = Vec::with_capacity(args.len());
+        for arg in args {
+            match *arg {
+                IndexArg::Scalar(Value::List(glid)) => {
+                    specs.push(IndexSpec::Gather(self.extract_1d_index_vec(glid)?));
+                }
+                IndexArg::Scalar(v) => {
+                    specs.push(IndexSpec::Index(validate_int_or_sym_bound(v)?.unwrap()));
+                }
+                IndexArg::Range { start, stop } => {
+                    specs.push(IndexSpec::Range {
+                        start: validate_int_or_sym_bound(start)?.unwrap(),
+                        end: validate_int_or_sym_bound(stop)?.unwrap(),
+                    });
+                }
+                IndexArg::SteppedRange { start, stop, step } => {
+                    specs.push(IndexSpec::SteppedRange {
+                        start: validate_int_or_sym_bound(start)?.unwrap(),
+                        end: validate_int_or_sym_bound(stop)?.unwrap(),
+                        step: validate_int_or_sym_bound(step)?.unwrap(),
+                    });
+                }
+                IndexArg::All => specs.push(IndexSpec::All),
+            }
+        }
+        self.slice_nd(target, &specs)
+    }
+
+    /// Evaluates `target[expr_1, ..., expr_arity]` binding contextual `end` per axis (`SPEC.md` §4.2):
+    /// - For packed `Tensor*`, passes `Value::Int(shape[ax] as i64)` to `eval_axis(arena, ax, end_val)`.
+    /// - For ragged nested `Generic` lists, resolves `end` dynamically against each selected container's length.
+    /// - For symbolic `target`, passes `arena.end_sentinel()` (`HeadId::END`) so `v[2..end-1]` lifts cleanly.
+    pub fn index_with_end<F>(
+        &mut self,
+        target: Value,
+        arity: usize,
+        mut eval_axis: F,
+    ) -> Result<Value, EvalError>
+    where
+        F: FnMut(&mut DagArena, usize, Value) -> Result<IndexArg, EvalError>,
+    {
+        self.index_with_end_from(target, 0, arity, &mut eval_axis)
+    }
+
+    fn index_with_end_from<F>(
+        &mut self,
+        target: Value,
+        base_axis: usize,
+        rem_arity: usize,
+        eval_axis: &mut F,
+    ) -> Result<Value, EvalError>
+    where
+        F: FnMut(&mut DagArena, usize, Value) -> Result<IndexArg, EvalError>,
+    {
+        if rem_arity == 0 {
+            return Err(EvalError::ArityError {
+                head: "Index",
+                expected: 2,
+                found: 1,
+            });
+        }
+
+        match target {
+            Value::Sym(_) | Value::Expr(_) => {
+                let end_tok = self.end_sentinel();
+                let mut evaluated = Vec::with_capacity(rem_arity);
+                for k in 0..rem_arity {
+                    evaluated.push(eval_axis(self, base_axis + k, end_tok)?);
+                }
+                self.index_args(target, &evaluated)
+            }
+            Value::List(lid) => {
+                let is_tensor = self.lists[lid.0 as usize].buffer.is_tensor();
+                let rank = self.lists[lid.0 as usize].buffer.rank();
+
+                if rem_arity == 1 || (is_tensor && rem_arity <= rank) {
+                    let shape = self.lists[lid.0 as usize].buffer.shape();
+                    let mut evaluated = Vec::with_capacity(rem_arity);
+                    for (k, &dim) in shape.iter().enumerate().take(rem_arity) {
+                        let end_val = Value::Int(dim as i64);
+                        evaluated.push(eval_axis(self, base_axis + k, end_val)?);
+                    }
+                    return self.index_args(target, &evaluated);
+                }
+
+                // Multi-axis indexing across ragged `Generic` lists (or `rem_arity > rank` tensors):
+                let len0 = self.lists[lid.0 as usize].buffer.len();
+                let arg0 = eval_axis(self, base_axis, Value::Int(len0 as i64))?;
+                let drops_axis0 = matches!(
+                    arg0,
+                    IndexArg::Scalar(v) if !matches!(v, Value::List(_) | Value::Sym(_) | Value::Expr(_))
+                );
+                let step0 = self.index_args(target, std::slice::from_ref(&arg0))?;
+
+                if matches!(step0, Value::Sym(_) | Value::Expr(_)) {
+                    let end_tok = self.end_sentinel();
+                    let mut full_args = Vec::with_capacity(rem_arity);
+                    full_args.push(arg0);
+                    for k in 1..rem_arity {
+                        full_args.push(eval_axis(self, base_axis + k, end_tok)?);
+                    }
+                    return self.index_args(target, &full_args);
+                }
+
+                if drops_axis0 {
+                    self.index_with_end_from(step0, base_axis + 1, rem_arity - 1, eval_axis)
+                } else {
+                    let Value::List(sub_lid) = step0 else {
+                        return Err(EvalError::TypeError("slice expected nested List"));
+                    };
+                    let children = self.list_children_values(sub_lid);
+                    let mut out_rows = Vec::with_capacity(children.len());
+                    for child in children {
+                        out_rows.push(self.index_with_end_from(
+                            child,
+                            base_axis + 1,
+                            rem_arity - 1,
+                            eval_axis,
+                        )?);
+                    }
+                    Ok(self.make_list(out_rows))
+                }
+            }
+            _ => Err(EvalError::TypeError("value is not indexable")),
+        }
     }
 
     // --- Functional Structural Updates (`part`, `set_part`, `update_part`) & AST Inspection ---
@@ -2804,7 +3087,7 @@ impl DagArena {
 
     // --- Eager List & Matrix Generators (`SPEC.md` §4.3, Architecture §6.3) ---
 
-    /// `range(start, stop, step)` (`1..10`, `1..10..2` — inclusive endpoints matching 1-based indexing).
+    /// `range(start, stop, step)` (`a..b` or `range(start, stop, step: s)` — inclusive endpoints matching 1-based indexing).
     pub fn range(&mut self, start: Value, stop: Value, step: Value) -> Result<Value, EvalError> {
         if step.is_exact_zero() || matches!(step, Value::Float(fl) if fl.get() == 0.0) {
             return Err(EvalError::DomainError("`range` step cannot be zero"));
@@ -3789,24 +4072,23 @@ fn resolve_1based_unit_range(
     end: i64,
     dim: usize,
 ) -> Result<(usize, usize), EvalError> {
-    if start < 1 || start > (dim as i64) + 1 {
+    if start > end {
+        return Ok((0, 0));
+    }
+    if start < 1 {
         return Err(EvalError::OneBasedIndexOutOfBounds {
             index: start,
             len: dim,
         });
     }
-    if end < start - 1 || (end as usize) > dim {
+    if (end as usize) > dim {
         return Err(EvalError::OneBasedIndexOutOfBounds {
             index: end,
             len: dim,
         });
     }
-    if start > end {
-        Ok((0, 0))
-    } else {
-        let s0 = (start as usize) - 1;
-        Ok((s0, (end as usize) - s0))
-    }
+    let s0 = (start as usize) - 1;
+    Ok((s0, (end as usize) - s0))
 }
 
 fn resolve_1based_stepped_range(
@@ -3821,18 +4103,6 @@ fn resolve_1based_stepped_range(
     let dim_i64 = dim as i64;
     if step > 0 {
         if start > end {
-            if start < 1 || start > dim_i64 + 1 {
-                return Err(EvalError::OneBasedIndexOutOfBounds {
-                    index: start,
-                    len: dim,
-                });
-            }
-            if end < 0 || end > dim_i64 {
-                return Err(EvalError::OneBasedIndexOutOfBounds {
-                    index: end,
-                    len: dim,
-                });
-            }
             return Ok((0, 0));
         }
         if start < 1 || start > dim_i64 {
@@ -3851,18 +4121,6 @@ fn resolve_1based_stepped_range(
         Ok(((start as usize) - 1, count))
     } else {
         if start < end {
-            if start < 0 || start > dim_i64 {
-                return Err(EvalError::OneBasedIndexOutOfBounds {
-                    index: start,
-                    len: dim,
-                });
-            }
-            if end < 1 || end > dim_i64 + 1 {
-                return Err(EvalError::OneBasedIndexOutOfBounds {
-                    index: end,
-                    len: dim,
-                });
-            }
             return Ok((0, 0));
         }
         if start < 1 || start > dim_i64 {
@@ -4544,5 +4802,319 @@ mod tests {
                 .unwrap(),
             Value::int(0)
         );
+    }
+
+    #[test]
+    fn v04_fixes_empty_slices_zero_copy_index_with_end_stepped_views_and_builtin_pipes() {
+        use crate::pattern::Guard;
+        use crate::{BuiltinId, IndexArg};
+
+        let mut arena = DagArena::new();
+
+        // 1. Fix #1 & #2: `1..5` materializes `[1, 2, 3, 4, 5]`; `xs[2..end-1]` preserves `SliceBuf`
+        //    sharing on length >= 3 AND returns `[]` cleanly on length 2, 1, and 0 (`a > b -> []`),
+        //    while still rejecting out-of-bounds non-empty slices (`a <= b`).
+        let xs = arena
+            .range_inclusive(Value::int(1), Value::int(5))
+            .unwrap();
+        assert_eq!(arena.format_value(xs), "[1, 2, 3, 4, 5]");
+        let Value::List(xs_lid) = xs else {
+            unreachable!()
+        };
+        let xs_arc = match arena.list_buffer(xs_lid) {
+            ListBuffer::DenseInt(sb) => Arc::clone(&sb.data),
+            _ => unreachable!(),
+        };
+
+        let eval_2_to_end_minus_1 = |ar: &mut DagArena, target: Value| {
+            ar.index_with_end(target, 1, |a, _ax, end_val| {
+                let stop = a.sub(end_val, Value::int(1))?;
+                Ok(IndexArg::Range {
+                    start: Value::int(2),
+                    stop,
+                })
+            })
+        };
+
+        let mid = eval_2_to_end_minus_1(&mut arena, xs).unwrap();
+        assert_eq!(arena.format_value(mid), "[2, 3, 4]");
+        let Value::List(mid_lid) = mid else {
+            unreachable!()
+        };
+        match arena.list_buffer(mid_lid) {
+            ListBuffer::DenseInt(sb) => {
+                assert!(Arc::ptr_eq(&xs_arc, &sb.data));
+                assert_eq!(sb.offset, 1);
+                assert_eq!(sb.len, 3);
+            }
+            other => panic!("expected zero-copy DenseInt SliceBuf, got {other:?}"),
+        }
+
+        for len in [2usize, 1, 0] {
+            let short = arena.range_int(10, 10 + (len as i64) - 1, 1).unwrap();
+            let sliced_short = eval_2_to_end_minus_1(&mut arena, short).unwrap();
+            assert_eq!(arena.format_value(sliced_short), "[]");
+        }
+        let rev_empty = arena.list_slice_1based(xs_lid, 5, 2).unwrap();
+        assert_eq!(arena.format_value(rev_empty), "[]");
+        // Non-empty out-of-bounds (`a <= b`) still raises `OneBasedIndexOutOfBounds`:
+        assert_eq!(
+            arena.list_slice_1based(xs_lid, 0, 2),
+            Err(EvalError::OneBasedIndexOutOfBounds { index: 0, len: 5 })
+        );
+        assert_eq!(
+            arena.list_slice_1based(xs_lid, 2, 6),
+            Err(EvalError::OneBasedIndexOutOfBounds { index: 6, len: 5 })
+        );
+
+        // Ragged nested `end` resolution: `ragged[2, 2..end-1]` resolves `end = 4` on row 2!
+        let r1 = arena.make_list(vec![Value::int(10), Value::int(20)]);
+        let r2 = arena.make_list(vec![
+            Value::int(30),
+            Value::int(40),
+            Value::int(50),
+            Value::int(60),
+        ]);
+        let Value::List(r2_lid) = r2 else {
+            unreachable!()
+        };
+        let r2_arc = match arena.list_buffer(r2_lid) {
+            ListBuffer::DenseInt(sb) => Arc::clone(&sb.data),
+            _ => unreachable!(),
+        };
+        let ragged = arena.alloc_generic_unpacked(SliceBuf::new(vec![r1, r2]));
+        let ragged_sub = arena
+            .index_with_end(ragged, 2, |a, ax, end_val| {
+                if ax == 0 {
+                    Ok(IndexArg::Scalar(Value::int(2)))
+                } else {
+                    let stop = a.sub(end_val, Value::int(1))?;
+                    Ok(IndexArg::Range {
+                        start: Value::int(2),
+                        stop,
+                    })
+                }
+            })
+            .unwrap();
+        assert_eq!(arena.format_value(ragged_sub), "[40, 50]");
+        let Value::List(rs_lid) = ragged_sub else {
+            unreachable!()
+        };
+        match arena.list_buffer(rs_lid) {
+            ListBuffer::DenseInt(sb) => assert!(Arc::ptr_eq(&r2_arc, &sb.data)),
+            other => panic!("expected zero-copy DenseInt SliceBuf, got {other:?}"),
+        }
+
+        // Symbolic range & `end` lifting (`0..pi`, `(i+1)..(n-1)`, `A[1..n, j]`, `v[2..end-1]`):
+        let pi = arena.sym("pi");
+        let i_sym = arena.sym("i");
+        let n_sym = arena.sym("n");
+        let j_sym = arena.sym("j");
+        let a_sym = arena.sym("A");
+        let v_sym = arena.sym("v");
+
+        let zero_to_pi = arena.range_inclusive(Value::int(0), pi).unwrap();
+        assert_eq!(arena.format_value(zero_to_pi), "0..pi");
+
+        let i_plus_1 = arena.add(i_sym, Value::int(1)).unwrap();
+        let n_minus_1 = arena.sub(n_sym, Value::int(1)).unwrap();
+        let sym_span = arena.range_inclusive(i_plus_1, n_minus_1).unwrap();
+        assert_eq!(arena.format_value(sym_span), "1 + i..-1 + n");
+
+        let a_slice_sym = arena
+            .index_args(
+                a_sym,
+                &[
+                    IndexArg::Range {
+                        start: Value::int(1),
+                        stop: n_sym,
+                    },
+                    IndexArg::Scalar(j_sym),
+                ],
+            )
+            .unwrap();
+        assert_eq!(arena.format_value(a_slice_sym), "A[1..n, j]");
+
+        let v_end_sym = eval_2_to_end_minus_1(&mut arena, v_sym).unwrap();
+        assert_eq!(arena.format_value(v_end_sym), "v[2..-1 + end]");
+
+        // 2. Fix #3: `M[range(1, end, step: 2), 2..end]` via `IndexArg::SteppedRange` keeps `O(1)` strided view!
+        let flat_16 = arena.range_int(1, 16, 1).unwrap();
+        let mat_4x4 = arena.reshape(flat_16, &[4, 4]).unwrap();
+        let Value::List(m4_lid) = mat_4x4 else {
+            unreachable!()
+        };
+        let m4_arc = match arena.list_buffer(m4_lid) {
+            ListBuffer::TensorInt(tb) => Arc::clone(&tb.data),
+            _ => unreachable!(),
+        };
+        let stepped_sub = arena
+            .index_with_end(mat_4x4, 2, |_a, ax, end_val| {
+                if ax == 0 {
+                    Ok(IndexArg::SteppedRange {
+                        start: Value::int(1),
+                        stop: end_val,
+                        step: Value::int(2),
+                    })
+                } else {
+                    Ok(IndexArg::Range {
+                        start: Value::int(2),
+                        stop: end_val,
+                    })
+                }
+            })
+            .unwrap();
+        assert_eq!(
+            arena.format_value(stepped_sub),
+            "[[2, 3, 4], [10, 11, 12]]"
+        );
+        let Value::List(ss_lid) = stepped_sub else {
+            unreachable!()
+        };
+        match arena.list_buffer(ss_lid) {
+            ListBuffer::TensorInt(tb) => {
+                assert!(Arc::ptr_eq(&m4_arc, &tb.data));
+                assert_eq!(tb.shape, vec![2, 3]);
+                assert_eq!(tb.strides, vec![8, 1]);
+            }
+            other => panic!("expected zero-copy strided TensorInt, got {other:?}"),
+        }
+
+        // 3. Fix #4: First-class `Value::Builtin`, strict unary `pipe`, and `_`-desugared pipelines!
+        let sin_fn = arena.builtin("sin").unwrap();
+        let exp_fn = arena.builtin("exp").unwrap();
+        let map_fn = arena.builtin("map").unwrap();
+        let subst_fn = arena.builtin("subst").unwrap();
+        let range_fn = arena.builtin("range").unwrap();
+        let pow_fn = arena.builtin("Pow").unwrap();
+
+        // `t | sin | exp` -> `exp(sin(t))`; concrete `0 | sin | exp` -> `1`
+        let t = arena.sym("t");
+        let piped_sym = arena.pipe_chain(t, &[sin_fn, exp_fn]).unwrap();
+        assert_eq!(arena.format_value(piped_sym), "exp(sin(t))");
+        let piped_num = arena.pipe_chain(Value::int(0), &[sin_fn, exp_fn]).unwrap();
+        assert_eq!(piped_num, Value::int(1));
+
+        // Strict unary pipe rejects non-unary builtins and non-callables:
+        assert_eq!(
+            arena.pipe(t, pow_fn),
+            Err(EvalError::ArityMismatch {
+                callable: "Pow".into(),
+                expected_min: 2,
+                expected_max: Some(2),
+                found: 1,
+            })
+        );
+        assert_eq!(arena.pipe(t, Value::int(42)), Err(EvalError::NotCallable));
+
+        // `expr | diff(_, t) | subst(_, ^t => 0.5)` where `expr = t^3 + 2*t` (`diff = 3*t^2 + 2` -> `2.75` at `t = 0.5`)
+        let diff_slot = arena.alloc_fn_slot("diff");
+        let call_diff = |e: Rhs, v: Rhs| Rhs::call_fn(diff_slot, vec![e, v]);
+        let diff_fn = arena
+            .compile_ruleset(vec![
+                Rule::pos_tuple("c", vec![Pat::var("c"), Pat::var("v")], Rhs::int(0))
+                    .where_guard(Guard::is_sym("v").and(Guard::free_of(Rhs::var("c"), Rhs::var("v")))),
+                Rule::pos_tuple("v", vec![Pat::var("v"), Pat::var("v")], Rhs::int(1))
+                    .where_guard(Guard::is_sym("v")),
+                Rule::pos_tuple(
+                    "add",
+                    vec![Pat::var("u") + Pat::var("w"), Pat::var("v")],
+                    call_diff(Rhs::var("u"), Rhs::var("v"))
+                        + call_diff(Rhs::var("w"), Rhs::var("v")),
+                )
+                .where_guard(Guard::is_sym("v")),
+                Rule::pos_tuple(
+                    "mul",
+                    vec![Pat::var("u") * Pat::var("w"), Pat::var("v")],
+                    call_diff(Rhs::var("u"), Rhs::var("v")) * Rhs::var("w")
+                        + Rhs::var("u") * call_diff(Rhs::var("w"), Rhs::var("v")),
+                )
+                .where_guard(Guard::is_sym("v")),
+                Rule::pos_tuple(
+                    "pow",
+                    vec![Pat::pow(Pat::var("u"), Pat::var("n")), Pat::var("v")],
+                    Rhs::var("n")
+                        * Rhs::pow(Rhs::var("u"), Rhs::var("n") - Rhs::int(1))
+                        * call_diff(Rhs::var("u"), Rhs::var("v")),
+                )
+                .where_guard(Guard::is_sym("v").and(Guard::is_int_lit("n"))),
+            ])
+            .unwrap();
+        arena.bind_fn_slot(diff_slot, diff_fn).unwrap();
+
+        // Desugared `diff(_, t)` -> `__p1 => diff(__p1, t)`:
+        let diff_wrt_t = arena
+            .compile_rule(Rule::new(
+                "diff_hole",
+                Pat::var("__p1"),
+                Rhs::call(Rhs::lit(diff_fn), vec![Rhs::var("__p1"), Rhs::lit(t)]),
+            ))
+            .unwrap();
+        // Desugared `subst(_, ^t => 0.5)` -> `__p1 => subst(__p1, ^t => 0.5)`:
+        let pin_t_half = arena
+            .compile_rule(Rule::new("t_half", Pat::pin(t), Rhs::float(0.5)))
+            .unwrap();
+        let subst_t_half = arena
+            .compile_rule(Rule::new(
+                "subst_hole",
+                Pat::var("__p1"),
+                Rhs::call(
+                    Rhs::lit(subst_fn),
+                    vec![Rhs::var("__p1"), Rhs::lit(pin_t_half)],
+                ),
+            ))
+            .unwrap();
+
+        let t3 = arena.pow(t, Value::int(3)).unwrap();
+        let two_t = arena.mul(Value::int(2), t).unwrap();
+        let expr = arena.add(t3, two_t).unwrap();
+        let pipeline_val = arena
+            .pipe_chain(expr, &[diff_wrt_t, subst_t_half])
+            .unwrap();
+        assert_eq!(pipeline_val, Value::float(2.75));
+
+        // `pairs | map(_, p => p[1]^2)` where `pairs = [[3, 10], [4, 20], [5, 30]]` -> `[9, 16, 25]`:
+        let p_first_sq = arena
+            .compile_rule(Rule::new(
+                "first_sq",
+                Pat::var("p"),
+                Rhs::pow(Rhs::index(Rhs::var("p"), Rhs::int(1)), Rhs::int(2)),
+            ))
+            .unwrap();
+        let map_first_sq = arena
+            .compile_rule(Rule::new(
+                "map_hole",
+                Pat::var("__p1"),
+                Rhs::call(
+                    Rhs::lit(map_fn),
+                    vec![Rhs::var("__p1"), Rhs::lit(p_first_sq)],
+                ),
+            ))
+            .unwrap();
+        let p1 = arena.make_list(vec![Value::int(3), Value::int(10)]);
+        let p2 = arena.make_list(vec![Value::int(4), Value::int(20)]);
+        let p3 = arena.make_list(vec![Value::int(5), Value::int(30)]);
+        let pairs = arena.make_list(vec![p1, p2, p3]);
+        let mapped_pairs = arena.pipe(pairs, map_first_sq).unwrap();
+        assert_eq!(arena.format_value(mapped_pairs), "[9, 16, 25]");
+
+        // Higher-order builtin passing (`map([0, t], sin)`) and keyword `range(0, 1, step: 1/4)`:
+        let zero_and_t = arena.make_list(vec![Value::int(0), t]);
+        let sin_mapped = arena
+            .call_callable(map_fn, &[zero_and_t, sin_fn], &[])
+            .unwrap();
+        assert_eq!(arena.format_value(sin_mapped), "[0, sin(t)]");
+
+        let step_key = arena.intern_key("step");
+        let quarter = Value::rational(1, 4).unwrap();
+        let rat_range = arena
+            .call_callable(
+                range_fn,
+                &[Value::int(0), Value::int(1)],
+                &[(step_key, quarter)],
+            )
+            .unwrap();
+        assert_eq!(arena.format_value(rat_range), "[0, 1/4, 1/2, 3/4, 1]");
+        assert_eq!(Value::builtin(BuiltinId::SIN), sin_fn);
     }
 }
