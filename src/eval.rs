@@ -1751,4 +1751,142 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn stage5_rounding_mod_rem_real_digits_and_from_digits() {
+        let mut arena = DagArena::new();
+        let out = eval_module(
+            &mut arena,
+            "
+            // 1. Rounding (`floor`, `ceil`, `trunc`, Nearest-Even `round`) & Integer domain folding:
+            sym k: Integer, r: Real
+            let r_exact = [
+              floor(-7/3), ceil(-7/3), trunc(-7/3),
+              round(5/2), round(7/2), round(-5/2), round(-7/2),
+            ]
+            let r_flt = [
+              floor(-3.7), ceil(-3.7), trunc(-3.7),
+              round(2.5), round(3.5), round(-2.5),
+            ]
+            let big_floor = floor(bf(\"1e40\", bits: 200) + bf(\"0.9\", bits: 200)) == 10 ^ 40
+            let sym_fold = [floor(2k + 1) == 2k + 1, ceil(floor(r)) == floor(r), mod(2k + 1, 1)]
+
+            // 2. `mod` (floored, sign of y) vs `rem` (truncated, sign of x):
+            let mod_rem_ints = [mod(-7, 3), rem(-7, 3), mod(7, -3), rem(7, -3)]
+            let mod_rem_rats = [mod(-37/10, 1), rem(-37/10, 1), mod(37/10, 1)]
+            let mod_rem_f64  = [abs(mod(-3.7, 1.0) - 0.3) < 1e-15, abs(rem(-3.7, 1.0) + 0.7) < 1e-15]
+
+            // 3. `real_digits` & `from_digits` roundtrips across exact Int, Rational, Hex, & BigFloat:
+            let d_int  = real_digits(-12345)
+            let d_term = real_digits(2469 / 20)
+            let rt_rat = from_digits(d_term) == 2469 / 20
+            let d_hex  = real_digits(255 / 16, base: 16)
+            let rt_hex = from_digits(d_hex, base: 16) == 255 / 16
+            let d_rep  = real_digits(2 / 3, 4)
+            let lead_z = from_digits([0, 0, 4, 2])
+
+            // 4. First N digits after decimal point (`at: -1`), leading zeros, `.099999` immunity & Ramanujan:
+            let bf_tenth_digits = bf(\"0.1\", digits: 20) | real_digits(_, 10, at: -1)
+            let small_pad       = bf(\"0.00012345\", digits: 10) | real_digits(_, 12, at: -1)
+            let pi_10_frac      = (eval_bf(pi, digits: 30) | real_digits(_, 10, at: -1))[1]
+            let ram_15_frac     = (eval_bf(exp(pi * sqrt(163)), digits: 70) | real_digits(_, 15, at: -1))[1]
+            ",
+        )
+        .expect("Stage 5 rounding, mod/rem, real_digits & from_digits");
+
+        assert_eq!(
+            arena.format_value(out.bindings["r_exact"]),
+            "[-3, -2, -2, 2, 4, -2, -4]"
+        );
+        assert_eq!(
+            arena.format_value(out.bindings["r_flt"]),
+            "[-4, -3, -3, 2, 4, -2]"
+        );
+        assert_eq!(out.bindings["big_floor"], Value::Bool(true));
+        assert_eq!(
+            arena.format_value(out.bindings["sym_fold"]),
+            "[true, true, 0]"
+        );
+        assert_eq!(
+            arena.format_value(out.bindings["mod_rem_ints"]),
+            "[2, -1, -2, 1]"
+        );
+        assert_eq!(
+            arena.format_value(out.bindings["mod_rem_rats"]),
+            "[3/10, -7/10, 7/10]"
+        );
+        assert_eq!(
+            arena.format_value(out.bindings["mod_rem_f64"]),
+            "[true, true]"
+        );
+
+        assert_eq!(
+            arena.format_value(out.bindings["d_int"]),
+            "[[1, 2, 3, 4, 5], 5]"
+        );
+        assert_eq!(
+            arena.format_value(out.bindings["d_term"]),
+            "[[1, 2, 3, 4, 5], 3]"
+        );
+        assert_eq!(out.bindings["rt_rat"], Value::Bool(true));
+        assert_eq!(arena.format_value(out.bindings["d_hex"]), "[[15, 15], 1]");
+        assert_eq!(out.bindings["rt_hex"], Value::Bool(true));
+        assert_eq!(
+            arena.format_value(out.bindings["d_rep"]),
+            "[[6, 6, 6, 6], 0]"
+        );
+        assert_eq!(out.bindings["lead_z"], Value::Int(42));
+
+        // Verify `.099999` binary representation artifact is cleanly eliminated:
+        assert_eq!(
+            arena.format_value(out.bindings["bf_tenth_digits"]),
+            "[[1, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0]"
+        );
+        assert_eq!(
+            arena.format_value(out.bindings["small_pad"]),
+            "[[0, 0, 0, 1, 2, 3, 4, 5, 0, 0, 0, 0], 0]"
+        );
+        assert_eq!(
+            arena.format_value(out.bindings["pi_10_frac"]),
+            "[1, 4, 1, 5, 9, 2, 6, 5, 3, 5]"
+        );
+        // Verify `digits` is backed by unboxed `DenseInt`!
+        let Value::List(pi_lid) = out.bindings["pi_10_frac"] else {
+            panic!("expected List");
+        };
+        assert!(matches!(
+            arena.list_buffer(pi_lid),
+            crate::ListBuffer::DenseInt(_)
+        ));
+        assert_eq!(
+            arena.format_value(out.bindings["ram_15_frac"]),
+            "[9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 2, 5, 0]"
+        );
+
+        // Verify hard errors on non-terminating rational without `len` and insufficient float precision:
+        for bad in [
+            "real_digits(1 / 7)",
+            "real_digits(0.5, 20)",
+            "eval_bf(exp(pi * sqrt(163)), digits: 50) | real_digits(_, 40, at: -1)",
+            "bf(\"0.00012345\", digits: 10) | real_digits(_, 14, at: -1)",
+            "real_digits(123, base: 1)",
+            "from_digits([1, 12], base: 10)",
+        ] {
+            assert!(
+                matches!(
+                    eval_module(&mut arena, bad).unwrap_err(),
+                    RuntimeError::Eval(EvalError::DomainError(_))
+                ),
+                "expected DomainError for `{bad}`"
+            );
+        }
+        assert!(matches!(
+            eval_module(&mut arena, "mod(5, 0)").unwrap_err(),
+            RuntimeError::Eval(EvalError::DivisionByZero)
+        ));
+        assert!(matches!(
+            eval_module(&mut arena, "rem(5.0, 0.0)").unwrap_err(),
+            RuntimeError::Eval(EvalError::DivisionByZero)
+        ));
+    }
 }

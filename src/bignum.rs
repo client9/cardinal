@@ -9,10 +9,12 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::str::FromStr;
 
-use malachite::base::num::arithmetic::traits::{Abs, CheckedRoot, CheckedSqrt, Parity, Pow};
+use malachite::base::num::arithmetic::traits::{
+    Abs, CheckedRoot, CheckedSqrt, Gcd, Parity, Pow, UnsignedAbs,
+};
 use malachite::base::num::basic::traits::{Infinity, NaN, NegativeInfinity, One, Zero};
 use malachite::base::num::conversion::string::options::ToSciOptions;
-use malachite::base::num::conversion::traits::{RoundingFrom, ToSci};
+use malachite::base::num::conversion::traits::{Digits, RoundingFrom, ToSci};
 use malachite::base::num::logic::traits::SignificantBits;
 use malachite::base::rounding_modes::RoundingMode;
 use malachite::float::ComparableFloat;
@@ -1240,6 +1242,624 @@ pub fn agm_inexact_bf(x: NumRef<'_>, y: NumRef<'_>) -> Result<InexactOwned, Eval
         return Err(EvalError::DomainError("agm produced NaN"));
     }
     Ok(finish_binary_bf(res, p, has_f64))
+}
+
+// ============================================================================
+// 6. Integer-Part Rounding (`floor`, `ceil`, `trunc`, `round`) & Modular (`mod`, `rem`)
+// ============================================================================
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum IntRoundOp {
+    Floor,
+    Ceil,
+    Trunc,
+    RoundNearestEven,
+}
+
+impl IntRoundOp {
+    #[inline]
+    fn rounding_mode(self) -> RoundingMode {
+        match self {
+            Self::Floor => RoundingMode::Floor,
+            Self::Ceil => RoundingMode::Ceiling,
+            Self::Trunc => RoundingMode::Down,
+            Self::RoundNearestEven => RoundingMode::Nearest,
+        }
+    }
+}
+
+/// Evaluates `floor`, `ceil`, `trunc`, or `round` (ties-to-even) on any concrete `NumRef`,
+/// returning an exact integer (`ExactOwned::Int` or `ExactOwned::BigInt`).
+pub fn round_to_exact_int(op: IntRoundOp, x: NumRef<'_>) -> Result<ExactOwned, EvalError> {
+    let mode = op.rounding_mode();
+    match x {
+        NumRef::Int(n) => Ok(ExactOwned::Int(n)),
+        NumRef::BigInt(bi) => Ok(ExactOwned::from_integer(bi.0.clone())),
+        NumRef::Rat(r) => {
+            let (int, _) = Integer::rounding_from(&r.0, mode);
+            Ok(ExactOwned::from_integer(int))
+        }
+        NumRef::Float(f) => {
+            if !f.is_finite() {
+                return Err(EvalError::DomainError(
+                    "rounding function requires a finite real number",
+                ));
+            }
+            let (int, _) = Integer::rounding_from(f, mode);
+            Ok(ExactOwned::from_integer(int))
+        }
+        NumRef::BigFloat(bf) => {
+            if !bf.is_finite() {
+                return Err(EvalError::DomainError(
+                    "rounding function requires a finite real number",
+                ));
+            }
+            if bf.is_zero() {
+                return Ok(ExactOwned::Int(0));
+            }
+            if let Some(exp2) = bf.inner().get_exponent() {
+                if i64::from(exp2) > (MAX_EXACT_POW_BITS as i64) {
+                    return Err(EvalError::IntegerOverflow);
+                }
+            }
+            let (int, _) = Integer::rounding_from(bf.inner(), mode);
+            Ok(ExactOwned::from_integer(int))
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum ModRemKind {
+    /// `mod(x, y) = x - y * floor(x / y)` (sign of `y`).
+    Mod,
+    /// `rem(x, y) = x - y * trunc(x / y)` (sign of `x`).
+    Rem,
+}
+
+pub fn mod_rem_exact(
+    kind: ModRemKind,
+    x: NumRef<'_>,
+    y: NumRef<'_>,
+) -> Result<ExactOwned, EvalError> {
+    if let (NumRef::Int(a), NumRef::Int(b)) = (x, y) {
+        if b == 0 {
+            return Err(EvalError::DivisionByZero);
+        }
+        if a == i64::MIN && b == -1 {
+            return Ok(ExactOwned::Int(0));
+        }
+        let r_trunc = a % b;
+        return match kind {
+            ModRemKind::Rem => Ok(ExactOwned::Int(r_trunc)),
+            ModRemKind::Mod => {
+                let r_mod = if (r_trunc > 0 && b < 0) || (r_trunc < 0 && b > 0) {
+                    r_trunc + b
+                } else {
+                    r_trunc
+                };
+                Ok(ExactOwned::Int(r_mod))
+            }
+        };
+    }
+
+    let ry = exact_to_rational(y);
+    if ry == 0u32 {
+        return Err(EvalError::DivisionByZero);
+    }
+    let rx = exact_to_rational(x);
+    let q = &rx / &ry;
+    let q_mode = match kind {
+        ModRemKind::Mod => RoundingMode::Floor,
+        ModRemKind::Rem => RoundingMode::Down,
+    };
+    let (k, _) = Integer::rounding_from(&q, q_mode);
+    let rem = rx - ry * Rational::from(k);
+    Ok(ExactOwned::from_rational(rem))
+}
+
+fn dyadic_float_mod_rem(kind: ModRemKind, fx: &Float, fy: &Float, out_prec: u64) -> Result<Float, EvalError> {
+    if !fx.is_finite() || !fy.is_finite() {
+        return Err(EvalError::DomainError(
+            "`mod` / `rem` requires finite floating-point arguments",
+        ));
+    }
+    if *fy == 0u32 {
+        return Err(EvalError::DivisionByZero);
+    }
+    if *fx == 0u32 {
+        return Ok(Float::ZERO);
+    }
+
+    let ex = i64::from(fx.get_exponent().unwrap_or(0));
+    let ey = i64::from(fy.get_exponent().unwrap_or(0));
+    if ex.saturating_sub(ey) > (MAX_EXACT_POW_BITS as i64) {
+        return Err(EvalError::IntegerOverflow);
+    }
+
+    if ex.unsigned_abs() <= EXACT_SCI_EXP_LIMIT && ey.unsigned_abs() <= EXACT_SCI_EXP_LIMIT {
+        let rx = Rational::try_from(fx).map_err(|_| EvalError::DomainError("invalid float"))?;
+        let ry = Rational::try_from(fy).map_err(|_| EvalError::DomainError("invalid float"))?;
+        let q = &rx / &ry;
+        let q_mode = match kind {
+            ModRemKind::Mod => RoundingMode::Floor,
+            ModRemKind::Rem => RoundingMode::Down,
+        };
+        let (k, _) = Integer::rounding_from(&q, q_mode);
+        let rem_rat = rx - ry * Rational::from(k);
+        let (res, _) = Float::from_rational_prec(rem_rat, out_prec);
+        Ok(res)
+    } else {
+        // High-exponent fallback with full quotient guard bits:
+        let exp_gap = ex.saturating_sub(ey).max(0) as u64;
+        let work_prec = out_prec.saturating_add(exp_gap).saturating_add(64);
+        let mut wx = fx.clone();
+        let mut wy = fy.clone();
+        wx.set_prec(work_prec);
+        wy.set_prec(work_prec);
+        let (q, _) = wx.clone().div_prec(wy.clone(), work_prec);
+        let q_mode = match kind {
+            ModRemKind::Mod => RoundingMode::Floor,
+            ModRemKind::Rem => RoundingMode::Down,
+        };
+        let (k, _) = Integer::rounding_from(&q, q_mode);
+        let (kf, _) = Float::from_integer_prec(k, work_prec);
+        let (ky, _) = wy.mul_prec(kf, work_prec);
+        let (rem, _) = wx.sub_prec(ky, out_prec);
+        Ok(rem)
+    }
+}
+
+pub fn mod_rem_f64(kind: ModRemKind, x: f64, y: f64) -> Result<f64, EvalError> {
+    if !x.is_finite() {
+        return Err(EvalError::DomainError(
+            "`mod` / `rem` requires finite floating-point arguments",
+        ));
+    }
+    if y == 0.0 {
+        return Err(EvalError::DivisionByZero);
+    }
+    if !y.is_finite() {
+        return Err(EvalError::DomainError(
+            "`mod` / `rem` requires finite floating-point arguments",
+        ));
+    }
+    let fx = BigFloatVal::from_f64(x, 53).val.0;
+    let fy = BigFloatVal::from_f64(y, 53).val.0;
+    let res = dyadic_float_mod_rem(kind, &fx, &fy, 53)?;
+    Ok(f64::rounding_from(&res, RoundingMode::Nearest).0)
+}
+
+pub fn mod_rem_inexact_bf(
+    kind: ModRemKind,
+    x: NumRef<'_>,
+    y: NumRef<'_>,
+) -> Result<InexactOwned, EvalError> {
+    let (p, has_f64) = binary_bf_target_prec(x, y);
+    let fx = operand_to_malachite_float(x, p);
+    let fy = operand_to_malachite_float(y, p);
+    let res = dyadic_float_mod_rem(kind, &fx, &fy, p)?;
+    Ok(finish_binary_bf(res, p, has_f64))
+}
+
+// ============================================================================
+// 7. Base Conversion & Digit Extraction (`real_digits` & `from_digits`)
+// ============================================================================
+
+/// Safety cap on extracted digit list length (`10_000_000` digits).
+const MAX_DIGIT_LEN: usize = 10_000_000;
+
+/// Exact `D = floor(prec_bits * log_base(2))` (the unique `D >= 0` with `base^D <= 2^prec_bits < base^(D+1)`).
+pub fn significant_digits_in_base(prec_bits: u64, base: u64) -> u64 {
+    debug_assert!(base >= 2);
+    if base == 10 {
+        // Note: `bits_to_display_digits` clamps to `max(1)`, whereas for `prec_bits < 4` (`2^3 = 8 < 10`),
+        // true `floor(p * log10(2))` is `0`!
+        if prec_bits < 4 {
+            return 0;
+        }
+        return bits_to_display_digits(prec_bits);
+    }
+    if base.is_power_of_two() {
+        let k = base.trailing_zeros() as u64;
+        return prec_bits / k;
+    }
+    let est = ((prec_bits as f64) * std::f64::consts::LN_2 / (base as f64).ln()).floor() as u64;
+    if prec_bits <= 200_000 {
+        let two_pow_p = Natural::ONE << prec_bits;
+        let b_nat = Natural::from(base);
+        let mut d = est;
+        while (&b_nat).pow(d) > two_pow_p {
+            d -= 1;
+        }
+        while (&b_nat).pow(d + 1) <= two_pow_p {
+            d += 1;
+        }
+        d
+    } else {
+        est
+    }
+}
+
+/// Computes `exp` such that `base^(exp - 1) <= r < base^exp` for positive `Rational` `r > 0` and `base >= 2`.
+fn rational_base_exponent(r: &Rational, base: u64) -> Result<i64, EvalError> {
+    let num_bits = r.numerator_ref().significant_bits() as i128;
+    let den_bits = r.denominator_ref().significant_bits() as i128;
+    let approx_log2 = (num_bits - den_bits) as f64;
+    let mut exp = (approx_log2 * std::f64::consts::LN_2 / (base as f64).ln()).floor() as i64 + 1;
+
+    let b_nat = Natural::from(base);
+    let pow_base_rat = |e: i64| -> Result<Rational, EvalError> {
+        let abs_e = e.unsigned_abs();
+        if abs_e.saturating_mul(b_nat.significant_bits()) > MAX_EXACT_POW_BITS {
+            return Err(EvalError::IntegerOverflow);
+        }
+        let p = (&b_nat).pow(abs_e);
+        Ok(if e >= 0 {
+            Rational::from_naturals(p, Natural::ONE)
+        } else {
+            Rational::from_naturals(Natural::ONE, p)
+        })
+    };
+
+    while *r < pow_base_rat(exp - 1)? {
+        exp -= 1;
+    }
+    while *r >= pow_base_rat(exp)? {
+        exp += 1;
+    }
+    Ok(exp)
+}
+
+/// If `den` only has prime factors dividing `base`, returns `Some(m)` where `den | base^m`;
+/// otherwise returns `None` (non-terminating base-`base` expansion).
+fn terminating_places_in_base(den: &Natural, base: u64) -> Option<usize> {
+    if *den == Natural::ONE {
+        return Some(0);
+    }
+    let b_nat = Natural::from(base);
+    // Strip all shared factors via gcd:
+    let mut rem = den.clone();
+    loop {
+        let g = (&rem).gcd(&b_nat);
+        if g == Natural::ONE {
+            break;
+        }
+        rem /= g;
+        if rem == Natural::ONE {
+            break;
+        }
+    }
+    if rem != Natural::ONE {
+        return None;
+    }
+    // Find minimal `m >= 1` such that `den | base^m`:
+    let mut m = 1usize;
+    let mut b_pow_mod = (&b_nat) % den;
+    while b_pow_mod != 0u32 {
+        b_pow_mod = (b_pow_mod * &b_nat) % den;
+        m += 1;
+    }
+    Some(m)
+}
+
+/// Extracts the lowest `k` base-`base` digits of `n`, left-padded with `0`s to length `k`.
+fn lowest_k_digits_in_base(n: Natural, base: u64, k: usize) -> Result<Vec<i64>, EvalError> {
+    if k == 0 {
+        return Ok(Vec::new());
+    }
+    if k > MAX_DIGIT_LEN {
+        return Err(EvalError::DomainError(
+            "`real_digits` requested `len` exceeds maximum limit",
+        ));
+    }
+    let b_nat = Natural::from(base);
+    let b_bits = b_nat.significant_bits();
+    let reduced = if (k as u64).saturating_mul(b_bits) < n.significant_bits() {
+        let modulus = (&b_nat).pow(k as u64);
+        n % modulus
+    } else {
+        n
+    };
+    let raw_desc: Vec<Natural> = reduced.to_digits_desc(&b_nat);
+    let take_n = raw_desc.len().min(k);
+    let pad_zeros = k - take_n;
+    let mut out = Vec::with_capacity(k);
+    out.resize(pad_zeros, 0i64);
+    for d_nat in &raw_desc[raw_desc.len() - take_n..] {
+        let di = i64::try_from(d_nat).map_err(|_| EvalError::IntegerOverflow)?;
+        out.push(di);
+    }
+    Ok(out)
+}
+
+/// Computes `real_digits(x, len_opt, base, at_opt)` -> `(digits: Vec<i64>, exp: ExactOwned)` (`SPEC.md` §4.4).
+pub fn real_digits(
+    x: NumRef<'_>,
+    len_opt: Option<usize>,
+    base: u64,
+    at_opt: Option<i64>,
+) -> Result<(Vec<i64>, ExactOwned), EvalError> {
+    if base < 2 || i64::try_from(base).is_err() {
+        return Err(EvalError::DomainError(
+            "`real_digits` `base` must be an integer >= 2",
+        ));
+    }
+    if let Some(l) = len_opt {
+        if l > MAX_DIGIT_LEN {
+            return Err(EvalError::DomainError(
+                "`real_digits` `len` exceeds maximum limit (10,000,000)",
+            ));
+        }
+    }
+
+    match x {
+        // --- Exact Numbers (`Int`, `BigInt`, `Rational`) ---
+        NumRef::Int(_) | NumRef::BigInt(_) | NumRef::Rat(_) => {
+            let r_signed = exact_to_rational(x);
+            if r_signed == 0u32 {
+                let out_exp = at_opt
+                    .map(|p| ExactOwned::from_integer(Integer::from(p) + Integer::ONE))
+                    .unwrap_or(ExactOwned::Int(0));
+                let digits = match len_opt {
+                    Some(k) => vec![0i64; k],
+                    None => Vec::new(),
+                };
+                return Ok((digits, out_exp));
+            }
+
+            let r = r_signed.abs();
+            let exp = rational_base_exponent(&r, base)?;
+            let start_place = at_opt.unwrap_or(exp - 1);
+
+            let k = match len_opt {
+                Some(l) => l,
+                None => {
+                    let Some(m) = terminating_places_in_base(r.denominator_ref(), base) else {
+                        return Err(EvalError::DomainError(
+                            "non-terminating rational in `real_digits` requires an explicit `len` argument",
+                        ));
+                    };
+                    let min_place = -(m as i64);
+                    if start_place < min_place {
+                        0
+                    } else {
+                        usize::try_from(start_place - min_place + 1)
+                            .map_err(|_| EvalError::IntegerOverflow)?
+                    }
+                }
+            };
+
+            let out_exp = ExactOwned::from_integer(Integer::from(start_place) + Integer::ONE);
+            if k == 0 {
+                return Ok((Vec::new(), out_exp));
+            }
+
+            let last_place = (start_place as i128) - (k as i128) + 1;
+            let b_nat = Natural::from(base);
+            let scale_exp = last_place.unsigned_abs();
+            if scale_exp > (MAX_EXACT_POW_BITS as u128)
+                || (scale_exp as u64).saturating_mul(b_nat.significant_bits()) > MAX_EXACT_POW_BITS
+            {
+                return Err(EvalError::IntegerOverflow);
+            }
+            let b_pow = (&b_nat).pow(scale_exp as u64);
+            let scaled_floor: Natural = if last_place <= 0 {
+                (r.numerator_ref() * b_pow) / r.denominator_ref()
+            } else {
+                r.numerator_ref() / (r.denominator_ref() * b_pow)
+            };
+
+            let digits = lowest_k_digits_in_base(scaled_floor, base, k)?;
+            Ok((digits, out_exp))
+        }
+
+        // --- Inexact Floats (`Float(f64)` at p=53 & `BigFloat(p)`) ---
+        NumRef::Float(_) | NumRef::BigFloat(_) => {
+            let (fl_abs, prec_bits) = match x {
+                NumRef::Float(f) => {
+                    if !f.is_finite() {
+                        return Err(EvalError::DomainError(
+                            "`real_digits` requires a finite number",
+                        ));
+                    }
+                    (BigFloatVal::from_f64(f.abs(), 53).val.0, 53u64)
+                }
+                NumRef::BigFloat(bf) => {
+                    if !bf.is_finite() {
+                        return Err(EvalError::DomainError(
+                            "`real_digits` requires a finite number",
+                        ));
+                    }
+                    (bf.inner().abs(), bf.prec())
+                }
+                _ => unreachable!(),
+            };
+
+            let d_sig = significant_digits_in_base(prec_bits, base);
+
+            if fl_abs == 0u32 {
+                let out_exp = at_opt
+                    .map(|p| ExactOwned::from_integer(Integer::from(p) + Integer::ONE))
+                    .unwrap_or(ExactOwned::Int(0));
+                match len_opt {
+                    None => return Ok((Vec::new(), out_exp)),
+                    Some(k) => {
+                        if (k as u64) > d_sig {
+                            return Err(EvalError::DomainError(
+                                "requested digits in `real_digits` exceed floating-point precision; increase `bits` or `digits`",
+                            ));
+                        }
+                        return Ok((vec![0i64; k], out_exp));
+                    }
+                }
+            }
+
+            if d_sig == 0 {
+                if len_opt == Some(0) {
+                    let out_exp = at_opt
+                        .map(|p| ExactOwned::from_integer(Integer::from(p) + Integer::ONE))
+                        .unwrap_or(ExactOwned::Int(0));
+                    return Ok((Vec::new(), out_exp));
+                }
+                return Err(EvalError::DomainError(
+                    "floating-point precision is too small to represent 1 digit in the requested base",
+                ));
+            }
+
+            // Convert `fl_abs > 0` to its rounded `d_sig`-digit base-`base` significand `(sig_int, exp)`:
+            let exp2 = i64::from(fl_abs.get_exponent().unwrap_or(0));
+            let b_nat = Natural::from(base);
+            let b_pow_d = (&b_nat).pow(d_sig);
+
+            let (sig_int, exp): (Natural, i64) = if exp2.unsigned_abs() <= EXACT_SCI_EXP_LIMIT {
+                let r = Rational::try_from(&fl_abs)
+                    .map_err(|_| EvalError::DomainError("invalid float"))?;
+                let exp0 = rational_base_exponent(&r, base)?;
+                let shift = (d_sig as i64) - exp0;
+                let shift_abs = shift.unsigned_abs();
+                if shift_abs.saturating_mul(b_nat.significant_bits()) > MAX_EXACT_POW_BITS {
+                    return Err(EvalError::IntegerOverflow);
+                }
+                let scale = (&b_nat).pow(shift_abs);
+                let scaled_rat = if shift >= 0 {
+                    r * Rational::from_naturals(scale, Natural::ONE)
+                } else {
+                    r / Rational::from_naturals(scale, Natural::ONE)
+                };
+                let (rounded_int, _) = Integer::rounding_from(&scaled_rat, RoundingMode::Nearest);
+                let mut sig_nat = rounded_int.unsigned_abs();
+                let mut adj_exp = exp0;
+                if sig_nat >= b_pow_d {
+                    sig_nat /= &b_nat;
+                    adj_exp += 1;
+                }
+                (sig_nat, adj_exp)
+            } else {
+                let work_prec = prec_bits + 128;
+                let mut wf = fl_abs.clone();
+                wf.set_prec(work_prec);
+                let (ln_x, _) = wf.clone().ln_prec(128);
+                let (b_fl, _) = Float::from_unsigned_prec(base, work_prec);
+                let (ln_b, _) = b_fl.clone().ln_prec(128);
+                let (est_fl, _) = ln_x.div_prec(ln_b, 128);
+                let (est_int, _) = Integer::rounding_from(&est_fl, RoundingMode::Floor);
+                let mut exp0 = i64::try_from(&est_int).map_err(|_| EvalError::IntegerOverflow)? + 1;
+
+                let shift = (d_sig as i64) - exp0;
+                let (shift_fl, _) = Float::from_signed_prec(shift, 64);
+                let (scale_fl, _) = b_fl.pow_prec(shift_fl, work_prec);
+                let (mut scaled_fl, _) = wf.mul_prec(scale_fl, work_prec);
+                let b_pow_d_minus_1 = (&b_nat).pow(d_sig - 1);
+                while scaled_fl < b_pow_d_minus_1 {
+                    scaled_fl = scaled_fl.mul_prec(Float::from(base), work_prec).0;
+                    exp0 -= 1;
+                }
+                while scaled_fl >= b_pow_d {
+                    scaled_fl = scaled_fl.div_prec(Float::from(base), work_prec).0;
+                    exp0 += 1;
+                }
+                let (rounded_int, _) = Integer::rounding_from(&scaled_fl, RoundingMode::Nearest);
+                let mut sig_nat = rounded_int.unsigned_abs();
+                if sig_nat >= b_pow_d {
+                    sig_nat /= &b_nat;
+                    exp0 += 1;
+                }
+                (sig_nat, exp0)
+            };
+
+            let min_place = (exp as i128) - (d_sig as i128);
+            let start_place = at_opt.unwrap_or(exp - 1);
+            let k = match len_opt {
+                Some(l) => l,
+                None => match at_opt {
+                    None => d_sig as usize,
+                    Some(a) => {
+                        if (a as i128) < min_place {
+                            return Err(EvalError::DomainError(
+                                "requested `at` place in `real_digits` is below floating-point precision",
+                            ));
+                        }
+                        usize::try_from((a as i128) - min_place + 1)
+                            .map_err(|_| EvalError::IntegerOverflow)?
+                    }
+                },
+            };
+
+            let out_exp = ExactOwned::from_integer(Integer::from(start_place) + Integer::ONE);
+            if k == 0 {
+                return Ok((Vec::new(), out_exp));
+            }
+
+            let last_place = (start_place as i128) - (k as i128) + 1;
+            if last_place < min_place {
+                return Err(EvalError::DomainError(
+                    "requested digits in `real_digits` exceed floating-point precision; increase `bits` or `digits`",
+                ));
+            }
+
+            let sig_digits = lowest_k_digits_in_base(sig_int, base, d_sig as usize)?;
+            let mut out = Vec::with_capacity(k);
+            for i in 0..k {
+                let pl = (start_place as i128) - (i as i128);
+                if pl >= (exp as i128) {
+                    out.push(0);
+                } else {
+                    let idx = ((exp as i128) - 1 - pl) as usize;
+                    out.push(sig_digits[idx]);
+                }
+            }
+            Ok((out, out_exp))
+        }
+    }
+}
+
+/// Reconstructs an exact integer or rational from `digits` (`0..base-1`) and optional `exp` (`from_digits`).
+pub fn from_digits(
+    digits: &[u64],
+    base: u64,
+    exp_opt: Option<NumRef<'_>>,
+) -> Result<ExactOwned, EvalError> {
+    if base < 2 {
+        return Err(EvalError::DomainError(
+            "`from_digits` `base` must be an integer >= 2",
+        ));
+    }
+    for &d in digits {
+        if d >= base {
+            return Err(EvalError::DomainError(
+                "`from_digits` digit must be in `0..base`",
+            ));
+        }
+    }
+    let b_nat = Natural::from(base);
+    let nat_digits: Vec<Natural> = digits.iter().map(|&d| Natural::from(d)).collect();
+    let mantissa = Natural::from_digits_desc(&b_nat, nat_digits.into_iter())
+        .ok_or(EvalError::DomainError("invalid digit in `from_digits`"))?;
+
+    let Some(exp_ref) = exp_opt else {
+        return Ok(ExactOwned::from_integer(Integer::from(mantissa)));
+    };
+
+    let exp_int = exact_to_integer_opt(exp_ref).ok_or(EvalError::TypeError(
+        "`from_digits` exponent must be an exact integer",
+    ))?;
+    if mantissa == 0u32 {
+        return Ok(ExactOwned::Int(0));
+    }
+
+    let shift_int = exp_int - Integer::from(digits.len());
+    let shift_abs = u64::try_from(shift_int.unsigned_abs_ref()).map_err(|_| EvalError::IntegerOverflow)?;
+    if shift_abs.saturating_mul(b_nat.significant_bits()) > MAX_EXACT_POW_BITS {
+        return Err(EvalError::IntegerOverflow);
+    }
+    let scale = (&b_nat).pow(shift_abs);
+    if shift_int >= 0u32 {
+        Ok(ExactOwned::from_integer(Integer::from(mantissa * scale)))
+    } else {
+        Ok(ExactOwned::from_rational(Rational::from_naturals(
+            mantissa, scale,
+        )))
+    }
 }
 
 #[cfg(test)]

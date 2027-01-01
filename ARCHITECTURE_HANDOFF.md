@@ -183,7 +183,7 @@ Implemented in `src/rewrite.rs`:
      * Isolate all `malachite` (`Integer`, `Rational`, `Float`) operations inside private `src/bignum.rs`; intern `BigInt(BigIntId)`, `Rational(RatId)`, and `BigFloat(BigFloatId)` in `DagArena`, shrinking `Value` from `40 B` $\rightarrow$ `16 B` (`Copy`) with strict canonical demotion to `Int(i64)`.
      * Support arbitrary-length integer literals and preserve raw decimal strings on float tokens ($\le 17$ sig digits $\rightarrow$ `Float(f64)` at $p=53$; $> 17$ sig digits $\rightarrow$ `BigFloat` at $p = \lceil d \log_2 10 \rceil$).
      * Implement **Model A** per-value precision propagation ($p_{\text{out}} = \min(p_1, p_2)$ across `Float(f64)` at $p=53$ and `BigFloat(p)` without error; exact operands preserve $p$), `bf(val, bits: ... | digits: ...)`, dedicated symbolic-DAG evaluator `eval_bf(expr, bits: ... | digits: ...)` (with `p + 32` internal guard bits), and `prec_bits(x)`.
-     * Expand elementary heads across Symbolic `Expr` + `f64` + `BigFloat`: `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`, `exp`, `ln`, `sqrt`, `cbrt`, `abs`, `agm`, and `pi`.
+     * Expand elementary, rounding/modular, and digit intrinsics across Symbolic `Expr` + `f64` + `BigFloat`: `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`, `exp`, `ln`, `sqrt`, `cbrt`, `abs`, `agm`, `pi`, `floor`, `ceil`, `trunc`, `round`, `mod`, `rem`, `real_digits`, and `from_digits`.
 
 ---
 

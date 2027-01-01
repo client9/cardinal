@@ -199,6 +199,18 @@ No generator uses non-standard evaluation; all iteration variables are bound via
   * Unary heads: `abs`, `sqrt`, `cbrt`, `exp`, `ln`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`.
   * Binary heads: `atan2(y, x)`, `agm(x, y)`, plus `+`, `-`, `*`, `/`, `^`, and constant `pi`.
   * All elementary heads evaluate concretely on `Float(f64)` and `BigFloat(p)` (raising `EvalError::DomainError` on invalid real domains such as `ln(-1)` or `asin(2)`), fold exact trivial identities, and lift symbolic/irrational exact inputs into canonical `Expr` nodes.
+* **Integer-Part Rounding & Modular Arithmetic Heads:**
+  * Unary rounding heads: `floor(x)` ($\lfloor x \rfloor$), `ceil(x)` ($\lceil x \rceil$), `trunc(x)` (toward $0$), `round(x)` (round-half-to-even). Evaluate to exact integers (`Int` or `BigInt`) on all finite concrete numbers (`Int`, `BigInt`, `Rational`, `Float`, `BigFloat`), fold to `x` when `x` is a `Sym` declared `: Integer`, raise `DomainError` on `NaN`/`±inf`, and lift symbolically to canonical `Expr` nodes otherwise.
+  * Binary modular heads:
+    * `mod(x, y)` $= x - y \cdot \lfloor x / y \rfloor$ (floored remainder, sign of $y$; e.g. `mod(-7, 3) -> 2`, `mod(-3.7, 1) -> 0.3`, `mod(x, 1)` = unsigned fractional part for $x \ge 0$).
+    * `rem(x, y)` $= x - y \cdot \text{trunc}(x / y)$ (truncated remainder, sign of $x$; e.g. `rem(-7, 3) -> -1`, `rem(-3.7, 1) -> -0.7`, so `x == trunc(x) + rem(x, 1)`).
+    * Both raise `DivisionByZero` when $y = 0$ or $0.0$, preserve exactness on exact inputs, preserve $\min(p_x, p_y)$ precision on floats (computed via exact dyadic remainders to prevent catastrophic quotient loss), and lift symbolically on symbolic inputs.
+* **Base Conversion & Digit Extraction (`real_digits` & `from_digits`):**
+  * `real_digits(x, len?, base: 10, at: ...)`: extracts base-$b$ ($b \ge 2$) digits of $|x|$ into `[digits, exp]`, where `digits` is always a flat `DenseInt` list (`0..base-1`) and $|x| \approx \sum_{i=1}^{k} d_i \, b^{\text{exp}-i}$.
+    * `at: p` anchors the first returned digit at place $b^p$ (`exp = p + 1`); e.g. `real_digits(v, N, at: -1)[1]` extracts the first $N$ fractional digits after the radix point (preserving leading zeros).
+    * Non-terminating `Rational`s require explicit `len` (never returning nested cyclic sublists).
+    * For a non-zero float of bit-precision $p$ ($D = \lfloor p \cdot \log_b(2) \rfloor$ significant base-$b$ digits, leading place $b^{\text{exp}-1}$), `real_digits` rounds $|x|$ once to its $D$-digit base-$b$ significand and requires `last_place = start_place - len + 1 >= exp - D` (raising `DomainError` rather than fabricating `Indeterminate` or binary noise when precision is insufficient).
+  * `from_digits(spec, base: 10)`: reconstructs an exact `Int`/`BigInt` from a flat digit list `[d_1, ..., d_k]` ($\sum_{i=1}^k d_i b^{k-i}$) or an exact `Int`/`BigInt`/`Rational` from a `[digits, exp]` pair ($\sum_{i=1}^k d_i b^{\text{exp}-i}$).
 * **Strict `0` vs. `0.0` Separation:** Exact `0` annihilates (`0 * x -> 0`, `x + 0 -> x`). Both `Float(0.0)` and `BigFloat(0.0, prec=p)` canonicalize `-0.0` to `+0.0` (and NaNs to a canonical quiet NaN per tier) and **never** annihilate symbols (`0.0 * x -> Mul(0.0, x)`). `chop(expr, tol: 1e-12)` replaces both `Float` and `BigFloat` values satisfying `|v| < tol` with exact `Int(0)` across expressions, lists, and packed tensors.
 * **Division by Zero:** Division by literal `0` or inexact `0.0` (and `0 ^ 0`) raises `EvalError::DivisionByZero` / `EvalError::DomainError`.
 

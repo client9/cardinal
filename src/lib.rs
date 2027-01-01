@@ -143,6 +143,12 @@ impl HeadId {
     pub const ATANH: Self = Self(31);
     pub const CBRT: Self = Self(32);
     pub const AGM: Self = Self(33);
+    pub const FLOOR: Self = Self(34);
+    pub const CEIL: Self = Self(35);
+    pub const TRUNC: Self = Self(36);
+    pub const ROUND: Self = Self(37);
+    pub const MOD: Self = Self(38);
+    pub const REM: Self = Self(39);
 
     pub const FIRST_USER_HEAD: u16 = 64;
 
@@ -698,6 +704,12 @@ impl DagArena {
         head_names.insert(HeadId::ATANH, "atanh".into());
         head_names.insert(HeadId::CBRT, "cbrt".into());
         head_names.insert(HeadId::AGM, "agm".into());
+        head_names.insert(HeadId::FLOOR, "floor".into());
+        head_names.insert(HeadId::CEIL, "ceil".into());
+        head_names.insert(HeadId::TRUNC, "trunc".into());
+        head_names.insert(HeadId::ROUND, "round".into());
+        head_names.insert(HeadId::MOD, "mod".into());
+        head_names.insert(HeadId::REM, "rem".into());
 
         Self {
             nodes: Vec::new(),
@@ -2222,9 +2234,13 @@ impl DagArena {
                 | HeadId::ASINH
                 | HeadId::CBRT
                 | HeadId::EXP
-                | HeadId::ABS => self.is_known_real(self.args_of(id)[0]),
+                | HeadId::ABS
+                | HeadId::FLOOR
+                | HeadId::CEIL
+                | HeadId::TRUNC
+                | HeadId::ROUND => self.is_known_real(self.args_of(id)[0]),
                 HeadId::LN => self.is_known_positive(self.args_of(id)[0]),
-                HeadId::ATAN2 => {
+                HeadId::ATAN2 | HeadId::MOD | HeadId::REM => {
                     let args = self.args_of(id);
                     self.is_known_real(args[0]) && self.is_known_real(args[1])
                 }
@@ -2872,6 +2888,221 @@ impl DagArena {
         self.intern_raw(HeadId::AGM, vec![a, b]).map(Value::Expr)
     }
 
+    /// True if `v` is statically known to be an integer (`Int`, `BigInt`, `sym k: Integer`, `floor(r)`, etc.).
+    pub fn is_known_integer(&self, v: Value) -> bool {
+        match v {
+            Value::Int(_) | Value::BigInt(_) => true,
+            Value::Sym(sid) => self.sym_meta(sid).domain == Domain::Integer,
+            Value::Expr(id) => match self.node(id).head {
+                HeadId::FLOOR | HeadId::CEIL | HeadId::TRUNC | HeadId::ROUND => {
+                    self.is_known_real(self.args_of(id)[0])
+                }
+                HeadId::ADD | HeadId::MUL => {
+                    self.args_of(id).iter().all(|&a| self.is_known_integer(a))
+                }
+                HeadId::POW => {
+                    let args = self.args_of(id);
+                    self.is_known_integer(args[0])
+                        && args[1].is_exact_integer()
+                        && self.numeric_cmp(args[1], Value::Int(0)) != Some(Ordering::Less)
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn eval_int_round(
+        &mut self,
+        head: HeadId,
+        op: bignum::IntRoundOp,
+        x: Value,
+    ) -> Result<Value, EvalError> {
+        if let Some(nr) = self.num_ref(x) {
+            let ex = bignum::round_to_exact_int(op, nr)?;
+            return Ok(self.intern_exact(ex));
+        }
+        if matches!(x, Value::Sym(_) | Value::Expr(_)) {
+            if self.is_known_integer(x) {
+                return Ok(x);
+            }
+            return self.intern_raw(head, vec![x]).map(Value::Expr);
+        }
+        Err(EvalError::TypeError(
+            "rounding function expects a numeric or symbolic expression",
+        ))
+    }
+
+    pub fn floor(&mut self, x: Value) -> Result<Value, EvalError> {
+        self.eval_int_round(HeadId::FLOOR, bignum::IntRoundOp::Floor, x)
+    }
+
+    pub fn ceil(&mut self, x: Value) -> Result<Value, EvalError> {
+        self.eval_int_round(HeadId::CEIL, bignum::IntRoundOp::Ceil, x)
+    }
+
+    pub fn trunc(&mut self, x: Value) -> Result<Value, EvalError> {
+        self.eval_int_round(HeadId::TRUNC, bignum::IntRoundOp::Trunc, x)
+    }
+
+    pub fn round(&mut self, x: Value) -> Result<Value, EvalError> {
+        self.eval_int_round(HeadId::ROUND, bignum::IntRoundOp::RoundNearestEven, x)
+    }
+
+    fn eval_mod_rem(
+        &mut self,
+        head: HeadId,
+        kind: bignum::ModRemKind,
+        x: Value,
+        y: Value,
+    ) -> Result<Value, EvalError> {
+        if y.is_exact_zero() || self.is_inexact_zero(y) {
+            return Err(EvalError::DivisionByZero);
+        }
+        if self.is_nonfinite_inexact(x) || self.is_nonfinite_inexact(y) {
+            return Err(EvalError::DomainError(
+                "`mod` / `rem` requires finite numeric or symbolic arguments",
+            ));
+        }
+        if x.is_number() && y.is_number() {
+            if x.is_exact_number() && y.is_exact_number() {
+                let ex = bignum::mod_rem_exact(
+                    kind,
+                    self.num_ref(x).unwrap(),
+                    self.num_ref(y).unwrap(),
+                )?;
+                return Ok(self.intern_exact(ex));
+            }
+            if matches!(x, Value::BigFloat(_)) || matches!(y, Value::BigFloat(_)) {
+                let ix = bignum::mod_rem_inexact_bf(
+                    kind,
+                    self.num_ref(x).unwrap(),
+                    self.num_ref(y).unwrap(),
+                )?;
+                return Ok(self.intern_inexact(ix));
+            }
+            let fx = self.as_f64_lossy(x).unwrap();
+            let fy = self.as_f64_lossy(y).unwrap();
+            return bignum::mod_rem_f64(kind, fx, fy).map(Value::float);
+        }
+        let valid = |v: Value| v.is_number() || matches!(v, Value::Sym(_) | Value::Expr(_));
+        if !valid(x) || !valid(y) {
+            return Err(EvalError::TypeError(
+                "`mod` / `rem` expects numeric or symbolic expressions",
+            ));
+        }
+        if x.is_exact_zero() && (y.is_exact_number() || self.is_known_positive(y)) {
+            return Ok(Value::Int(0));
+        }
+        if y.is_exact_one() && self.is_known_integer(x) {
+            return Ok(Value::Int(0));
+        }
+        self.intern_raw(head, vec![x, y]).map(Value::Expr)
+    }
+
+    /// Floored modulo `mod(x, y) = x - y * floor(x / y)` (`SPEC.md` §4.4).
+    pub fn mod_op(&mut self, x: Value, y: Value) -> Result<Value, EvalError> {
+        self.eval_mod_rem(HeadId::MOD, bignum::ModRemKind::Mod, x, y)
+    }
+
+    /// Truncated remainder `rem(x, y) = x - y * trunc(x / y)` (`SPEC.md` §4.4).
+    pub fn rem_op(&mut self, x: Value, y: Value) -> Result<Value, EvalError> {
+        self.eval_mod_rem(HeadId::REM, bignum::ModRemKind::Rem, x, y)
+    }
+
+    /// Extracts base-`base` digits of `|x|` into `[digits_list, exp]` (`SPEC.md` §4.4).
+    pub fn real_digits(
+        &mut self,
+        x: Value,
+        len_opt: Option<usize>,
+        base: u64,
+        at_opt: Option<i64>,
+    ) -> Result<Value, EvalError> {
+        let Some(nr) = self.num_ref(x) else {
+            return Err(EvalError::TypeError(
+                "`real_digits` expects a concrete number; evaluate symbolic expressions with `eval_bf` or `eval_f64` first",
+            ));
+        };
+        let (digits_vec, exp_exact) = bignum::real_digits(nr, len_opt, base, at_opt)?;
+        let digits_list = if digits_vec.is_empty() {
+            self.make_list(Vec::new())
+        } else {
+            self.alloc_dense_int(SliceBuf::new(digits_vec))
+        };
+        let exp_val = self.intern_exact(exp_exact);
+        Ok(self.make_list(vec![digits_list, exp_val]))
+    }
+
+    /// Reconstructs an exact `Int` / `BigInt` / `Rational` from `[d_1, ..., d_k]` or `[[d_1, ..., d_k], exp]`.
+    pub fn from_digits(&mut self, spec: Value, base: u64) -> Result<Value, EvalError> {
+        let Value::List(lid) = spec else {
+            return Err(EvalError::TypeError(
+                "`from_digits` expects a digit `List` or `[digits, exp]` pair",
+            ));
+        };
+        let top_len = self.list_buffer(lid).len();
+        let (digits_lid, exp_val_opt) = if top_len == 2 {
+            let first = self.list_elem_0based(lid, 0);
+            if let Value::List(dlid) = first {
+                let second = self.list_elem_0based(lid, 1);
+                (dlid, Some(second))
+            } else {
+                (lid, None)
+            }
+        } else {
+            (lid, None)
+        };
+
+        let raw_items = self.list_children_values(digits_lid);
+        let mut digits_u64 = Vec::with_capacity(raw_items.len());
+        for dv in raw_items {
+            match dv {
+                Value::Int(i) => {
+                    if i < 0 {
+                        return Err(EvalError::DomainError(
+                            "`from_digits` digits must be non-negative integers in `0..base`",
+                        ));
+                    }
+                    digits_u64.push(i as u64);
+                }
+                Value::BigInt(bid) => {
+                    if self.bigint_val(bid).is_negative() {
+                        return Err(EvalError::DomainError(
+                            "`from_digits` digits must be non-negative integers in `0..base`",
+                        ));
+                    }
+                    // Exceeds i64::MAX >= base limit unless base > i64::MAX:
+                    let u = self
+                        .bigint_val(bid)
+                        .try_to_usize()
+                        .and_then(|v| u64::try_from(v).ok())
+                        .ok_or(EvalError::DomainError(
+                            "`from_digits` digit must be in `0..base`",
+                        ))?;
+                    digits_u64.push(u);
+                }
+                _ => {
+                    return Err(EvalError::TypeError(
+                        "`from_digits` digit list must contain only exact integers",
+                    ));
+                }
+            }
+        }
+
+        let ex = match exp_val_opt {
+            Some(ev) => {
+                if !ev.is_exact_integer() {
+                    return Err(EvalError::TypeError(
+                        "`from_digits` exponent in `[digits, exp]` must be an exact integer",
+                    ));
+                }
+                bignum::from_digits(&digits_u64, base, self.num_ref(ev))?
+            }
+            None => bignum::from_digits(&digits_u64, base, None)?,
+        };
+        Ok(self.intern_exact(ex))
+    }
+
     /// Canonical `piecewise` constructor (`SPEC.md` §6):
     /// Drops `false` branches, short-circuits immediately if the leading remaining guard is `true`,
     /// truncates unreachable branches after `true`, and lifts remaining symbolic guards to `HeadId::PIECEWISE`.
@@ -3382,6 +3613,30 @@ impl DagArena {
             HeadId::AGM => {
                 let (x, y) = Self::pop_2("agm", args)?;
                 self.agm(x, y)
+            }
+            HeadId::FLOOR => {
+                let x = Self::pop_1("floor", args)?;
+                self.floor(x)
+            }
+            HeadId::CEIL => {
+                let x = Self::pop_1("ceil", args)?;
+                self.ceil(x)
+            }
+            HeadId::TRUNC => {
+                let x = Self::pop_1("trunc", args)?;
+                self.trunc(x)
+            }
+            HeadId::ROUND => {
+                let x = Self::pop_1("round", args)?;
+                self.round(x)
+            }
+            HeadId::MOD => {
+                let (x, y) = Self::pop_2("mod", args)?;
+                self.mod_op(x, y)
+            }
+            HeadId::REM => {
+                let (x, y) = Self::pop_2("rem", args)?;
+                self.rem_op(x, y)
             }
             HeadId::INDEX => {
                 if args.len() < 2 {

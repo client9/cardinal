@@ -124,6 +124,14 @@ impl BuiltinId {
     pub const BF: Self = Self(123);
     pub const EVAL_BF: Self = Self(124);
     pub const PREC_BITS: Self = Self(125);
+    pub const FLOOR: Self = Self(126);
+    pub const CEIL: Self = Self(127);
+    pub const TRUNC: Self = Self(128);
+    pub const ROUND: Self = Self(129);
+    pub const MOD: Self = Self(130);
+    pub const REM: Self = Self(131);
+    pub const REAL_DIGITS: Self = Self(132);
+    pub const FROM_DIGITS: Self = Self(133);
 
     /// All standard library builtins registered in Cardinal's default lexical prelude.
     pub const ALL: &'static [Self] = &[
@@ -219,6 +227,14 @@ impl BuiltinId {
         Self::BF,
         Self::EVAL_BF,
         Self::PREC_BITS,
+        Self::FLOOR,
+        Self::CEIL,
+        Self::TRUNC,
+        Self::ROUND,
+        Self::MOD,
+        Self::REM,
+        Self::REAL_DIGITS,
+        Self::FROM_DIGITS,
     ];
 
     /// Canonical surface identifier of this builtin.
@@ -316,6 +332,14 @@ impl BuiltinId {
             Self::BF => "bf",
             Self::EVAL_BF => "eval_bf",
             Self::PREC_BITS => "prec_bits",
+            Self::FLOOR => "floor",
+            Self::CEIL => "ceil",
+            Self::TRUNC => "trunc",
+            Self::ROUND => "round",
+            Self::MOD => "mod",
+            Self::REM => "rem",
+            Self::REAL_DIGITS => "real_digits",
+            Self::FROM_DIGITS => "from_digits",
             _ => "<builtin>",
         }
     }
@@ -415,6 +439,14 @@ impl BuiltinId {
             "bf" => Some(Self::BF),
             "eval_bf" => Some(Self::EVAL_BF),
             "prec_bits" => Some(Self::PREC_BITS),
+            "floor" => Some(Self::FLOOR),
+            "ceil" => Some(Self::CEIL),
+            "trunc" => Some(Self::TRUNC),
+            "round" => Some(Self::ROUND),
+            "mod" => Some(Self::MOD),
+            "rem" => Some(Self::REM),
+            "real_digits" => Some(Self::REAL_DIGITS),
+            "from_digits" => Some(Self::FROM_DIGITS),
             _ => None,
         }
     }
@@ -448,6 +480,12 @@ impl BuiltinId {
             Self::LN => Some(HeadId::LN),
             Self::CBRT => Some(HeadId::CBRT),
             Self::AGM => Some(HeadId::AGM),
+            Self::FLOOR => Some(HeadId::FLOOR),
+            Self::CEIL => Some(HeadId::CEIL),
+            Self::TRUNC => Some(HeadId::TRUNC),
+            Self::ROUND => Some(HeadId::ROUND),
+            Self::MOD => Some(HeadId::MOD),
+            Self::REM => Some(HeadId::REM),
             Self::ABS => Some(HeadId::ABS),
             Self::RANGE => Some(HeadId::RANGE),
             Self::PIECEWISE => Some(HeadId::PIECEWISE),
@@ -484,6 +522,12 @@ impl BuiltinId {
             HeadId::LN => Some(Self::LN),
             HeadId::CBRT => Some(Self::CBRT),
             HeadId::AGM => Some(Self::AGM),
+            HeadId::FLOOR => Some(Self::FLOOR),
+            HeadId::CEIL => Some(Self::CEIL),
+            HeadId::TRUNC => Some(Self::TRUNC),
+            HeadId::ROUND => Some(Self::ROUND),
+            HeadId::MOD => Some(Self::MOD),
+            HeadId::REM => Some(Self::REM),
             HeadId::ABS => Some(Self::ABS),
             HeadId::RANGE => Some(Self::RANGE),
             HeadId::PIECEWISE => Some(Self::PIECEWISE),
@@ -949,6 +993,100 @@ pub(crate) fn call_builtin_impl(
             reject_all_kwargs(arena, kw_args)?;
             check_pos_arity(fname, pos_args, 2, Some(2))?;
             arena.agm(pos_args[0], pos_args[1])
+        }
+        BuiltinId::FLOOR => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            arena.floor(pos_args[0])
+        }
+        BuiltinId::CEIL => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            arena.ceil(pos_args[0])
+        }
+        BuiltinId::TRUNC => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            arena.trunc(pos_args[0])
+        }
+        BuiltinId::ROUND => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            arena.round(pos_args[0])
+        }
+        BuiltinId::MOD => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 2, Some(2))?;
+            arena.mod_op(pos_args[0], pos_args[1])
+        }
+        BuiltinId::REM => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 2, Some(2))?;
+            arena.rem_op(pos_args[0], pos_args[1])
+        }
+        BuiltinId::REAL_DIGITS => {
+            check_pos_arity(fname, pos_args, 1, Some(2))?;
+            let mut len_opt: Option<usize> = if pos_args.len() == 2 {
+                Some(expect_nonneg_usize(
+                    pos_args[1],
+                    "`real_digits` `len` must be a non-negative integer",
+                )?)
+            } else {
+                None
+            };
+            let mut base: u64 = 10;
+            let mut at_opt: Option<i64> = None;
+
+            for &(k, v) in kw_args {
+                match arena.resolve_key(k) {
+                    "len" => {
+                        if pos_args.len() == 2 {
+                            return Err(EvalError::ArityMismatch {
+                                callable: fname.to_string(),
+                                expected_min: 1,
+                                expected_max: Some(1),
+                                found: 2,
+                            });
+                        }
+                        len_opt = Some(expect_nonneg_usize(
+                            v,
+                            "`real_digits` `len` must be a non-negative integer",
+                        )?);
+                    }
+                    "base" => {
+                        base = expect_pos_u64(
+                            arena,
+                            v,
+                            "`real_digits` `base` must be an integer >= 2",
+                        )?;
+                    }
+                    "at" => match v {
+                        Value::Int(i) => at_opt = Some(i),
+                        Value::BigInt(_) => return Err(EvalError::IntegerOverflow),
+                        _ => {
+                            return Err(EvalError::TypeError(
+                                "`real_digits` `at` place must be an exact integer",
+                            ))
+                        }
+                    },
+                    other => {
+                        return Err(EvalError::UnknownKeywordArg {
+                            key: other.to_string(),
+                        });
+                    }
+                }
+            }
+            arena.real_digits(pos_args[0], len_opt, base, at_opt)
+        }
+        BuiltinId::FROM_DIGITS => {
+            let base_val = extract_single_opt_arg(arena, fname, pos_args, kw_args, 1, "base")?;
+            let base = match base_val {
+                Some(v) => {
+                    expect_pos_u64(arena, v, "`from_digits` `base` must be an integer >= 2")?
+                }
+                None => 10,
+            };
+            arena.from_digits(pos_args[0], base)
         }
         BuiltinId::CHOP => {
             let tol_val = extract_single_opt_arg(arena, fname, pos_args, kw_args, 1, "tol")?;
