@@ -362,7 +362,7 @@ impl CompiledGuard {
             }
             Self::IsNumber(s) => Ok(slots[*s as usize].unwrap().is_number()),
             Self::IsExactInt(s) => Ok(slots[*s as usize].unwrap().is_exact_integer()),
-            Self::IsFloat(s) => Ok(matches!(slots[*s as usize].unwrap(), Value::Float(_))),
+            Self::IsFloat(s) => Ok(slots[*s as usize].unwrap().is_inexact_float()),
             Self::IsRational(s) => Ok(slots[*s as usize].unwrap().is_exact_number()),
             Self::IsSym(s) => Ok(matches!(slots[*s as usize].unwrap(), Value::Sym(_))),
             Self::IsPositive(s) => Ok(arena.is_known_positive(slots[*s as usize].unwrap())),
@@ -1748,7 +1748,13 @@ fn additive_base_view(arena: &DagArena, term: Value) -> AdditiveBaseView<'_> {
 fn cmp_mul_slice_vs_value(arena: &DagArena, slice: &[Value], other: Value) -> Ordering {
     // `MulSlice` represents `Expr(Mul(slice[0..]))` with `slice.len() >= 2` and `0` kwargs (rank 4).
     match other {
-        Value::Int(_) | Value::Rational(_) | Value::Float(_) | Value::Bool(_) | Value::Str(_)
+        Value::Int(_)
+        | Value::BigInt(_)
+        | Value::Rational(_)
+        | Value::Float(_)
+        | Value::BigFloat(_)
+        | Value::Bool(_)
+        | Value::Str(_)
         | Value::Sym(_) => Ordering::Greater,
         Value::List(_) | Value::Rule(_) | Value::Builtin(_) => Ordering::Less,
         Value::Expr(oid) => {

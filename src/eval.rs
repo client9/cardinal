@@ -26,7 +26,7 @@ use crate::resolve::{
     ResolvedRule, ResolvedRuleId, ResolvedRuleLhs, ResolvedStmt, VarRef,
 };
 use crate::tensor::IndexArg;
-use crate::{BuiltinId, DagArena, EvalError, FnSlotId, HeadId, KeyId, Value};
+use crate::{BuiltinId, DagArena, EvalError, FnSlotId, HeadId, KeyId, Span, Value};
 
 // ============================================================================
 // 1. Unified Compile + Runtime Error & Module Evaluation Output
@@ -122,11 +122,24 @@ struct EvalEnv {
 #[derive(Clone, Default)]
 pub struct Evaluator {
     env: EvalEnv,
+    error_span: Option<Span>,
 }
 
 impl Evaluator {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns the innermost source `Span` recorded for the most recent evaluation error, if any.
+    pub fn last_error_span(&self) -> Option<Span> {
+        self.error_span
+    }
+
+    #[inline]
+    fn record_err_span(&mut self, span: Span) {
+        if self.error_span.is_none() {
+            self.error_span = Some(span);
+        }
     }
 
     /// Evaluates a pre-resolved `ResolvedModule` in `arena`.
@@ -135,12 +148,19 @@ impl Evaluator {
         arena: &mut DagArena,
         module: &ResolvedModule,
     ) -> Result<ModuleEvalOutput, RuntimeError> {
+        self.error_span = None;
         let mut last_value = None;
         let mut bindings = HashMap::new();
         let mut pub_exports = HashMap::new();
 
         for stmt in &module.stmts {
-            match stmt {
+            let stmt_span = match stmt {
+                ResolvedStmt::Let { span, .. }
+                | ResolvedStmt::Sym { span, .. }
+                | ResolvedStmt::Fn { span, .. }
+                | ResolvedStmt::Expr { span, .. } => *span,
+            };
+            let step: Result<(), RuntimeError> = match stmt {
                 ResolvedStmt::Let {
                     id, name, value, ..
                 } => {
@@ -148,6 +168,7 @@ impl Evaluator {
                     self.env.locals.insert(*id, LocalBinding::Val(val));
                     bindings.insert(name.clone(), val);
                     last_value = None;
+                    Ok(())
                 }
                 ResolvedStmt::Sym { decls, .. } => {
                     for d in decls {
@@ -156,6 +177,7 @@ impl Evaluator {
                         bindings.insert(d.name.clone(), sym_val);
                     }
                     last_value = None;
+                    Ok(())
                 }
                 ResolvedStmt::Fn {
                     id,
@@ -170,11 +192,17 @@ impl Evaluator {
                         pub_exports.insert(name.clone(), callable);
                     }
                     last_value = None;
+                    Ok(())
                 }
                 ResolvedStmt::Expr { expr, .. } => {
                     let val = self.eval_resolved_expr(arena, expr)?;
                     last_value = Some(val);
+                    Ok(())
                 }
+            };
+            if let Err(err) = step {
+                self.record_err_span(stmt_span);
+                return Err(err);
             }
         }
 
@@ -292,9 +320,24 @@ impl Evaluator {
         expr: &ResolvedExpr,
         fn_name_hint: Option<&str>,
     ) -> Result<Value, RuntimeError> {
+        let res = self.eval_expr_named_inner(arena, expr, fn_name_hint);
+        if res.is_err() {
+            self.record_err_span(expr.span);
+        }
+        res
+    }
+
+    fn eval_expr_named_inner(
+        &mut self,
+        arena: &mut DagArena,
+        expr: &ResolvedExpr,
+        fn_name_hint: Option<&str>,
+    ) -> Result<Value, RuntimeError> {
         match &expr.kind {
             ResolvedExprKind::Int(n) => Ok(Value::Int(*n)),
+            ResolvedExprKind::BigInt(bi) => Ok(arena.intern_bigint(bi.clone())),
             ResolvedExprKind::Float(v) => Ok(Value::float(*v)),
+            ResolvedExprKind::BigFloat(bf) => Ok(arena.intern_bigfloat(bf.clone())),
             ResolvedExprKind::Bool(b) => Ok(Value::Bool(*b)),
             ResolvedExprKind::Str(s) => Ok(arena.intern_str(s)),
             ResolvedExprKind::Var(vref) => Ok(self.resolve_var(arena, vref)?),
@@ -657,8 +700,10 @@ impl Evaluator {
                 Ok(Pat::Pin(val))
             }
             ResolvedPatKind::Int(n) => Ok(Pat::Lit(Value::Int(*n))),
-            ResolvedPatKind::Rational(r) => Ok(Pat::Lit(Value::from_rational(*r))),
+            ResolvedPatKind::BigInt(bi) => Ok(Pat::Lit(arena.intern_bigint(bi.clone()))),
+            ResolvedPatKind::Rational(r) => Ok(Pat::Lit(arena.intern_rat(r.clone()))),
             ResolvedPatKind::Float(v) => Ok(Pat::Lit(Value::float(*v))),
+            ResolvedPatKind::BigFloat(bf) => Ok(Pat::Lit(arena.intern_bigfloat(bf.clone()))),
             ResolvedPatKind::Bool(b) => Ok(Pat::Lit(Value::Bool(*b))),
             ResolvedPatKind::Str(s) => Ok(Pat::Lit(arena.intern_str(s))),
             ResolvedPatKind::Rest(opt) => Ok(Pat::Rest(opt.as_ref().map(|(_, n)| n.clone()))),
@@ -717,7 +762,7 @@ impl Evaluator {
                             }));
                         }
                         let base = r_args.pop().unwrap();
-                        let half = Value::rational(1, 2)?;
+                        let half = arena.rational(1, 2)?;
                         Ok(Pat::pow(base, Pat::Lit(half)))
                     }
                     ResolvedPatHead::NamedIntrinsic(other) => {
@@ -749,6 +794,7 @@ impl Evaluator {
         Rhs::eval_fn(move |arena_rt, slots| {
             let mut sub_eval = Evaluator {
                 env: captured_env.clone(),
+                error_span: None,
             };
             sub_eval.env.rule_frames.push((current_rule_id, *slots));
             match sub_eval.eval_resolved_expr(arena_rt, &expr_arc) {
@@ -772,7 +818,9 @@ impl Evaluator {
     ) -> Option<Rhs> {
         match &expr.kind {
             ResolvedExprKind::Int(n) => Some(Rhs::int(*n)),
+            ResolvedExprKind::BigInt(bi) => Some(Rhs::lit(arena.intern_bigint(bi.clone()))),
             ResolvedExprKind::Float(v) => Some(Rhs::float(*v)),
+            ResolvedExprKind::BigFloat(bf) => Some(Rhs::lit(arena.intern_bigfloat(bf.clone()))),
             ResolvedExprKind::Bool(b) => Some(Rhs::bool_lit(*b)),
             ResolvedExprKind::Str(s) => Some(Rhs::lit(arena.intern_str(s))),
             ResolvedExprKind::Var(vref) => match vref {
@@ -963,6 +1011,7 @@ impl Evaluator {
         Guard::eval_fn(Some(mask), move |arena_rt, slots| {
             let mut sub_eval = Evaluator {
                 env: captured_env.clone(),
+                error_span: None,
             };
             sub_eval.env.rule_frames.push((current_rule_id, *slots));
             match sub_eval.eval_resolved_expr(arena_rt, &expr_arc) {
@@ -1014,7 +1063,9 @@ fn concrete_cmp_err_mapped(
 fn collect_rule_slots_mask(expr: &ResolvedExpr, target_rule_id: ResolvedRuleId) -> u32 {
     match &expr.kind {
         ResolvedExprKind::Int(_)
+        | ResolvedExprKind::BigInt(_)
         | ResolvedExprKind::Float(_)
+        | ResolvedExprKind::BigFloat(_)
         | ResolvedExprKind::Bool(_)
         | ResolvedExprKind::Str(_)
         | ResolvedExprKind::End => 0,
@@ -1429,5 +1480,275 @@ mod tests {
             eval_module(&mut arena, "sym x; if Eq(x, 0) { 1 } else { 0 }").unwrap_err(),
             RuntimeError::Eval(EvalError::SymbolicConditionInConcreteBranch)
         );
+    }
+
+    #[test]
+    fn stage5_bigint_demotion_arbitrary_literals_and_roots() {
+        let mut arena = DagArena::new();
+        let out = eval_module(
+            &mut arena,
+            "
+            // 1. Seamless i64 <-> BigInt promotion & canonical demotion back to Value::Int:
+            let max64 = 9223372036854775807
+            let min64 = -9223372036854775808
+            let promoted = max64 + 1
+            let demoted = promoted - 1
+            let abs_min = abs(min64)
+            let back_min = -abs_min
+            let pow_ratio = (2 ^ 200) / (2 ^ 196)
+
+            // 2. Arbitrary-length (> u128::MAX) integer literals, juxtaposition & pattern matching:
+            sym x
+            let huge = 100000000000000000000000000000000000000000000000000
+            let juxt_huge = 100000000000000000000000000000000000000000000000000x
+            let matched_huge = [
+              -100000000000000000000000000000000000000000000000000x => 42,
+              _ => 0,
+            ](-juxt_huge)
+
+            // 3. Exact 100! factorial, BigRational cancellation, exact sqrt & real cbrt:
+            let fact_50 = fold(1..50, 1, (acc, k) => acc * k)
+            let preds = [is_int_lit(promoted), is_exact_int(fact_50), is_rational(fact_50 / 7)]
+            let big_sqrt = sqrt((10 ^ 100) / 9)
+            let big_cbrt = [cbrt(-27 / 64), cbrt(-(10 ^ 90)), cbrt(5)]
+            ",
+        )
+        .expect("Stage 5B BigInt, Rational & exact roots");
+
+        // Verify strict canonical demotion to `Value::Int`:
+        assert_eq!(out.bindings["demoted"], Value::Int(i64::MAX));
+        assert_eq!(out.bindings["back_min"], Value::Int(i64::MIN));
+        assert_eq!(out.bindings["pow_ratio"], Value::Int(16));
+        assert!(matches!(out.bindings["promoted"], Value::BigInt(_)));
+        assert_eq!(
+            arena.format_value(out.bindings["abs_min"]),
+            "9223372036854775808"
+        );
+        assert_eq!(out.bindings["matched_huge"], Value::Int(42));
+        assert_eq!(
+            arena.format_value(out.bindings["fact_50"]),
+            "30414093201713378043612608166064768844377641568960512000000000000"
+        );
+        assert_eq!(
+            arena.format_value(out.bindings["preds"]),
+            "[true, true, true]"
+        );
+        assert_eq!(
+            arena.format_value(out.bindings["big_sqrt"]),
+            "100000000000000000000000000000000000000000000000000/3"
+        );
+        assert_eq!(
+            arena.format_value(out.bindings["big_cbrt"]),
+            "[-3/4, -1000000000000000000000000000000, cbrt(5)]"
+        );
+        assert_eq!(
+            arena.format_value(out.bindings["huge"]),
+            "100000000000000000000000000000000000000000000000000"
+        );
+    }
+
+    #[test]
+    fn stage5_model_a_bigfloat_precision_propagation_and_total_order() {
+        let mut arena = DagArena::new();
+        let out = eval_module(
+            &mut arena,
+            "
+            // 1. Source literal precision: <= 17 digits -> Float(53); > 17 digits -> BigFloat:
+            let lit_f64 = 0.5
+            let lit_pi40 = 3.1415926535897932384626433832795028841971
+            let p_lits = [prec_bits(lit_f64), prec_bits(lit_pi40), is_float(lit_pi40)]
+
+            // 2. Model A min(p1, p2) propagation across Float(53), BigFloat(p) & Exact:
+            let bf200 = bf(\"0.25\", bits: 200)
+            let bf100 = bf(\"0.125\", bits: 100)
+            let bf24  = bf(\"0.125\", bits: 24)
+            let mix_bf_bf   = bf200 + bf100
+            let mix_f64_200 = 0.5 + bf200
+            let mix_f64_24  = 0.5 + bf24
+            let mix_exact   = 1/3 + bf200
+            let mix_huge    = 0.5 * bf(\"1e1000\", bits: 200)
+            let p_mixed = [
+              prec_bits(mix_bf_bf),
+              prec_bits(mix_f64_200),
+              prec_bits(mix_f64_24),
+              prec_bits(mix_exact),
+              prec_bits(mix_huge),
+            ]
+
+            // 3. Exact decimal string parsing (`0.1 + 0.2 == 0.3` to 50 digits), Ramanujan constant & Newton sqrt(2):
+            let d01 = bf(\"0.1\", digits: 50)
+            let d02 = bf(\"0.2\", digits: 50)
+            let err_03 = abs((d01 + d02) - 3/10) < bf(\"1e-49\", digits: 50)
+            let ramanujan = eval_bf(exp(pi * sqrt(163)), digits: 40)
+            let newton_sqrt2 = nest(z => (z + 2 / z) / 2, bf(1, bits: 256), 10)
+            let newton_ok = prec_bits(newton_sqrt2) == 256
+              && abs(newton_sqrt2 - eval_bf(sqrt(2), bits: 256)) < bf(\"1e-75\", bits: 256)
+
+            // 4. Strict 0 vs 0.0 on BigFloat & arbitrary-precision chop:
+            sym x
+            let bf_zero_mul = bf(0, bits: 200) * x
+            let bf_cancel   = bf(\"1.5\", bits: 200) * x - bf(\"1.5\", bits: 200) * x
+            let chopped     = chop(bf(\"1e-60\", bits: 256) * x + 7, bf(\"1e-50\", bits: 256))
+            ",
+        )
+        .expect("Stage 5B Model A BigFloat precision tracking");
+
+        assert!(matches!(out.bindings["lit_f64"], Value::Float(_)));
+        assert!(matches!(out.bindings["lit_pi40"], Value::BigFloat(_)));
+        // 41 sig digits -> ceil(41 * log2(10)) = 137 bits:
+        assert_eq!(
+            arena.format_value(out.bindings["p_lits"]),
+            "[53, 137, true]"
+        );
+        assert_eq!(
+            arena.format_value(out.bindings["lit_pi40"]),
+            "3.1415926535897932384626433832795028841971"
+        );
+
+        // `0.5 + bf200` demotes to normal `Float(f64)` at 53 bits, while `0.5 * 1e1000` stays finite `BigFloat(53)`!
+        assert_eq!(out.bindings["mix_f64_200"], Value::float(0.75));
+        assert!(matches!(out.bindings["mix_f64_24"], Value::BigFloat(_)));
+        assert!(matches!(out.bindings["mix_huge"], Value::BigFloat(_)));
+        assert_eq!(
+            arena.format_value(out.bindings["p_mixed"]),
+            "[100, 53, 24, 200, 53]"
+        );
+
+        assert_eq!(out.bindings["err_03"], Value::Bool(true));
+        let ramanujan_str = arena.format_value(out.bindings["ramanujan"]);
+        assert!(
+            ramanujan_str.starts_with("2.62537412640768743999999999999250072597")
+                || ramanujan_str.starts_with("262537412640768743.999999999999250072597"),
+            "unexpected ramanujan format: {ramanujan_str}"
+        );
+        assert_eq!(out.bindings["newton_ok"], Value::Bool(true));
+
+        // Inexact BigFloat zero preserves symbolic structure and precision, while chop prunes to exact 0:
+        assert_eq!(
+            arena.format_value(out.bindings["bf_zero_mul"]),
+            "0.0*x"
+        );
+        assert_eq!(out.bindings["bf_zero_mul"], out.bindings["bf_cancel"]);
+        assert_eq!(out.bindings["chopped"], Value::Int(7));
+
+        // Verify strict `total_cmp` antisymmetry across equal mathematical values:
+        // Exact(1/2) < Float(0.5) < BigFloat(0.5, 24) < BigFloat(0.5, 53) < BigFloat(0.5, 200)
+        let exact_half = arena.rational(1, 2).unwrap();
+        let f64_half = Value::float(0.5);
+        let bf24_half = arena.bf_convert(exact_half, 24).unwrap();
+        let bf53_half = arena.bf_convert(exact_half, 53).unwrap();
+        let bf200_half = arena.bf_convert(exact_half, 200).unwrap();
+        let chain = [exact_half, f64_half, bf24_half, bf53_half, bf200_half];
+        for i in 0..chain.len() {
+            for j in 0..chain.len() {
+                assert_eq!(
+                    arena.numeric_cmp(chain[i], chain[j]),
+                    Some(std::cmp::Ordering::Equal)
+                );
+                assert_eq!(arena.total_cmp(chain[i], chain[j]), i.cmp(&j));
+                assert_eq!(arena.logical_eq(chain[i], chain[j]), i == j);
+            }
+        }
+    }
+
+    #[test]
+    fn stage5_full_elementary_suite_symbolic_f64_and_bigfloat() {
+        let mut arena = DagArena::new();
+        let out = eval_module(
+            &mut arena,
+            "
+            // 1. Exact trivial identities:
+            let exact_ids = [
+              sin(0), cos(0), tan(0),
+              asin(0), acos(1), atan(0), atan2(0, 5),
+              sinh(0), cosh(0), tanh(0),
+              asinh(0), acosh(1), atanh(0),
+              agm(0, 5), agm(7, 7),
+            ]
+
+            // 2. Symbolic lifting, rewriting & symmetry (`agm(b, a) == agm(a, b)`):
+            sym x, y
+            let sym_agm_eq = agm(y, x) == agm(x, y)
+            let tan_rule = [tan(u) => sin(u) / cos(u)]
+            let rewritten_tan = rewrite(tan(2x) + 1, tan_rule)
+
+            // 3. f64 pipeline & roundtrips:
+            let f64_pipe = 0.5 | tan | atan
+            let f64_hyp  = cosh(0.7)^2 - sinh(0.7)^2
+            let f64_agm  = agm(1.0, sqrt(2.0))
+
+            // 4. 200-bit BigFloat inverse & hyperbolic/trig/atan2/agm identities:
+            let t = bf(\"0.37\", bits: 200)
+            let u = bf(\"1.42\", bits: 200)
+            let tol = bf(\"1e-58\", bits: 200)
+            let bf_checks = [
+              abs(sin(t)^2 + cos(t)^2 - 1) < tol,
+              abs(tan(t) - sin(t) / cos(t)) < tol,
+              abs(asin(sin(t)) - t) < tol,
+              abs(acos(cos(t)) - t) < tol,
+              abs(atan(tan(t)) - t) < tol,
+              abs(atan2(bf(1, bits: 200), 1) * 4 - eval_bf(pi, bits: 200)) < tol,
+              abs(eval_bf(atan2(1, 1) * 4 - pi, bits: 200)) < tol,
+              abs(cosh(t)^2 - sinh(t)^2 - 1) < tol,
+              abs(tanh(t) - sinh(t) / cosh(t)) < tol,
+              abs(asinh(sinh(-t)) + t) < tol,
+              abs(acosh(cosh(u)) - u) < tol,
+              abs(atanh(tanh(t)) - t) < tol,
+              abs(eval_bf(agm(1, sqrt(2)) - agm((1 + sqrt(2)) / 2, sqrt(sqrt(2))), bits: 200)) < tol,
+            ]
+            ",
+        )
+        .expect("Stage 5B full elementary function suite");
+
+        assert_eq!(
+            arena.format_value(out.bindings["exact_ids"]),
+            "[0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 7]"
+        );
+        assert_eq!(out.bindings["sym_agm_eq"], Value::Bool(true));
+        assert_eq!(
+            arena.format_value(out.bindings["rewritten_tan"]),
+            "1 + sin(2*x)*(cos(2*x))^(-1)"
+        );
+
+        let Value::Float(fp) = out.bindings["f64_pipe"] else {
+            panic!("expected Float");
+        };
+        assert!((fp.get() - 0.5).abs() < 1e-15);
+        let Value::Float(fh) = out.bindings["f64_hyp"] else {
+            panic!("expected Float");
+        };
+        assert!((fh.get() - 1.0).abs() < 1e-14);
+        let Value::Float(fa) = out.bindings["f64_agm"] else {
+            panic!("expected Float");
+        };
+        assert!((fa.get() - 1.1981402347355923).abs() < 1e-15);
+
+        assert_eq!(
+            arena.format_value(out.bindings["bf_checks"]),
+            "[true, true, true, true, true, true, true, true, true, true, true, true, true]"
+        );
+
+        // Domain error checks on invalid real arguments:
+        for bad in [
+            "asin(2.0)",
+            "acos(-1.5)",
+            "acosh(0.5)",
+            "atanh(1.0)",
+            "atanh(1)",
+            "atan2(0, 0)",
+            "atan2(0.0, 0.0)",
+            "agm(-1.0, 2.0)",
+            "asin(bf(2, bits: 128))",
+            "acosh(bf(\"0.5\", bits: 128))",
+            "atanh(bf(1, bits: 128))",
+        ] {
+            assert!(
+                matches!(
+                    eval_module(&mut arena, bad).unwrap_err(),
+                    RuntimeError::Eval(EvalError::DomainError(_))
+                ),
+                "expected DomainError for `{bad}`"
+            );
+        }
     }
 }

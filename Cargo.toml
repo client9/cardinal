@@ -2,7 +2,12 @@
 name = "cardinal-core"
 version = "0.2.0"
 edition = "2021"
-description = "Core DAG arena, numeric tower, and canonicalizer for the Cardinal symbolic computation language"
+description = "Core DAG arena, arbitrary-precision numeric tower, compiler, and CLI for the Cardinal symbolic computation language"
 license = "MIT OR Apache-2.0"
 
+[[bin]]
+name = "cardinal"
+path = "src/bin/cardinal.rs"
+
 [dependencies]
+malachite = { version = "0.15.0", features = ["floats"] }

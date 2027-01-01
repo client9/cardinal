@@ -20,6 +20,7 @@
 //!   closures/upvalues, hoisted `where` guards, `|` pipes, zero-copy `index_with_end` slicing, and `piecewise`
 
 pub mod ast;
+pub(crate) mod bignum;
 pub mod builtin;
 pub mod eval;
 pub mod lexer;
@@ -30,7 +31,8 @@ pub mod resolve;
 pub mod rewrite;
 pub mod tensor;
 
-pub use ast::{CompileError, CompileWarning};
+pub use ast::{format_diagnostic, CompileError, CompileWarning};
+pub use bignum::{BigFloatVal, BigIntVal, BigRatVal, DEFAULT_BF_BITS, MAX_BF_BITS, MIN_BF_BITS};
 pub use builtin::BuiltinId;
 pub use eval::{eval_expr, eval_module, Evaluator, ModuleEvalOutput, RuntimeError};
 pub use lexer::{LexError, Span, Token, TokenKind};
@@ -87,6 +89,18 @@ pub struct KeyId(pub u32);
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct RuleId(pub u32);
 
+/// Identifier for an interned arbitrary-precision integer (`BigIntVal`) outside `i64` range.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub struct BigIntId(pub u32);
+
+/// Identifier for an interned reduced rational (`BigRatVal`) with `den > 1`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub struct RatId(pub u32);
+
+/// Identifier for an interned arbitrary-precision floating-point value (`BigFloatVal`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub struct BigFloatId(pub u32);
+
 /// Identifier for a lexical recursive function binding slot (`fn name = ...`).
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct FnSlotId(pub u32);
@@ -116,6 +130,19 @@ impl HeadId {
     pub const PI: Self = Self(18);
     pub const ABS: Self = Self(19);
     pub const PIECEWISE: Self = Self(20);
+    pub const TAN: Self = Self(21);
+    pub const ASIN: Self = Self(22);
+    pub const ACOS: Self = Self(23);
+    pub const ATAN: Self = Self(24);
+    pub const ATAN2: Self = Self(25);
+    pub const SINH: Self = Self(26);
+    pub const COSH: Self = Self(27);
+    pub const TANH: Self = Self(28);
+    pub const ASINH: Self = Self(29);
+    pub const ACOSH: Self = Self(30);
+    pub const ATANH: Self = Self(31);
+    pub const CBRT: Self = Self(32);
+    pub const AGM: Self = Self(33);
 
     pub const FIRST_USER_HEAD: u16 = 64;
 
@@ -278,267 +305,8 @@ impl fmt::Display for EvalError {
 impl std::error::Error for EvalError {}
 
 // ============================================================================
-// 3. Exact Rational & Numeric Helpers
+// 3. Bit-Exact Hardware `f64` Wrapper (`Float64`)
 // ============================================================================
-
-/// Canonical reduced rational `num / den` with `den > 0` and `gcd(|num|, den) == 1`.
-/// Note: when `den == 1`, `Value::rational` automatically demotes to `Value::Int(num)`.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
-pub struct Rational {
-    num: i128,
-    den: i128,
-}
-
-pub const fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
-    while b != 0 {
-        let r = a % b;
-        a = b;
-        b = r;
-    }
-    a
-}
-
-impl Rational {
-    pub fn new(num: i128, den: i128) -> Result<Self, EvalError> {
-        if den == 0 {
-            return Err(EvalError::DivisionByZero);
-        }
-        if num == 0 {
-            return Ok(Self { num: 0, den: 1 });
-        }
-        let sign = if den < 0 { -1 } else { 1 };
-        let n = num.checked_mul(sign).ok_or(EvalError::IntegerOverflow)?;
-        let d = den.checked_mul(sign).ok_or(EvalError::IntegerOverflow)?;
-        let g = gcd_u128(n.unsigned_abs(), d.unsigned_abs()) as i128;
-        Ok(Self {
-            num: n / g,
-            den: d / g,
-        })
-    }
-
-    #[inline]
-    pub fn num(self) -> i128 {
-        self.num
-    }
-
-    #[inline]
-    pub fn den(self) -> i128 {
-        self.den
-    }
-
-    #[inline]
-    pub fn to_f64(self) -> f64 {
-        (self.num as f64) / (self.den as f64)
-    }
-
-    pub fn checked_add(self, rhs: Self) -> Result<Self, EvalError> {
-        let g = gcd_u128(self.den.unsigned_abs(), rhs.den.unsigned_abs()) as i128;
-        let bd_g = (self.den / g)
-            .checked_mul(rhs.den)
-            .ok_or(EvalError::IntegerOverflow)?;
-        let left = self
-            .num
-            .checked_mul(rhs.den / g)
-            .ok_or(EvalError::IntegerOverflow)?;
-        let right = rhs
-            .num
-            .checked_mul(self.den / g)
-            .ok_or(EvalError::IntegerOverflow)?;
-        let sum = left.checked_add(right).ok_or(EvalError::IntegerOverflow)?;
-        Self::new(sum, bd_g)
-    }
-
-    pub fn checked_mul(self, rhs: Self) -> Result<Self, EvalError> {
-        let g1 = gcd_u128(self.num.unsigned_abs(), rhs.den.unsigned_abs()) as i128;
-        let g2 = gcd_u128(rhs.num.unsigned_abs(), self.den.unsigned_abs()) as i128;
-        let n = (self.num / g1)
-            .checked_mul(rhs.num / g2)
-            .ok_or(EvalError::IntegerOverflow)?;
-        let d = (self.den / g2)
-            .checked_mul(rhs.den / g1)
-            .ok_or(EvalError::IntegerOverflow)?;
-        Self::new(n, d)
-    }
-
-    pub fn checked_pow_i128(self, exp: i128) -> Result<Self, EvalError> {
-        if exp == 0 {
-            if self.num == 0 {
-                return Err(EvalError::DomainError("0^0 is undefined"));
-            }
-            return Ok(Self { num: 1, den: 1 });
-        }
-        if self.num == 0 {
-            return if exp < 0 {
-                Err(EvalError::DivisionByZero)
-            } else {
-                Ok(Self { num: 0, den: 1 })
-            };
-        }
-        if self.den == 1 {
-            if self.num == 1 {
-                return Ok(Self { num: 1, den: 1 });
-            }
-            if self.num == -1 {
-                let n = if (exp & 1) == 0 { 1 } else { -1 };
-                return Ok(Self { num: n, den: 1 });
-            }
-        }
-        let (base_n, base_d) = if exp < 0 {
-            (self.den, self.num)
-        } else {
-            (self.num, self.den)
-        };
-        let e = u32::try_from(exp.unsigned_abs()).map_err(|_| EvalError::IntegerOverflow)?;
-        let n = base_n.checked_pow(e).ok_or(EvalError::IntegerOverflow)?;
-        let d = base_d.checked_pow(e).ok_or(EvalError::IntegerOverflow)?;
-        Self::new(n, d)
-    }
-
-    pub fn checked_pow_i32(self, exp: i32) -> Result<Self, EvalError> {
-        self.checked_pow_i128(exp as i128)
-    }
-}
-
-/// Exact comparison of positive fractions `n1 / d1` and `n2 / d2` (`d1, d2 > 0`) without overflow.
-fn cmp_pos_u128_frac(n1: u128, d1: u128, n2: u128, d2: u128) -> Ordering {
-    if let (Some(lhs), Some(rhs)) = (n1.checked_mul(d2), n2.checked_mul(d1)) {
-        return lhs.cmp(&rhs);
-    }
-    let mut flip = false;
-    let (mut a, mut b) = (n1, d1);
-    let (mut c, mut d) = (n2, d2);
-    loop {
-        let q1 = a / b;
-        let q2 = c / d;
-        if q1 != q2 {
-            let ord = q1.cmp(&q2);
-            return if flip { ord.reverse() } else { ord };
-        }
-        let r1 = a % b;
-        let r2 = c % d;
-        match (r1 == 0, r2 == 0) {
-            (true, true) => return Ordering::Equal,
-            (true, false) => return if flip { Ordering::Greater } else { Ordering::Less },
-            (false, true) => return if flip { Ordering::Less } else { Ordering::Greater },
-            (false, false) => {
-                a = b;
-                b = r1;
-                c = d;
-                d = r2;
-                flip = !flip;
-            }
-        }
-    }
-}
-
-fn mul_u128_to_u256(a: u128, b: u128) -> (u128, u128) {
-    let mask = u64::MAX as u128;
-    let (a0, a1) = (a & mask, a >> 64);
-    let (b0, b1) = (b & mask, b >> 64);
-    let p00 = a0 * b0;
-    let p01 = a0 * b1;
-    let p10 = a1 * b0;
-    let p11 = a1 * b1;
-    let mid = (p00 >> 64) + (p01 & mask) + (p10 & mask);
-    let hi = p11 + (p01 >> 64) + (p10 >> 64) + (mid >> 64);
-    let lo = (p00 & mask) | (mid << 64);
-    (hi, lo)
-}
-
-/// Exact mathematical comparison between a `Rational` and a non-NaN `f64` (`None` iff `f.is_nan()`).
-pub fn cmp_rational_f64(r: Rational, f: f64) -> Option<Ordering> {
-    if f.is_nan() {
-        return None;
-    }
-    if f == f64::INFINITY {
-        return Some(Ordering::Less);
-    }
-    if f == f64::NEG_INFINITY {
-        return Some(Ordering::Greater);
-    }
-    if f == 0.0 {
-        return Some(r.num.cmp(&0));
-    }
-
-    let bits = f.to_bits();
-    let f_neg = (bits >> 63) != 0;
-    if r.num <= 0 && !f_neg {
-        return Some(Ordering::Less);
-    }
-    if r.num >= 0 && f_neg {
-        return Some(Ordering::Greater);
-    }
-
-    let exp_bits = ((bits >> 52) & 0x7ff) as i32;
-    let frac = bits & 0x000f_ffff_ffff_ffff;
-    let (m, e) = if exp_bits == 0 {
-        (frac as u128, -1074)
-    } else {
-        (((1u64 << 52) | frac) as u128, exp_bits - 1075)
-    };
-
-    let n = r.num.unsigned_abs();
-    let d = r.den as u128;
-
-    let mag_ord = if e >= 0 {
-        let shift = e as u32;
-        if shift >= 128 {
-            Ordering::Less
-        } else if let Some(rhs) = d.checked_mul(m).and_then(|dm| dm.checked_mul(1u128 << shift)) {
-            n.cmp(&rhs)
-        } else {
-            Ordering::Less
-        }
-    } else {
-        let k = (-e) as u32;
-        if k >= 180 || (k >= 128 && (n >> (256 - k)) != 0) {
-            Ordering::Greater
-        } else {
-            let lhs_256 = if k < 128 {
-                (n >> (128 - k), n << k)
-            } else if k == 128 {
-                (n, 0)
-            } else {
-                (n << (k - 128), 0)
-            };
-            let rhs_256 = mul_u128_to_u256(d, m);
-            lhs_256.cmp(&rhs_256)
-        }
-    };
-
-    Some(if f_neg { mag_ord.reverse() } else { mag_ord })
-}
-
-impl Ord for Rational {
-    fn cmp(&self, other: &Self) -> Ordering {
-        if self == other {
-            return Ordering::Equal;
-        }
-        match (self.num.signum(), other.num.signum()) {
-            (s1, s2) if s1 != s2 => s1.cmp(&s2),
-            (0, 0) => Ordering::Equal,
-            (1, 1) => cmp_pos_u128_frac(
-                self.num as u128,
-                self.den as u128,
-                other.num as u128,
-                other.den as u128,
-            ),
-            (-1, -1) => cmp_pos_u128_frac(
-                other.num.unsigned_abs(),
-                other.den as u128,
-                self.num.unsigned_abs(),
-                self.den as u128,
-            ),
-            _ => unreachable!(),
-        }
-    }
-}
-
-impl PartialOrd for Rational {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
 
 /// Bit-exact `f64` wrapper so `Value` implements clean structural `Eq` and `Hash` for hash-consing.
 /// Canonicalizes `-0.0` to `+0.0` and all NaNs to a single canonical quiet NaN bit pattern on construction.
@@ -586,15 +354,17 @@ impl Hash for Float64 {
 }
 
 // ============================================================================
-// 4. Unified Runtime Value (v0.2)
+// 4. Unified 16-Byte Runtime Value (`SPEC.md` §4.1)
 // ============================================================================
 
-/// Core runtime value in Cardinal v0.4 (`SPEC.md` §4.1).
+/// Core runtime value in Cardinal (`SPEC.md` §4.1): strictly 16 bytes (`Copy + Eq + Hash`).
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum Value {
     Int(i64),
-    Rational(Rational),
+    BigInt(BigIntId),
+    Rational(RatId),
     Float(Float64),
+    BigFloat(BigFloatId),
     Bool(bool),
     Str(StrId),
     Sym(SymId),
@@ -603,6 +373,9 @@ pub enum Value {
     Rule(RuleId),
     Builtin(BuiltinId),
 }
+
+const _: () = assert!(std::mem::size_of::<Value>() == 16);
+const _: () = assert!(std::mem::size_of::<Option<Value>>() == 16);
 
 impl Value {
     #[inline]
@@ -620,20 +393,6 @@ impl Value {
         Self::Float(Float64::new(v))
     }
 
-    pub fn rational(num: i128, den: i128) -> Result<Self, EvalError> {
-        let r = Rational::new(num, den)?;
-        Ok(Self::from_rational(r))
-    }
-
-    pub fn from_rational(r: Rational) -> Self {
-        if r.den == 1 {
-            if let Ok(i) = i64::try_from(r.num) {
-                return Self::Int(i);
-            }
-        }
-        Self::Rational(r)
-    }
-
     #[inline]
     pub fn is_exact_zero(self) -> bool {
         matches!(self, Self::Int(0))
@@ -646,48 +405,29 @@ impl Value {
 
     #[inline]
     pub fn is_number(self) -> bool {
-        matches!(self, Self::Int(_) | Self::Rational(_) | Self::Float(_))
+        matches!(
+            self,
+            Self::Int(_)
+                | Self::BigInt(_)
+                | Self::Rational(_)
+                | Self::Float(_)
+                | Self::BigFloat(_)
+        )
     }
 
     #[inline]
     pub fn is_exact_number(self) -> bool {
-        matches!(self, Self::Int(_) | Self::Rational(_))
+        matches!(self, Self::Int(_) | Self::BigInt(_) | Self::Rational(_))
     }
 
     #[inline]
     pub fn is_exact_integer(self) -> bool {
-        matches!(self, Self::Int(_)) || matches!(self, Self::Rational(r) if r.den == 1)
+        matches!(self, Self::Int(_) | Self::BigInt(_))
     }
 
     #[inline]
-    pub fn as_exact_integer(self) -> Option<i128> {
-        match self {
-            Self::Int(n) => Some(n as i128),
-            Self::Rational(r) if r.den == 1 => Some(r.num),
-            _ => None,
-        }
-    }
-
-    #[inline]
-    pub fn as_exact_rational(self) -> Option<Rational> {
-        match self {
-            Self::Int(n) => Some(Rational {
-                num: n as i128,
-                den: 1,
-            }),
-            Self::Rational(r) => Some(r),
-            _ => None,
-        }
-    }
-
-    #[inline]
-    pub fn as_f64_lossy(self) -> Option<f64> {
-        match self {
-            Self::Int(n) => Some(n as f64),
-            Self::Rational(r) => Some(r.to_f64()),
-            Self::Float(fl) => Some(fl.get()),
-            _ => None,
-        }
+    pub fn is_inexact_float(self) -> bool {
+        matches!(self, Self::Float(_) | Self::BigFloat(_))
     }
 }
 
@@ -908,6 +648,12 @@ pub struct DagArena {
     head_names: HashMap<HeadId, String>,
     pub(crate) rules: Vec<Arc<CompiledRule>>,
     fn_slots: Vec<(String, Option<Value>)>,
+    big_ints: Vec<BigIntVal>,
+    bigint_intern: HashMap<BigIntVal, BigIntId>,
+    rationals: Vec<BigRatVal>,
+    rat_intern: HashMap<BigRatVal, RatId>,
+    big_floats: Vec<BigFloatVal>,
+    bigfloat_intern: HashMap<BigFloatVal, BigFloatId>,
 }
 
 impl Default for DagArena {
@@ -939,6 +685,19 @@ impl DagArena {
         head_names.insert(HeadId::PI, "pi".into());
         head_names.insert(HeadId::ABS, "abs".into());
         head_names.insert(HeadId::PIECEWISE, "piecewise".into());
+        head_names.insert(HeadId::TAN, "tan".into());
+        head_names.insert(HeadId::ASIN, "asin".into());
+        head_names.insert(HeadId::ACOS, "acos".into());
+        head_names.insert(HeadId::ATAN, "atan".into());
+        head_names.insert(HeadId::ATAN2, "atan2".into());
+        head_names.insert(HeadId::SINH, "sinh".into());
+        head_names.insert(HeadId::COSH, "cosh".into());
+        head_names.insert(HeadId::TANH, "tanh".into());
+        head_names.insert(HeadId::ASINH, "asinh".into());
+        head_names.insert(HeadId::ACOSH, "acosh".into());
+        head_names.insert(HeadId::ATANH, "atanh".into());
+        head_names.insert(HeadId::CBRT, "cbrt".into());
+        head_names.insert(HeadId::AGM, "agm".into());
 
         Self {
             nodes: Vec::new(),
@@ -956,6 +715,217 @@ impl DagArena {
             head_names,
             rules: Vec::new(),
             fn_slots: Vec::new(),
+            big_ints: Vec::new(),
+            bigint_intern: HashMap::new(),
+            rationals: Vec::new(),
+            rat_intern: HashMap::new(),
+            big_floats: Vec::new(),
+            bigfloat_intern: HashMap::new(),
+        }
+    }
+
+    // --- Arbitrary-Precision Number Interning & Canonical Demotion (`SPEC.md` §4.1 & §4.4) ---
+
+    /// Interns a `BigIntVal`, canonically demoting to `Value::Int(i64)` whenever in `i64` range.
+    pub fn intern_bigint(&mut self, bi: BigIntVal) -> Value {
+        if let Some(i) = bi.try_to_i64() {
+            return Value::Int(i);
+        }
+        if let Some(&id) = self.bigint_intern.get(&bi) {
+            return Value::BigInt(id);
+        }
+        let id = BigIntId(self.big_ints.len() as u32);
+        self.big_ints.push(bi.clone());
+        self.bigint_intern.insert(bi, id);
+        Value::BigInt(id)
+    }
+
+    /// Interns a reduced `BigRatVal`, canonically demoting `den == 1` to `Int(i64)` or `BigInt(BigIntId)`.
+    pub fn intern_rat(&mut self, r: BigRatVal) -> Value {
+        if r.is_integer() {
+            return self.intern_bigint(r.numerator_bigint());
+        }
+        if let Some(&id) = self.rat_intern.get(&r) {
+            return Value::Rational(id);
+        }
+        let id = RatId(self.rationals.len() as u32);
+        self.rationals.push(r.clone());
+        self.rat_intern.insert(r, id);
+        Value::Rational(id)
+    }
+
+    /// Interns a canonical `BigFloatVal` (`-0.0 -> +0.0`, `NaN` normalized, explicit `prec >= 2`).
+    pub fn intern_bigfloat(&mut self, bf: BigFloatVal) -> Value {
+        if let Some(&id) = self.bigfloat_intern.get(&bf) {
+            return Value::BigFloat(id);
+        }
+        let id = BigFloatId(self.big_floats.len() as u32);
+        self.big_floats.push(bf.clone());
+        self.bigfloat_intern.insert(bf, id);
+        Value::BigFloat(id)
+    }
+
+    #[inline]
+    pub(crate) fn intern_exact(&mut self, ex: bignum::ExactOwned) -> Value {
+        match ex {
+            bignum::ExactOwned::Int(i) => Value::Int(i),
+            bignum::ExactOwned::BigInt(bi) => self.intern_bigint(bi),
+            bignum::ExactOwned::Rat(r) => self.intern_rat(r),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn intern_inexact(&mut self, ix: bignum::InexactOwned) -> Value {
+        match ix {
+            bignum::InexactOwned::Float(f) => Value::float(f),
+            bignum::InexactOwned::BigFloat(bf) => self.intern_bigfloat(bf),
+        }
+    }
+
+    /// Constructs a canonical exact rational `num / den` (`den == 1` demotes to `Int`/`BigInt`).
+    pub fn rational(&mut self, num: i128, den: i128) -> Result<Value, EvalError> {
+        let r = BigRatVal::from_i128_pair(num, den)?;
+        Ok(self.intern_rat(r))
+    }
+
+    /// Constructs a canonical integer from `i128` (`Int(i64)` when in range, else `BigInt`).
+    pub fn int_from_i128(&mut self, n: i128) -> Value {
+        if let Ok(i) = i64::try_from(n) {
+            Value::Int(i)
+        } else {
+            self.intern_bigint(BigIntVal::from_i128(n))
+        }
+    }
+
+    /// Parses an arbitrary-length ASCII decimal integer into `Int` or `BigInt`.
+    pub fn parse_int_str(&mut self, clean: &str) -> Result<Value, EvalError> {
+        if let Ok(i) = clean.parse::<i64>() {
+            return Ok(Value::Int(i));
+        }
+        let bi = BigIntVal::parse_decimal(clean)
+            .ok_or(EvalError::DomainError("invalid integer literal"))?;
+        Ok(self.intern_bigint(bi))
+    }
+
+    /// Parses a decimal scientific string (`"0.1"`, `"1.25e-500"`) directly into a `BigFloat` at `prec` bits.
+    pub fn bigfloat_from_str(&mut self, raw: &str, prec: u64) -> Result<Value, EvalError> {
+        let bf = bignum::parse_decimal_bigfloat(raw, prec)?;
+        Ok(self.intern_bigfloat(bf))
+    }
+
+    /// Converts a concrete number or decimal `Str` into a `BigFloat` at `prec` bits (`bf(val, bits: ... | digits: ...)`).
+    pub fn bf_convert(&mut self, val: Value, prec: u64) -> Result<Value, EvalError> {
+        let p = bignum::validate_prec_bits(prec)?;
+        let bf = match val {
+            Value::Int(n) => BigFloatVal::from_i64(n, p),
+            Value::BigInt(id) => BigFloatVal::from_bigint(self.bigint_val(id), p),
+            Value::Rational(id) => BigFloatVal::from_rat(self.rat_val(id), p),
+            Value::Float(fl) => BigFloatVal::from_f64(fl.get(), p),
+            Value::BigFloat(id) => {
+                let existing = self.bigfloat_val(id);
+                if existing.prec() == p {
+                    return Ok(val);
+                }
+                if existing.prec() > p {
+                    existing.round_to_prec(p)
+                } else {
+                    let mut raw = existing.inner().clone();
+                    BigFloatVal::new(
+                        {
+                            if raw.is_finite() && raw != 0u32 {
+                                raw.set_prec(p);
+                            }
+                            raw
+                        },
+                        p,
+                    )
+                }
+            }
+            Value::Str(sid) => {
+                let s = self.resolve_str(sid).to_string();
+                return self.bigfloat_from_str(&s, p);
+            }
+            Value::Sym(_) | Value::Expr(_) => {
+                return Err(EvalError::TypeError(
+                    "`bf` expects a concrete number or decimal string; use `eval_bf(expr, ...)` for symbolic expressions",
+                ));
+            }
+            _ => {
+                return Err(EvalError::TypeError(
+                    "`bf` expects a concrete number or decimal string",
+                ));
+            }
+        };
+        Ok(self.intern_bigfloat(bf))
+    }
+
+    /// Returns the bit precision of a floating-point value (`53` for `Float`, `p` for `BigFloat`).
+    pub fn prec_bits(&self, val: Value) -> Result<u64, EvalError> {
+        match val {
+            Value::Float(_) => Ok(53),
+            Value::BigFloat(id) => Ok(self.bigfloat_val(id).prec()),
+            _ => Err(EvalError::TypeError(
+                "`prec_bits` expects a floating-point value (`Float` or `BigFloat`)",
+            )),
+        }
+    }
+
+    #[inline]
+    pub fn bigint_val(&self, id: BigIntId) -> &BigIntVal {
+        &self.big_ints[id.0 as usize]
+    }
+
+    #[inline]
+    pub fn rat_val(&self, id: RatId) -> &BigRatVal {
+        &self.rationals[id.0 as usize]
+    }
+
+    #[inline]
+    pub fn bigfloat_val(&self, id: BigFloatId) -> &BigFloatVal {
+        &self.big_floats[id.0 as usize]
+    }
+
+    #[inline]
+    pub(crate) fn num_ref(&self, v: Value) -> Option<bignum::NumRef<'_>> {
+        match v {
+            Value::Int(i) => Some(bignum::NumRef::Int(i)),
+            Value::BigInt(id) => Some(bignum::NumRef::BigInt(self.bigint_val(id))),
+            Value::Rational(id) => Some(bignum::NumRef::Rat(self.rat_val(id))),
+            Value::Float(fl) => Some(bignum::NumRef::Float(fl.get())),
+            Value::BigFloat(id) => Some(bignum::NumRef::BigFloat(self.bigfloat_val(id))),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn as_f64_lossy(&self, v: Value) -> Option<f64> {
+        self.num_ref(v).map(bignum::exact_to_f64)
+    }
+
+    #[inline]
+    pub fn is_inexact_zero(&self, v: Value) -> bool {
+        match v {
+            Value::Float(fl) => fl.get() == 0.0,
+            Value::BigFloat(id) => self.bigfloat_val(id).is_zero(),
+            _ => false,
+        }
+    }
+
+    #[inline]
+    pub fn is_nonfinite_inexact(&self, v: Value) -> bool {
+        match v {
+            Value::Float(fl) => !fl.get().is_finite(),
+            Value::BigFloat(id) => !self.bigfloat_val(id).is_finite(),
+            _ => false,
+        }
+    }
+
+    #[inline]
+    pub fn is_nan_val(&self, v: Value) -> bool {
+        match v {
+            Value::Float(fl) => fl.get().is_nan(),
+            Value::BigFloat(id) => self.bigfloat_val(id).is_nan(),
+            _ => false,
         }
     }
 
@@ -1495,9 +1465,13 @@ impl DagArena {
         match (target, idx) {
             (Value::List(lid), Value::Int(i)) => self.list_get_1based(lid, i),
             (Value::List(lid), Value::List(idx_lid)) => self.list_gather_1based(lid, idx_lid),
-            (Value::List(lid), Value::Rational(r)) if r.den == 1 => {
+            (Value::List(lid), Value::BigInt(bid)) => {
                 let len = self.lists[lid.0 as usize].buffer.len();
-                let clamped = if r.num < 0 { i64::MIN } else { i64::MAX };
+                let clamped = if self.bigint_val(bid).is_negative() {
+                    i64::MIN
+                } else {
+                    i64::MAX
+                };
                 Err(EvalError::OneBasedIndexOutOfBounds {
                     index: clamped,
                     len,
@@ -1506,6 +1480,7 @@ impl DagArena {
             (
                 _,
                 Value::Float(_)
+                | Value::BigFloat(_)
                 | Value::Rational(_)
                 | Value::Bool(_)
                 | Value::Str(_)
@@ -1517,7 +1492,7 @@ impl DagArena {
             )),
             (
                 Value::Sym(_) | Value::Expr(_) | Value::List(_),
-                Value::Sym(_) | Value::Expr(_) | Value::Int(_),
+                Value::Sym(_) | Value::Expr(_) | Value::Int(_) | Value::BigInt(_),
             ) => self.intern_raw(HeadId::INDEX, vec![target, idx]).map(Value::Expr),
             _ => Err(EvalError::TypeError("value is not indexable")),
         }
@@ -1526,30 +1501,18 @@ impl DagArena {
     // --- Exact Numeric Comparison & Total Term Ordering (Spec §5.2) ---
 
     pub fn numeric_cmp(&self, a: Value, b: Value) -> Option<Ordering> {
-        match (a, b) {
-            (x, y) if x.is_exact_number() && y.is_exact_number() => {
-                Some(x.as_exact_rational()?.cmp(&y.as_exact_rational()?))
-            }
-            (x, Value::Float(fb)) if x.is_exact_number() => {
-                cmp_rational_f64(x.as_exact_rational()?, fb.get())
-            }
-            (Value::Float(fa), y) if y.is_exact_number() => {
-                cmp_rational_f64(y.as_exact_rational()?, fa.get()).map(Ordering::reverse)
-            }
-            (Value::Float(fa), Value::Float(fb)) => fa.get().partial_cmp(&fb.get()),
-            _ => None,
-        }
+        let na = self.num_ref(a)?;
+        let nb = self.num_ref(b)?;
+        bignum::numeric_cmp(na, nb)
     }
 
     fn total_cmp_numbers(&self, a: Value, b: Value) -> Ordering {
-        let a_nan = matches!(a, Value::Float(fl) if fl.get().is_nan());
-        let b_nan = matches!(b, Value::Float(fl) if fl.get().is_nan());
-        if a_nan || b_nan {
-            return a_nan.cmp(&b_nan);
+        if a == b {
+            return Ordering::Equal;
         }
-        self.numeric_cmp(a, b)
-            .expect("finite/infinite numbers must be comparable")
-            .then_with(|| b.is_exact_number().cmp(&a.is_exact_number()))
+        let na = self.num_ref(a).expect("expected numeric Value");
+        let nb = self.num_ref(b).expect("expected numeric Value");
+        bignum::total_cmp_num(na, nb)
     }
 
     /// Exact logical equality across all `Value`s (`SPEC.md` §5.2 & §6, Architecture §6.2):
@@ -1644,7 +1607,7 @@ impl DagArena {
 
         let rank_lv = |lv: LogicalVal<'_>| -> u8 {
             match lv {
-                LogicalVal::Val(Value::Int(_) | Value::Rational(_) | Value::Float(_)) => 0,
+                LogicalVal::Val(v) if v.is_number() => 0,
                 LogicalVal::Val(Value::Bool(_)) => 1,
                 LogicalVal::Val(Value::Str(_)) => 2,
                 LogicalVal::Val(Value::Sym(_)) => 3,
@@ -1652,6 +1615,7 @@ impl DagArena {
                 LogicalVal::Val(Value::List(_)) | LogicalVal::TensorSubView { .. } => 5,
                 LogicalVal::Val(Value::Rule(_)) => 6,
                 LogicalVal::Val(Value::Builtin(_)) => 7,
+                LogicalVal::Val(_) => unreachable!(),
             }
         };
 
@@ -1667,10 +1631,9 @@ impl DagArena {
                 return Ok(ra.cmp(&rb));
             }
             match (la, lb) {
-                (
-                    LogicalVal::Val(va @ (Value::Int(_) | Value::Rational(_) | Value::Float(_))),
-                    LogicalVal::Val(vb @ (Value::Int(_) | Value::Rational(_) | Value::Float(_))),
-                ) => Ok(self.total_cmp_numbers(va, vb)),
+                (LogicalVal::Val(va), LogicalVal::Val(vb)) if va.is_number() && vb.is_number() => {
+                    Ok(self.total_cmp_numbers(va, vb))
+                }
                 (LogicalVal::Val(Value::Bool(x)), LogicalVal::Val(Value::Bool(y))) => Ok(x.cmp(&y)),
                 (LogicalVal::Val(Value::Str(x)), LogicalVal::Val(Value::Str(y))) => {
                     Ok(self.resolve_str(x).cmp(self.resolve_str(y)))
@@ -1760,66 +1723,65 @@ impl DagArena {
         Ordering::Equal
     }
 
-    // --- Core Numeric Arithmetic Helpers ---
+    // --- Core Numeric Arithmetic Helpers (`SPEC.md` §4.4) ---
 
-    pub fn add_numbers(&self, a: Value, b: Value) -> Result<Value, EvalError> {
-        match (a, b) {
-            (Value::Int(x), Value::Int(y)) => {
-                if let Some(s) = x.checked_add(y) {
-                    Ok(Value::Int(s))
-                } else {
-                    Value::rational((x as i128) + (y as i128), 1)
-                }
+    pub fn add_numbers(&mut self, a: Value, b: Value) -> Result<Value, EvalError> {
+        if let (Value::Int(x), Value::Int(y)) = (a, b) {
+            if let Some(s) = x.checked_add(y) {
+                return Ok(Value::Int(s));
             }
-            (x, y) if x.is_exact_number() && y.is_exact_number() => {
-                let rx = x.as_exact_rational().unwrap();
-                let ry = y.as_exact_rational().unwrap();
-                Ok(Value::from_rational(rx.checked_add(ry)?))
-            }
-            (x, y) if x.is_number() && y.is_number() => {
-                Ok(Value::float(x.as_f64_lossy().unwrap() + y.as_f64_lossy().unwrap()))
-            }
-            _ => Err(EvalError::TypeError("expected numeric values")),
+            return Ok(self.int_from_i128((x as i128) + (y as i128)));
         }
+        if !a.is_number() || !b.is_number() {
+            return Err(EvalError::TypeError("expected numeric values"));
+        }
+        if a.is_exact_number() && b.is_exact_number() {
+            let ex = bignum::add_exact(self.num_ref(a).unwrap(), self.num_ref(b).unwrap());
+            return Ok(self.intern_exact(ex));
+        }
+        if matches!(a, Value::BigFloat(_)) || matches!(b, Value::BigFloat(_)) {
+            let ix = bignum::add_inexact_bf(self.num_ref(a).unwrap(), self.num_ref(b).unwrap());
+            return Ok(self.intern_inexact(ix));
+        }
+        Ok(Value::float(
+            self.as_f64_lossy(a).unwrap() + self.as_f64_lossy(b).unwrap(),
+        ))
     }
 
-    pub fn mul_numbers(&self, a: Value, b: Value) -> Result<Value, EvalError> {
+    pub fn mul_numbers(&mut self, a: Value, b: Value) -> Result<Value, EvalError> {
         if a.is_exact_zero() || b.is_exact_zero() {
             let other = if a.is_exact_zero() { b } else { a };
             if !other.is_number() {
                 return Err(EvalError::TypeError("expected numeric values"));
             }
-            if let Value::Float(fl) = other {
-                if !fl.get().is_finite() {
-                    return Err(EvalError::DomainError(
-                        "exact 0 multiplied by non-finite float is indeterminate",
-                    ));
-                }
+            if self.is_nonfinite_inexact(other) {
+                return Err(EvalError::DomainError(
+                    "exact 0 multiplied by non-finite float is indeterminate",
+                ));
             }
             return Ok(Value::Int(0));
         }
 
-        match (a, b) {
-            (Value::Int(x), Value::Int(y)) => {
-                if let Some(p) = x.checked_mul(y) {
-                    Ok(Value::Int(p))
-                } else {
-                    let prod = (x as i128)
-                        .checked_mul(y as i128)
-                        .ok_or(EvalError::IntegerOverflow)?;
-                    Value::rational(prod, 1)
-                }
+        if let (Value::Int(x), Value::Int(y)) = (a, b) {
+            if let Some(p) = x.checked_mul(y) {
+                return Ok(Value::Int(p));
             }
-            (x, y) if x.is_exact_number() && y.is_exact_number() => {
-                let rx = x.as_exact_rational().unwrap();
-                let ry = y.as_exact_rational().unwrap();
-                Ok(Value::from_rational(rx.checked_mul(ry)?))
-            }
-            (x, y) if x.is_number() && y.is_number() => {
-                Ok(Value::float(x.as_f64_lossy().unwrap() * y.as_f64_lossy().unwrap()))
-            }
-            _ => Err(EvalError::TypeError("expected numeric values")),
+            return Ok(self.int_from_i128((x as i128) * (y as i128)));
         }
+        if !a.is_number() || !b.is_number() {
+            return Err(EvalError::TypeError("expected numeric values"));
+        }
+        if a.is_exact_number() && b.is_exact_number() {
+            let ex = bignum::mul_exact(self.num_ref(a).unwrap(), self.num_ref(b).unwrap());
+            return Ok(self.intern_exact(ex));
+        }
+        if matches!(a, Value::BigFloat(_)) || matches!(b, Value::BigFloat(_)) {
+            let ix = bignum::mul_inexact_bf(self.num_ref(a).unwrap(), self.num_ref(b).unwrap());
+            return Ok(self.intern_inexact(ix));
+        }
+        Ok(Value::float(
+            self.as_f64_lossy(a).unwrap() * self.as_f64_lossy(b).unwrap(),
+        ))
     }
 
     // --- High-Level Algebraic Constructors ---
@@ -1842,31 +1804,27 @@ impl DagArena {
     }
 
     pub fn div(&mut self, a: Value, b: Value) -> Result<Value, EvalError> {
-        if b.is_exact_zero() {
+        if b.is_exact_zero() || self.is_inexact_zero(b) {
             return Err(EvalError::DivisionByZero);
-        }
-        if let Value::Float(fl) = b {
-            if fl.get() == 0.0 {
-                return Err(EvalError::DivisionByZero);
-            }
         }
         if a.is_number() && b.is_number() {
             if a.is_exact_zero() {
-                if let Value::Float(fl) = b {
-                    if fl.get().is_nan() {
-                        return Err(EvalError::DomainError("0 / NaN is undefined"));
-                    }
+                if self.is_nan_val(b) {
+                    return Err(EvalError::DomainError("0 / NaN is undefined"));
                 }
                 return Ok(Value::Int(0));
             }
             if a.is_exact_number() && b.is_exact_number() {
-                let ra = a.as_exact_rational().unwrap();
-                let rb = b.as_exact_rational().unwrap();
-                let inv_b = Rational::new(rb.den, rb.num)?;
-                return Ok(Value::from_rational(ra.checked_mul(inv_b)?));
+                let ex = bignum::div_exact(self.num_ref(a).unwrap(), self.num_ref(b).unwrap())?;
+                return Ok(self.intern_exact(ex));
+            }
+            if matches!(a, Value::BigFloat(_)) || matches!(b, Value::BigFloat(_)) {
+                let ix =
+                    bignum::div_inexact_bf(self.num_ref(a).unwrap(), self.num_ref(b).unwrap())?;
+                return Ok(self.intern_inexact(ix));
             }
             return Ok(Value::float(
-                a.as_f64_lossy().unwrap() / b.as_f64_lossy().unwrap(),
+                self.as_f64_lossy(a).unwrap() / self.as_f64_lossy(b).unwrap(),
             ));
         }
         let inv_b = self.pow(b, Value::Int(-1))?;
@@ -1996,12 +1954,10 @@ impl DagArena {
 
             if flat.iter().any(|v| v.is_exact_zero()) {
                 for &v in &flat {
-                    if let Value::Float(fl) = v {
-                        if !fl.get().is_finite() {
-                            return Err(EvalError::DomainError(
-                                "exact 0 multiplied by non-finite float is indeterminate",
-                            ));
-                        }
+                    if self.is_nonfinite_inexact(v) {
+                        return Err(EvalError::DomainError(
+                            "exact 0 multiplied by non-finite float is indeterminate",
+                        ));
                     }
                 }
                 return Ok(Value::Int(0));
@@ -2117,57 +2073,75 @@ impl DagArena {
             if exp.is_exact_zero() {
                 return Err(EvalError::DomainError("0^0 is undefined"));
             }
-            if let Some(r) = exp.as_exact_rational() {
-                if r.num < 0 {
-                    return Err(EvalError::DivisionByZero);
-                }
-                if r.num > 0 {
-                    return Ok(Value::Int(0));
-                }
+            if self.is_inexact_zero(exp) {
+                return Err(EvalError::DomainError("0^0.0 is undefined"));
             }
-            if let Value::Float(fl) = exp {
-                if fl.get() == 0.0 {
-                    return Err(EvalError::DomainError("0^0.0 is undefined"));
-                }
-                if fl.get() < 0.0 {
-                    return Err(EvalError::DivisionByZero);
-                }
-                if fl.get() > 0.0 {
-                    return Ok(Value::float(0.0));
-                }
+            if exp.is_number() {
+                return match self.numeric_cmp(exp, Value::Int(0)) {
+                    Some(Ordering::Less) => Err(EvalError::DivisionByZero),
+                    Some(Ordering::Greater) => {
+                        if exp.is_exact_number() {
+                            Ok(Value::Int(0))
+                        } else if let Value::BigFloat(id) = exp {
+                            let p = self.bigfloat_val(id).prec();
+                            Ok(self.intern_bigfloat(BigFloatVal::from_f64(0.0, p)))
+                        } else {
+                            Ok(Value::float(0.0))
+                        }
+                    }
+                    Some(Ordering::Equal) => Err(EvalError::DomainError("0^0 is undefined")),
+                    None => Err(EvalError::DomainError("0^NaN is undefined")),
+                };
             }
         }
 
-        if let Value::Float(b_fl) = base {
-            if b_fl.get() == 0.0 {
-                if exp.is_exact_zero() || matches!(exp, Value::Float(e_fl) if e_fl.get() == 0.0) {
-                    return Err(EvalError::DomainError("0.0^0 is undefined"));
-                }
-                if let Some(f_exp) = exp.as_f64_lossy() {
-                    if f_exp < 0.0 {
-                        return Err(EvalError::DivisionByZero);
-                    }
+        if self.is_inexact_zero(base) {
+            if exp.is_exact_zero() || self.is_inexact_zero(exp) {
+                return Err(EvalError::DomainError("0.0^0 is undefined"));
+            }
+            if exp.is_number() {
+                match self.numeric_cmp(exp, Value::Int(0)) {
+                    Some(Ordering::Less) => return Err(EvalError::DivisionByZero),
+                    None => return Err(EvalError::DomainError("0.0^NaN is undefined")),
+                    _ => {}
                 }
             }
         }
 
         if exp.is_exact_zero() {
+            if self.is_nan_val(base) {
+                return Err(EvalError::DomainError("NaN^0 is undefined"));
+            }
             return Ok(Value::Int(1));
         }
         if exp.is_exact_one() {
             return Ok(base);
         }
         if base.is_exact_one() {
+            if self.is_nan_val(exp) {
+                return Err(EvalError::DomainError("1^NaN is undefined"));
+            }
             return Ok(Value::Int(1));
         }
 
         if base.is_number() && exp.is_number() {
-            if let (Some(r_base), Some(i_exp)) = (base.as_exact_rational(), exp.as_exact_integer()) {
-                return Ok(Value::from_rational(r_base.checked_pow_i128(i_exp)?));
+            if base.is_exact_number() && exp.is_exact_integer() {
+                let ex = bignum::pow_exact_int_exp(
+                    self.num_ref(base).unwrap(),
+                    self.num_ref(exp).unwrap(),
+                )?;
+                return Ok(self.intern_exact(ex));
+            }
+            if matches!(base, Value::BigFloat(_)) || matches!(exp, Value::BigFloat(_)) {
+                let ix = bignum::pow_inexact_bf(
+                    self.num_ref(base).unwrap(),
+                    self.num_ref(exp).unwrap(),
+                )?;
+                return Ok(self.intern_inexact(ix));
             }
             if matches!(base, Value::Float(_)) || matches!(exp, Value::Float(_)) {
-                let bf = base.as_f64_lossy().unwrap();
-                let ef = exp.as_f64_lossy().unwrap();
+                let bf = self.as_f64_lossy(base).unwrap();
+                let ef = self.as_f64_lossy(exp).unwrap();
                 let res = bf.powf(ef);
                 if res.is_nan() {
                     return Err(EvalError::DomainError(
@@ -2200,14 +2174,18 @@ impl DagArena {
     pub fn is_known_positive(&self, v: Value) -> bool {
         match v {
             Value::Int(n) => n > 0,
-            Value::Rational(r) => r.num > 0,
+            Value::BigInt(id) => self.bigint_val(id).is_positive(),
+            Value::Rational(id) => self.rat_val(id).is_positive(),
             Value::Float(fl) => fl.get() > 0.0,
+            Value::BigFloat(id) => self.bigfloat_val(id).is_positive(),
             Value::Sym(sid) => self.sym_meta(sid).domain == Domain::Positive,
             Value::Expr(id) => match self.node(id).head {
                 HeadId::PI => true,
-                HeadId::EXP => {
-                    let arg = self.args_of(id)[0];
-                    self.is_known_real(arg)
+                HeadId::EXP | HeadId::COSH => self.is_known_real(self.args_of(id)[0]),
+                HeadId::CBRT => self.is_known_positive(self.args_of(id)[0]),
+                HeadId::AGM => {
+                    let args = self.args_of(id);
+                    self.is_known_positive(args[0]) && self.is_known_positive(args[1])
                 }
                 HeadId::POW => {
                     let args = self.args_of(id);
@@ -2225,16 +2203,34 @@ impl DagArena {
     /// True if `v` is statically known to be real-valued.
     pub fn is_known_real(&self, v: Value) -> bool {
         match v {
-            Value::Int(_) | Value::Rational(_) => true,
+            Value::Int(_) | Value::BigInt(_) | Value::Rational(_) => true,
             Value::Float(fl) => !fl.get().is_nan(),
+            Value::BigFloat(id) => !self.bigfloat_val(id).is_nan(),
             Value::Sym(sid) => matches!(
                 self.sym_meta(sid).domain,
                 Domain::Real | Domain::Positive | Domain::Integer
             ),
             Value::Expr(id) => match self.node(id).head {
                 HeadId::PI => true,
-                HeadId::SIN | HeadId::COS | HeadId::EXP | HeadId::ABS => {
-                    self.is_known_real(self.args_of(id)[0])
+                HeadId::SIN
+                | HeadId::COS
+                | HeadId::TAN
+                | HeadId::ATAN
+                | HeadId::SINH
+                | HeadId::COSH
+                | HeadId::TANH
+                | HeadId::ASINH
+                | HeadId::CBRT
+                | HeadId::EXP
+                | HeadId::ABS => self.is_known_real(self.args_of(id)[0]),
+                HeadId::LN => self.is_known_positive(self.args_of(id)[0]),
+                HeadId::ATAN2 => {
+                    let args = self.args_of(id);
+                    self.is_known_real(args[0]) && self.is_known_real(args[1])
+                }
+                HeadId::AGM => {
+                    let args = self.args_of(id);
+                    self.is_known_positive(args[0]) && self.is_known_positive(args[1])
                 }
                 HeadId::ADD | HeadId::MUL => {
                     self.args_of(id).iter().all(|&a| self.is_known_real(a))
@@ -2249,11 +2245,30 @@ impl DagArena {
         }
     }
 
-    /// `chop(expr, tol)` (`SPEC.md` §4.3): replaces floats with `|f| < tol` by exact `0` across the DAG.
+    /// `chop(expr, tol)` (`SPEC.md` §4.4): replaces floats (`Float` and `BigFloat`) with `|f| < tol` by exact `0`.
     pub fn chop(&mut self, root: Value, tol: f64) -> Result<Value, EvalError> {
         if tol < 0.0 || tol.is_nan() {
             return Err(EvalError::DomainError("`chop` tolerance must be >= 0"));
         }
+        self.chop_value(root, Value::float(tol))
+    }
+
+    /// Generalized `chop` accepting any non-negative real numeric tolerance (`Float`, `BigFloat`, `Rational`, `Int`).
+    pub fn chop_value(&mut self, root: Value, tol: Value) -> Result<Value, EvalError> {
+        if !tol.is_number() {
+            return Err(EvalError::TypeError("`chop` tolerance must be numeric"));
+        }
+        match self.numeric_cmp(tol, Value::Int(0)) {
+            Some(Ordering::Less) | None => {
+                return Err(EvalError::DomainError("`chop` tolerance must be >= 0"));
+            }
+            _ => {}
+        }
+        let tol_f64_opt = match tol {
+            Value::Float(fl) => Some(fl.get()),
+            _ => None,
+        };
+
         enum ChopFrame {
             Visit(Value),
             PostExpr(Value, ExprId),
@@ -2270,12 +2285,24 @@ impl DagArena {
                     }
                     match cur {
                         Value::Float(fl) => {
-                            let out = if fl.get().abs() < tol {
-                                Value::Int(0)
+                            let below = if let Some(tf) = tol_f64_opt {
+                                fl.get().abs() < tf
                             } else {
-                                cur
+                                self.numeric_cmp(Value::float(fl.get().abs()), tol)
+                                    == Some(Ordering::Less)
                             };
-                            memo.insert(cur, out);
+                            memo.insert(cur, if below { Value::Int(0) } else { cur });
+                        }
+                        Value::BigFloat(bid) => {
+                            let below = if !self.bigfloat_val(bid).is_finite() {
+                                false
+                            } else if let Some(tf) = tol_f64_opt {
+                                self.bigfloat_val(bid).abs_lt_f64(tf)
+                            } else {
+                                let abs_v = self.abs(cur)?;
+                                self.numeric_cmp(abs_v, tol) == Some(Ordering::Less)
+                            };
+                            memo.insert(cur, if below { Value::Int(0) } else { cur });
                         }
                         Value::Expr(id) => {
                             stack.push(ChopFrame::PostExpr(cur, id));
@@ -2293,14 +2320,22 @@ impl DagArena {
                                 memo.insert(cur, cur);
                             }
                             ListBuffer::DenseFloat(sb) => {
-                                if !sb.as_slice().iter().any(|&x| x.abs() < tol) {
+                                let check_f = |arena: &DagArena, x: f64| -> bool {
+                                    if let Some(tf) = tol_f64_opt {
+                                        x.abs() < tf
+                                    } else {
+                                        arena.numeric_cmp(Value::float(x.abs()), tol)
+                                            == Some(Ordering::Less)
+                                    }
+                                };
+                                if !sb.as_slice().iter().any(|&x| check_f(self, x)) {
                                     memo.insert(cur, cur);
                                 } else {
                                     let vals: Vec<Value> = sb
                                         .as_slice()
                                         .iter()
                                         .map(|&x| {
-                                            if x.abs() < tol {
+                                            if check_f(self, x) {
                                                 Value::Int(0)
                                             } else {
                                                 Value::float(x)
@@ -2314,16 +2349,30 @@ impl DagArena {
                             ListBuffer::TensorFloat(tb) => {
                                 let mut any_chopped = false;
                                 tb.for_each_logical(|&x| {
-                                    if x.abs() < tol {
+                                    let hit = if let Some(tf) = tol_f64_opt {
+                                        x.abs() < tf
+                                    } else {
+                                        self.numeric_cmp(Value::float(x.abs()), tol)
+                                            == Some(Ordering::Less)
+                                    };
+                                    if hit {
                                         any_chopped = true;
                                     }
                                 });
                                 if !any_chopped {
                                     memo.insert(cur, cur);
                                 } else {
-                                    let out = self.map_elements(cur, |_, v| match v {
-                                        Value::Float(fl) if fl.get().abs() < tol => {
-                                            Ok(Value::Int(0))
+                                    let out = self.map_elements(cur, |arena, v| match v {
+                                        Value::Float(fl) => {
+                                            let hit = if let Some(tf) = tol_f64_opt {
+                                                fl.get().abs() < tf
+                                            } else {
+                                                arena.numeric_cmp(
+                                                    Value::float(fl.get().abs()),
+                                                    tol,
+                                                ) == Some(Ordering::Less)
+                                            };
+                                            Ok(if hit { Value::Int(0) } else { v })
                                         }
                                         other => Ok(other),
                                     })?;
@@ -2536,83 +2585,199 @@ impl DagArena {
         self.concrete_ord_cmp(lhs, rhs, |o| o != Ordering::Less)
     }
 
-    pub fn sin(&mut self, x: Value) -> Result<Value, EvalError> {
+    fn eval_unary_elem(
+        &mut self,
+        head: HeadId,
+        op: bignum::UnaryElemOp,
+        x: Value,
+    ) -> Result<Value, EvalError> {
         match x {
-            Value::Float(fl) => {
-                let res = fl.get().sin();
-                if res.is_nan() {
-                    Err(EvalError::DomainError("sin(x) is undefined for non-finite float"))
-                } else {
-                    Ok(Value::float(res))
-                }
+            Value::Float(fl) => op.eval_f64(fl.get()).map(Value::float),
+            Value::BigFloat(id) => {
+                let p = self.bigfloat_val(id).prec();
+                let bf = op.eval_bf(self.bigfloat_val(id), p)?;
+                Ok(self.intern_bigfloat(bf))
             }
-            v if v.is_exact_zero() => Ok(Value::Int(0)),
-            _ => self.intern_raw(HeadId::SIN, vec![x]).map(Value::Expr),
+            Value::Int(_) | Value::BigInt(_) | Value::Rational(_) | Value::Sym(_) | Value::Expr(_) => {
+                self.intern_raw(head, vec![x]).map(Value::Expr)
+            }
+            _ => Err(EvalError::TypeError(
+                "elementary math function expects a numeric or symbolic expression",
+            )),
         }
+    }
+
+    pub fn sin(&mut self, x: Value) -> Result<Value, EvalError> {
+        if x.is_exact_zero() {
+            return Ok(Value::Int(0));
+        }
+        self.eval_unary_elem(HeadId::SIN, bignum::UnaryElemOp::Sin, x)
     }
 
     pub fn cos(&mut self, x: Value) -> Result<Value, EvalError> {
-        match x {
-            Value::Float(fl) => {
-                let res = fl.get().cos();
-                if res.is_nan() {
-                    Err(EvalError::DomainError("cos(x) is undefined for non-finite float"))
-                } else {
-                    Ok(Value::float(res))
-                }
-            }
-            v if v.is_exact_zero() => Ok(Value::Int(1)),
-            _ => self.intern_raw(HeadId::COS, vec![x]).map(Value::Expr),
+        if x.is_exact_zero() {
+            return Ok(Value::Int(1));
         }
+        self.eval_unary_elem(HeadId::COS, bignum::UnaryElemOp::Cos, x)
+    }
+
+    pub fn tan(&mut self, x: Value) -> Result<Value, EvalError> {
+        if x.is_exact_zero() {
+            return Ok(Value::Int(0));
+        }
+        self.eval_unary_elem(HeadId::TAN, bignum::UnaryElemOp::Tan, x)
+    }
+
+    pub fn asin(&mut self, x: Value) -> Result<Value, EvalError> {
+        if x.is_exact_zero() {
+            return Ok(Value::Int(0));
+        }
+        self.eval_unary_elem(HeadId::ASIN, bignum::UnaryElemOp::Asin, x)
+    }
+
+    pub fn acos(&mut self, x: Value) -> Result<Value, EvalError> {
+        if x.is_exact_one() {
+            return Ok(Value::Int(0));
+        }
+        self.eval_unary_elem(HeadId::ACOS, bignum::UnaryElemOp::Acos, x)
+    }
+
+    pub fn atan(&mut self, x: Value) -> Result<Value, EvalError> {
+        if x.is_exact_zero() {
+            return Ok(Value::Int(0));
+        }
+        self.eval_unary_elem(HeadId::ATAN, bignum::UnaryElemOp::Atan, x)
+    }
+
+    pub fn atan2(&mut self, y: Value, x: Value) -> Result<Value, EvalError> {
+        if y.is_exact_zero() && x.is_exact_zero() {
+            return Err(EvalError::DomainError("atan2(0, 0) is undefined"));
+        }
+        if y.is_exact_zero() && self.is_known_positive(x) {
+            return Ok(Value::Int(0));
+        }
+        if y.is_number() && x.is_number() {
+            if matches!(y, Value::BigFloat(_)) || matches!(x, Value::BigFloat(_)) {
+                let ix =
+                    bignum::atan2_inexact_bf(self.num_ref(y).unwrap(), self.num_ref(x).unwrap())?;
+                return Ok(self.intern_inexact(ix));
+            }
+            if matches!(y, Value::Float(_)) || matches!(x, Value::Float(_)) {
+                let fy = self.as_f64_lossy(y).unwrap();
+                let fx = self.as_f64_lossy(x).unwrap();
+                return bignum::atan2_f64(fy, fx).map(Value::float);
+            }
+        }
+        let valid = |v: Value| v.is_number() || matches!(v, Value::Sym(_) | Value::Expr(_));
+        if !valid(y) || !valid(x) {
+            return Err(EvalError::TypeError(
+                "`atan2` expects numeric or symbolic expressions",
+            ));
+        }
+        self.intern_raw(HeadId::ATAN2, vec![y, x]).map(Value::Expr)
+    }
+
+    pub fn sinh(&mut self, x: Value) -> Result<Value, EvalError> {
+        if x.is_exact_zero() {
+            return Ok(Value::Int(0));
+        }
+        self.eval_unary_elem(HeadId::SINH, bignum::UnaryElemOp::Sinh, x)
+    }
+
+    pub fn cosh(&mut self, x: Value) -> Result<Value, EvalError> {
+        if x.is_exact_zero() {
+            return Ok(Value::Int(1));
+        }
+        self.eval_unary_elem(HeadId::COSH, bignum::UnaryElemOp::Cosh, x)
+    }
+
+    pub fn tanh(&mut self, x: Value) -> Result<Value, EvalError> {
+        if x.is_exact_zero() {
+            return Ok(Value::Int(0));
+        }
+        self.eval_unary_elem(HeadId::TANH, bignum::UnaryElemOp::Tanh, x)
+    }
+
+    pub fn asinh(&mut self, x: Value) -> Result<Value, EvalError> {
+        if x.is_exact_zero() {
+            return Ok(Value::Int(0));
+        }
+        self.eval_unary_elem(HeadId::ASINH, bignum::UnaryElemOp::Asinh, x)
+    }
+
+    pub fn acosh(&mut self, x: Value) -> Result<Value, EvalError> {
+        if x.is_exact_one() {
+            return Ok(Value::Int(0));
+        }
+        self.eval_unary_elem(HeadId::ACOSH, bignum::UnaryElemOp::Acosh, x)
+    }
+
+    pub fn atanh(&mut self, x: Value) -> Result<Value, EvalError> {
+        if x.is_exact_zero() {
+            return Ok(Value::Int(0));
+        }
+        if x.is_exact_one() || x == Value::Int(-1) {
+            return Err(EvalError::DomainError("atanh(±1) is undefined"));
+        }
+        self.eval_unary_elem(HeadId::ATANH, bignum::UnaryElemOp::Atanh, x)
     }
 
     pub fn exp(&mut self, x: Value) -> Result<Value, EvalError> {
-        match x {
-            Value::Float(fl) => {
-                let res = fl.get().exp();
-                if res.is_nan() {
-                    Err(EvalError::DomainError("exp(NaN) is undefined"))
-                } else {
-                    Ok(Value::float(res))
-                }
-            }
-            v if v.is_exact_zero() => Ok(Value::Int(1)),
-            _ => self.intern_raw(HeadId::EXP, vec![x]).map(Value::Expr),
+        if x.is_exact_zero() {
+            return Ok(Value::Int(1));
         }
+        self.eval_unary_elem(HeadId::EXP, bignum::UnaryElemOp::Exp, x)
     }
 
     pub fn ln(&mut self, x: Value) -> Result<Value, EvalError> {
-        match x {
-            v if v.is_exact_zero() => Err(EvalError::DomainError("ln(0) is undefined")),
-            v if v.is_exact_one() => Ok(Value::Int(0)),
-            Value::Float(fl) => {
-                if fl.get().is_nan() || fl.get() <= 0.0 {
-                    Err(EvalError::DomainError("ln(x) for real float x <= 0 is undefined"))
-                } else {
-                    Ok(Value::float(fl.get().ln()))
-                }
-            }
-            _ => self.intern_raw(HeadId::LN, vec![x]).map(Value::Expr),
+        if x.is_exact_zero() {
+            return Err(EvalError::DomainError("ln(0) is undefined"));
         }
+        if x.is_exact_one() {
+            return Ok(Value::Int(0));
+        }
+        self.eval_unary_elem(HeadId::LN, bignum::UnaryElemOp::Ln, x)
     }
 
     /// Exact/numeric absolute value `abs(x)` (`SPEC.md` §2.3 & §4.4).
     pub fn abs(&mut self, x: Value) -> Result<Value, EvalError> {
         match x {
-            Value::Int(n) => {
-                if let Some(a) = n.checked_abs() {
-                    Ok(Value::Int(a))
+            Value::Int(n) => match n.checked_abs() {
+                Some(a) => Ok(Value::Int(a)),
+                None => Ok(self.int_from_i128(-(n as i128))),
+            },
+            Value::BigInt(id) => {
+                if !self.bigint_val(id).is_negative() {
+                    Ok(x)
                 } else {
-                    Value::rational(-(n as i128), 1)
+                    let pos = self.bigint_val(id).abs();
+                    Ok(self.intern_bigint(pos))
                 }
             }
-            Value::Rational(r) => Ok(Value::from_rational(Rational::new(r.num.abs(), r.den)?)),
+            Value::Rational(id) => {
+                if !self.rat_val(id).is_negative() {
+                    Ok(x)
+                } else {
+                    let pos = self.rat_val(id).abs();
+                    Ok(self.intern_rat(pos))
+                }
+            }
             Value::Float(fl) => {
                 if fl.get().is_nan() {
                     Err(EvalError::DomainError("abs(NaN) is undefined"))
                 } else {
                     Ok(Value::float(fl.get().abs()))
                 }
+            }
+            Value::BigFloat(id) => {
+                if self.bigfloat_val(id).is_nan() {
+                    return Err(EvalError::DomainError("abs(NaN) is undefined"));
+                }
+                if !self.bigfloat_val(id).is_negative() {
+                    return Ok(x);
+                }
+                let neg = self.bigfloat_val(id).negate();
+                Ok(self.intern_bigfloat(neg))
             }
             Value::Sym(_) | Value::Expr(_) => {
                 if self.is_known_positive(x) {
@@ -2629,41 +2794,82 @@ impl DagArena {
 
     /// Exact/symbolic/floating-point principal square root `sqrt(x)` (`SPEC.md` §4.4).
     pub fn sqrt(&mut self, x: Value) -> Result<Value, EvalError> {
-        fn exact_u128_sqrt(n: u128) -> Option<u128> {
-            if n <= 1 {
-                return Some(n);
-            }
-            let mut r = (n as f64).sqrt() as u128;
-            if r == 0 {
-                r = 1;
-            }
-            while r > n / r {
-                r = (r + n / r) / 2;
-            }
-            while (r + 1) <= n / (r + 1) {
-                r += 1;
-            }
-            (r * r == n).then_some(r)
-        }
-
         match x {
-            Value::Int(n) if n >= 0 => {
-                if let Some(root) = exact_u128_sqrt(n as u128) {
-                    return Ok(Value::Int(root as i64));
-                }
+            Value::Float(fl) => return bignum::UnaryElemOp::Sqrt.eval_f64(fl.get()).map(Value::float),
+            Value::BigFloat(id) => {
+                let p = self.bigfloat_val(id).prec();
+                let bf = bignum::UnaryElemOp::Sqrt.eval_bf(self.bigfloat_val(id), p)?;
+                return Ok(self.intern_bigfloat(bf));
             }
-            Value::Rational(r) if r.num >= 0 => {
-                if let (Some(rn), Some(rd)) = (
-                    exact_u128_sqrt(r.num as u128),
-                    exact_u128_sqrt(r.den as u128),
-                ) {
-                    return Value::rational(rn as i128, rd as i128);
+            _ if x.is_exact_number() => {
+                if let Some(ex) = bignum::try_exact_sqrt(self.num_ref(x).unwrap()) {
+                    return Ok(self.intern_exact(ex));
                 }
             }
             _ => {}
         }
-        let half = Value::rational(1, 2)?;
+        let half = self.rational(1, 2)?;
         self.pow(x, half)
+    }
+
+    /// Exact/symbolic/floating-point real cube root `cbrt(x)` (`SPEC.md` §4.4).
+    pub fn cbrt(&mut self, x: Value) -> Result<Value, EvalError> {
+        if x.is_exact_number() {
+            if let Some(ex) = bignum::try_exact_cbrt(self.num_ref(x).unwrap()) {
+                return Ok(self.intern_exact(ex));
+            }
+        }
+        self.eval_unary_elem(HeadId::CBRT, bignum::UnaryElemOp::Cbrt, x)
+    }
+
+    /// Arithmetic-geometric mean `agm(x, y)` (`SPEC.md` §4.4).
+    pub fn agm(&mut self, x: Value, y: Value) -> Result<Value, EvalError> {
+        let valid = |v: Value| v.is_number() || matches!(v, Value::Sym(_) | Value::Expr(_));
+        if !valid(x) || !valid(y) {
+            return Err(EvalError::TypeError(
+                "`agm` expects numeric or symbolic expressions",
+            ));
+        }
+        if x.is_number() && y.is_number() {
+            if matches!(x, Value::BigFloat(_)) || matches!(y, Value::BigFloat(_)) {
+                let ix =
+                    bignum::agm_inexact_bf(self.num_ref(x).unwrap(), self.num_ref(y).unwrap())?;
+                return Ok(self.intern_inexact(ix));
+            }
+            if matches!(x, Value::Float(_)) || matches!(y, Value::Float(_)) {
+                let fx = self.as_f64_lossy(x).unwrap();
+                let fy = self.as_f64_lossy(y).unwrap();
+                return bignum::agm_f64(fx, fy).map(Value::float);
+            }
+            if self.numeric_cmp(x, Value::Int(0)) == Some(Ordering::Less)
+                || self.numeric_cmp(y, Value::Int(0)) == Some(Ordering::Less)
+            {
+                return Err(EvalError::DomainError(
+                    "agm(x, y) for real inputs requires x >= 0 and y >= 0",
+                ));
+            }
+            if x.is_exact_zero() || y.is_exact_zero() {
+                return Ok(Value::Int(0));
+            }
+            if self.logical_eq(x, y) {
+                return Ok(x);
+            }
+        } else {
+            if (x.is_exact_zero() && self.is_known_positive(y))
+                || (y.is_exact_zero() && self.is_known_positive(x))
+            {
+                return Ok(Value::Int(0));
+            }
+            if self.logical_eq(x, y) && self.is_known_positive(x) {
+                return Ok(x);
+            }
+        }
+        let (a, b) = if self.total_cmp(x, y) == Ordering::Greater {
+            (y, x)
+        } else {
+            (x, y)
+        };
+        self.intern_raw(HeadId::AGM, vec![a, b]).map(Value::Expr)
     }
 
     /// Canonical `piecewise` constructor (`SPEC.md` §6):
@@ -2729,8 +2935,14 @@ impl DagArena {
                         Value::Int(n) => {
                             memo.insert(cur, Value::float(n as f64));
                         }
-                        Value::Rational(r) => {
-                            memo.insert(cur, Value::float(r.to_f64()));
+                        Value::BigInt(id) => {
+                            memo.insert(cur, Value::float(self.bigint_val(id).to_f64()));
+                        }
+                        Value::Rational(id) => {
+                            memo.insert(cur, Value::float(self.rat_val(id).to_f64()));
+                        }
+                        Value::BigFloat(id) => {
+                            memo.insert(cur, Value::float(self.bigfloat_val(id).to_f64()));
                         }
                         Value::Expr(id) => {
                             if self.node(id).head == HeadId::PI
@@ -2814,6 +3026,238 @@ impl DagArena {
         Ok(memo[&root])
     }
 
+    /// Evaluates symbolic constants (`pi`) and exact subtrees in `malachite::Float` at `target_bits`
+    /// precision using `target_bits + EVAL_BF_GUARD_BITS` internal guard bits before rounding the
+    /// output to `target_bits` (`SPEC.md` §4.4; Stage 6+ Model C adaptive ball seam).
+    pub fn eval_bf(&mut self, root: Value, target_bits: u64) -> Result<Value, EvalError> {
+        let target_bits = bignum::validate_prec_bits(target_bits)?;
+        let work_bits = target_bits.saturating_add(bignum::EVAL_BF_GUARD_BITS);
+
+        enum BfFrame {
+            Visit(Value),
+            PostExpr(Value, ExprId),
+            PostList(Value, Vec<Value>),
+        }
+
+        let mut memo: HashMap<Value, Value> = HashMap::new();
+        let mut stack = vec![BfFrame::Visit(root)];
+
+        while let Some(frame) = stack.pop() {
+            match frame {
+                BfFrame::Visit(cur) => {
+                    if memo.contains_key(&cur) {
+                        continue;
+                    }
+                    match cur {
+                        Value::Int(n) => {
+                            let bf = BigFloatVal::from_i64(n, work_bits);
+                            memo.insert(cur, self.intern_bigfloat(bf));
+                        }
+                        Value::BigInt(id) => {
+                            let bf = BigFloatVal::from_bigint(self.bigint_val(id), work_bits);
+                            memo.insert(cur, self.intern_bigfloat(bf));
+                        }
+                        Value::Rational(id) => {
+                            let bf = BigFloatVal::from_rat(self.rat_val(id), work_bits);
+                            memo.insert(cur, self.intern_bigfloat(bf));
+                        }
+                        Value::Float(fl) => {
+                            if target_bits < 53 {
+                                let bf = BigFloatVal::from_f64(fl.get(), target_bits);
+                                memo.insert(cur, self.intern_bigfloat(bf));
+                            } else {
+                                memo.insert(cur, cur);
+                            }
+                        }
+                        Value::BigFloat(id) => {
+                            if self.bigfloat_val(id).prec() > work_bits {
+                                let rounded = self.bigfloat_val(id).round_to_prec(work_bits);
+                                memo.insert(cur, self.intern_bigfloat(rounded));
+                            } else {
+                                memo.insert(cur, cur);
+                            }
+                        }
+                        Value::Expr(id) => {
+                            if self.node(id).head == HeadId::PI
+                                && self.node(id).args.len == 0
+                                && self.node(id).kwargs.len == 0
+                            {
+                                let bf = BigFloatVal::pi(work_bits);
+                                memo.insert(cur, self.intern_bigfloat(bf));
+                            } else {
+                                stack.push(BfFrame::PostExpr(cur, id));
+                                for &(_, kv) in self.kwargs_of(id).iter().rev() {
+                                    stack.push(BfFrame::Visit(kv));
+                                }
+                                for &a in self.args_of(id).iter().rev() {
+                                    stack.push(BfFrame::Visit(a));
+                                }
+                            }
+                        }
+                        Value::List(lid) => match &self.lists[lid.0 as usize].buffer {
+                            ListBuffer::RuleSet(..) => {
+                                memo.insert(cur, cur);
+                            }
+                            _ => {
+                                let children = self.list_children_values(lid);
+                                for &c in children.iter().rev() {
+                                    stack.push(BfFrame::Visit(c));
+                                }
+                                stack.push(BfFrame::PostList(cur, children));
+                            }
+                        },
+                        atom => {
+                            memo.insert(atom, atom);
+                        }
+                    }
+                }
+                BfFrame::PostExpr(cur, id) => {
+                    if memo.contains_key(&cur) {
+                        continue;
+                    }
+                    let head = self.node(id).head;
+                    let orig_args = self.args_of(id).to_vec();
+                    let orig_kwargs = self.kwargs_of(id).to_vec();
+                    let mut new_args = Vec::with_capacity(orig_args.len());
+                    for a in orig_args {
+                        new_args.push(memo[&a]);
+                    }
+                    let mut new_kwargs = Vec::with_capacity(orig_kwargs.len());
+                    for (k, v) in orig_kwargs {
+                        new_kwargs.push((k, memo[&v]));
+                    }
+                    let out = self.app_with_kwargs(head, new_args, new_kwargs)?;
+                    memo.insert(cur, out);
+                }
+                BfFrame::PostList(cur, orig) => {
+                    if memo.contains_key(&cur) {
+                        continue;
+                    }
+                    let mut new_items = Vec::with_capacity(orig.len());
+                    for it in orig {
+                        new_items.push(memo[&it]);
+                    }
+                    let out = self.make_list(new_items);
+                    memo.insert(cur, out);
+                }
+            }
+        }
+
+        let work_val = memo[&root];
+        self.round_guard_bigfloats(work_val, target_bits)
+    }
+
+    /// Rounds any `BigFloat` leaf with `prec > target_bits` (from guard-bit evaluation) down to `target_bits`.
+    fn round_guard_bigfloats(&mut self, root: Value, target_bits: u64) -> Result<Value, EvalError> {
+        enum RoundFrame {
+            Visit(Value),
+            PostExpr(Value, ExprId),
+            PostList(Value, Vec<Value>),
+        }
+
+        let mut memo: HashMap<Value, Value> = HashMap::new();
+        let mut stack = vec![RoundFrame::Visit(root)];
+        while let Some(frame) = stack.pop() {
+            match frame {
+                RoundFrame::Visit(cur) => {
+                    if memo.contains_key(&cur) {
+                        continue;
+                    }
+                    match cur {
+                        Value::BigFloat(id) => {
+                            if self.bigfloat_val(id).prec() > target_bits {
+                                let r = self.bigfloat_val(id).round_to_prec(target_bits);
+                                memo.insert(cur, self.intern_bigfloat(r));
+                            } else {
+                                memo.insert(cur, cur);
+                            }
+                        }
+                        Value::Expr(id) => {
+                            stack.push(RoundFrame::PostExpr(cur, id));
+                            for &(_, kv) in self.kwargs_of(id).iter().rev() {
+                                stack.push(RoundFrame::Visit(kv));
+                            }
+                            for &a in self.args_of(id).iter().rev() {
+                                stack.push(RoundFrame::Visit(a));
+                            }
+                        }
+                        Value::List(lid) => match &self.lists[lid.0 as usize].buffer {
+                            ListBuffer::DenseInt(_)
+                            | ListBuffer::DenseFloat(_)
+                            | ListBuffer::TensorInt(_)
+                            | ListBuffer::TensorFloat(_)
+                            | ListBuffer::RuleSet(..) => {
+                                memo.insert(cur, cur);
+                            }
+                            _ => {
+                                let children = self.list_children_values(lid);
+                                for &c in children.iter().rev() {
+                                    stack.push(RoundFrame::Visit(c));
+                                }
+                                stack.push(RoundFrame::PostList(cur, children));
+                            }
+                        },
+                        atom => {
+                            memo.insert(atom, atom);
+                        }
+                    }
+                }
+                RoundFrame::PostExpr(cur, id) => {
+                    if memo.contains_key(&cur) {
+                        continue;
+                    }
+                    let head = self.node(id).head;
+                    let orig_args = self.args_of(id).to_vec();
+                    let orig_kwargs = self.kwargs_of(id).to_vec();
+                    let mut changed = false;
+                    let mut new_args = Vec::with_capacity(orig_args.len());
+                    for a in orig_args {
+                        let ma = memo[&a];
+                        if ma != a {
+                            changed = true;
+                        }
+                        new_args.push(ma);
+                    }
+                    let mut new_kwargs = Vec::with_capacity(orig_kwargs.len());
+                    for (k, v) in orig_kwargs {
+                        let mv = memo[&v];
+                        if mv != v {
+                            changed = true;
+                        }
+                        new_kwargs.push((k, mv));
+                    }
+                    let out = if changed {
+                        self.app_with_kwargs(head, new_args, new_kwargs)?
+                    } else {
+                        cur
+                    };
+                    memo.insert(cur, out);
+                }
+                RoundFrame::PostList(cur, orig) => {
+                    if memo.contains_key(&cur) {
+                        continue;
+                    }
+                    let mut changed = false;
+                    let mut new_items = Vec::with_capacity(orig.len());
+                    for it in orig {
+                        let mit = memo[&it];
+                        if mit != it {
+                            changed = true;
+                        }
+                        new_items.push(mit);
+                    }
+                    let out = if changed {
+                        self.make_list(new_items)
+                    } else {
+                        cur
+                    };
+                    memo.insert(cur, out);
+                }
+            }
+        }
+        Ok(memo[&root])
+    }
+
     fn pop_1(head_name: &'static str, mut args: Vec<Value>) -> Result<Value, EvalError> {
         if args.len() != 1 {
             return Err(EvalError::ArityError {
@@ -2879,6 +3323,50 @@ impl DagArena {
                 let x = Self::pop_1("cos", args)?;
                 self.cos(x)
             }
+            HeadId::TAN => {
+                let x = Self::pop_1("tan", args)?;
+                self.tan(x)
+            }
+            HeadId::ASIN => {
+                let x = Self::pop_1("asin", args)?;
+                self.asin(x)
+            }
+            HeadId::ACOS => {
+                let x = Self::pop_1("acos", args)?;
+                self.acos(x)
+            }
+            HeadId::ATAN => {
+                let x = Self::pop_1("atan", args)?;
+                self.atan(x)
+            }
+            HeadId::ATAN2 => {
+                let (y, x) = Self::pop_2("atan2", args)?;
+                self.atan2(y, x)
+            }
+            HeadId::SINH => {
+                let x = Self::pop_1("sinh", args)?;
+                self.sinh(x)
+            }
+            HeadId::COSH => {
+                let x = Self::pop_1("cosh", args)?;
+                self.cosh(x)
+            }
+            HeadId::TANH => {
+                let x = Self::pop_1("tanh", args)?;
+                self.tanh(x)
+            }
+            HeadId::ASINH => {
+                let x = Self::pop_1("asinh", args)?;
+                self.asinh(x)
+            }
+            HeadId::ACOSH => {
+                let x = Self::pop_1("acosh", args)?;
+                self.acosh(x)
+            }
+            HeadId::ATANH => {
+                let x = Self::pop_1("atanh", args)?;
+                self.atanh(x)
+            }
             HeadId::EXP => {
                 let x = Self::pop_1("exp", args)?;
                 self.exp(x)
@@ -2886,6 +3374,14 @@ impl DagArena {
             HeadId::LN => {
                 let x = Self::pop_1("ln", args)?;
                 self.ln(x)
+            }
+            HeadId::CBRT => {
+                let x = Self::pop_1("cbrt", args)?;
+                self.cbrt(x)
+            }
+            HeadId::AGM => {
+                let (x, y) = Self::pop_2("agm", args)?;
+                self.agm(x, y)
             }
             HeadId::INDEX => {
                 if args.len() < 2 {
@@ -3161,13 +3657,8 @@ impl DagArena {
     fn format_atom(&self, v: Value) -> String {
         match v {
             Value::Int(n) => n.to_string(),
-            Value::Rational(r) => {
-                if r.den == 1 {
-                    r.num.to_string()
-                } else {
-                    format!("{}/{}", r.num, r.den)
-                }
-            }
+            Value::BigInt(id) => self.bigint_val(id).to_string(),
+            Value::Rational(id) => self.rat_val(id).to_string(),
             Value::Float(fl) => {
                 let s = format!("{}", fl.get());
                 if s.contains('.') || s.contains('e') || s.contains('E') || !fl.get().is_finite() {
@@ -3176,6 +3667,7 @@ impl DagArena {
                     format!("{s}.0")
                 }
             }
+            Value::BigFloat(id) => self.bigfloat_val(id).to_string(),
             Value::Bool(b) => b.to_string(),
             Value::Str(sid) => format!("{:?}", self.resolve_str(sid)),
             Value::Sym(sid) => self.sym_meta(sid).name.clone(),
@@ -3221,12 +3713,13 @@ impl DagArena {
         }
     }
 
-    fn needs_pow_parens(v: Value) -> bool {
+    fn needs_pow_parens(&self, v: Value) -> bool {
         match v {
-            Value::Expr(_) => true,
-            Value::Rational(r) => r.den != 1 || r.num < 0,
+            Value::Expr(_) | Value::Rational(_) => true,
             Value::Int(n) => n < 0,
+            Value::BigInt(id) => self.bigint_val(id).is_negative(),
             Value::Float(fl) => fl.get() < 0.0,
+            Value::BigFloat(id) => self.bigfloat_val(id).is_negative(),
             _ => false,
         }
     }
@@ -3268,12 +3761,12 @@ impl DagArena {
                 let e = args[1];
                 let b_raw = self.lookup_formatted(b, expr_memo, list_memo);
                 let e_raw = self.lookup_formatted(e, expr_memo, list_memo);
-                let b_str = if Self::needs_pow_parens(b) {
+                let b_str = if self.needs_pow_parens(b) {
                     format!("({b_raw})")
                 } else {
                     b_raw
                 };
-                let e_str = if Self::needs_pow_parens(e) {
+                let e_str = if self.needs_pow_parens(e) {
                     format!("({e_raw})")
                 } else {
                     e_raw
@@ -3477,7 +3970,8 @@ mod tests {
         let one_third = arena.div(Value::int(1), Value::int(3)).unwrap();
         let one_sixth = arena.div(Value::int(1), Value::int(6)).unwrap();
         let half = arena.add(one_third, one_sixth).unwrap();
-        assert_eq!(half, Value::rational(1, 2).unwrap());
+        let expected_half = arena.rational(1, 2).unwrap();
+        assert_eq!(half, expected_half);
 
         let one = arena.add(half, half).unwrap();
         assert_eq!(one, Value::int(1));
@@ -3501,7 +3995,7 @@ mod tests {
         let mut arena = DagArena::new();
         let x = arena.sym("x");
         let p = arena.decl_sym("p", Domain::Positive);
-        let half = Value::rational(1, 2).unwrap();
+        let half = arena.rational(1, 2).unwrap();
 
         let x2 = arena.pow(x, Value::int(2)).unwrap();
         let x3 = arena.pow(x, Value::int(3)).unwrap();
@@ -3707,7 +4201,7 @@ mod tests {
         let expected_prod = arena.mul(a2, b).unwrap();
         assert_eq!(prod, expected_prod);
 
-        let third = Value::rational(1, 3).unwrap();
+        let third = arena.rational(1, 3).unwrap();
         let y = arena.pow(a2, third).unwrap();
         let y_times_a = arena.mul(y, a).unwrap();
         let y_sq = arena.mul(y, y).unwrap();
@@ -3718,18 +4212,18 @@ mod tests {
 
     #[test]
     fn regression_exact_rational_and_mixed_float_total_order() {
-        let arena = DagArena::new();
+        let mut arena = DagArena::new();
 
         let big = 1_i128 << 100;
-        let r_small = Rational::new(big + 1, big + 2).unwrap();
-        let r_large = Rational::new(big + 2, big + 3).unwrap();
-        assert!(r_small < r_large);
-        assert!(r_large > r_small);
+        let r_small = arena.rational(big + 1, big + 2).unwrap();
+        let r_large = arena.rational(big + 2, big + 3).unwrap();
+        assert!(arena.concrete_lt(r_small, r_large).unwrap());
+        assert!(arena.concrete_gt(r_large, r_small).unwrap());
 
         let p53 = 1_i128 << 53;
         let p52 = 1_i128 << 52;
-        let r1 = Value::from_rational(Rational::new(p53 + 3, p53 + 1).unwrap());
-        let r2 = Value::from_rational(Rational::new(p52 + 1, p52).unwrap());
+        let r1 = arena.rational(p53 + 3, p53 + 1).unwrap();
+        let r2 = arena.rational(p52 + 1, p52).unwrap();
         let f = Value::float(1.0 + f64::EPSILON);
 
         assert_eq!(arena.numeric_cmp(r1, r2), Some(Ordering::Less));

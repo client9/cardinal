@@ -11,16 +11,21 @@ Use `/tmp/cardinal-target` so Cargo lockfiles work cleanly inside the default sa
 cargo test --target-dir /tmp/cardinal-target
 cargo clippy --target-dir /tmp/cardinal-target --all-targets -- -D warnings
 ```
-Keep `[dependencies]` in `Cargo.toml` empty (zero external crates) through Stages 1–4.
+Keep `[dependencies]` in `Cargo.toml` empty (zero external crates) through Stages 1–4; Stage 5 adds `malachite` (isolated inside `src/bignum.rs`) and a zero-CLI-dep `src/bin/cardinal.rs` one-shot runner.
 
 ## Project Status
 - **Stage 1, Stage 2 & Stage 2.5 (v0.4 Runtime Foundations): COMPLETE**
 - **Stage 3 (v0.4 Surface Compiler — Lexer, Pratt Parser & Scope/Pin/`_` Resolver): COMPLETE**
-- **Stage 4 (v0.4 AST/HIR Evaluator, Closures, Builtins & Zero-Copy Slicing): COMPLETE** (`33/33` tests passing, zero clippy warnings).
-- **Stage 5 (NEXT):** CLI, REPL, LSP Diagnostics & External Math Backends (`BigInt` / `malachite`, `egg`, `faer`).
+- **Stage 4 (v0.4 AST/HIR Evaluator, Closures, Builtins & Zero-Copy Slicing): COMPLETE**
+- **Stage 5 (One-Shot CLI & `malachite` Arbitrary-Precision Numeric Tower): COMPLETE** (`40/40` unit, acceptance & CLI tests passing, zero clippy warnings):
+  - **Stage 5A:** One-shot CLI (`src/bin/cardinal.rs`: `<file.cdl>`, `-e`, piped `stdin`, pure `last_value` `stdout`, `file:line:col` caret `stderr` diagnostics).
+  - **Stage 5B:** `malachite` arbitrary-precision `BigInt`, `Rational`, and Model A `BigFloat` ($\min(p_1, p_2)$ precision propagation across `f64` at $p=53$ and `BigFloat(p)`, $>17$-digit float literals, `bf`, `eval_bf`, `prec_bits`, `16 B` `Copy` `Value`) + full elementary suite (`tan`, `asin`..`atanh`, `atan2`, `cbrt`, `agm`).
+- **Stage 6+ (NEXT — `ARCHITECTURE_HANDOFF.md` §10):** Model C Certified Ball Arithmetic (`[mid ± rad]` adaptive `eval_bf` + optional `Ball` type), Persistent REPL, I/O + `Result` + `import`, Multi-Error LSP, and `egg` / Linear Algebra (`faer` + exact Bareiss).
 
 ## Source Module Map (`src/`)
-- `src/lib.rs`: `DagArena`, `Value` (`Int`, `Rational`, `Float`, `Bool`, `Str`, `Sym`, `Expr`, `List`, `Rule`, `Builtin`), `HeadId` (`ADD`..`PIECEWISE`), `Domain`, `EvalError`, exact `Rational`/`cmp_rational_f64`, `total_cmp`, `logical_eq`, AC canonicalizer (`add_many`, `mul_many`, `pow`, `abs`, `sqrt`, `pi`, `piecewise`, `eval_f64`), `chop`, `pipe` / `pipe_chain`, `range_inclusive`, `format_value`.
+- `src/lib.rs`: `DagArena`, 16-byte `Value` (`Int`, `BigInt`, `Rational`, `Float`, `BigFloat`, `Bool`, `Str`, `Sym`, `Expr`, `List`, `Rule`, `Builtin`), `HeadId` (`ADD`..`AGM`), `Domain`, `EvalError`, `total_cmp`, `logical_eq`, AC canonicalizer (`add_many`, `mul_many`, `pow`, `abs`, `sqrt`, `cbrt`, `agm`, `pi`, `piecewise`, `eval_f64`, `eval_bf`, `bf_convert`, `prec_bits`), `chop` / `chop_value`, `pipe` / `pipe_chain`, `range_inclusive`, `format_value`.
+- `src/bignum.rs`: Private `malachite` (`Integer`, `Rational`, `Float`, `ComparableFloat`) seam (`BigIntVal`, `BigRatVal`, `BigFloatVal`), exact arithmetic & roots, Model A $\min(p_1, p_2)$ precision propagation, 18 elementary math intrinsics, decimal string parsing, and `digits_to_bits` / `bits_to_display_digits`.
+- `src/bin/cardinal.rs`: Zero-CLI-dep one-shot `cardinal` runner (`<file.cdl>`, `-e`, piped `stdin`, pure `last_value` `stdout`, `file:line:col` caret `stderr` diagnostics).
 - `src/lexer.rs`: `Span` (`line_col`), `TokenKind`, `Token` (`adjacent_to_prev`, `had_newline_before`), `LexError`, `tokenize` (handling `2x`/`2exp(x)`/`2e-x` adjacency, `1..5` vs scientific floats, and nested `/* ... */` comments).
 - `src/ast.rs`: Surface AST (`Module`, `Stmt`, `Block`, `Expr`, `PatAst`, `ParamAst`, `RuleLhsAst`) and static diagnostics (`CompileError`, `CompileWarning::PatternShadowsSymbol`).
 - `src/parser.rs`: EBNF v0.4 Pratt parser (`parse_module`, `parse_expr`) implementing full v0.4 precedence (`Postfix > ^ > Juxtaposition > Unary > * / > + - > .. > Cmp > && > || > | > =>`), inline `piecewise([...])` branch parsing, pattern lowering (including `-2x` and exact `1/2` literal folding), and multi-line statement/pipeline disambiguation.
@@ -34,7 +39,7 @@ Keep `[dependencies]` in `Cargo.toml` empty (zero external crates) through Stage
 
 ## Non-Negotiable Invariants
 1. **Strict Lexical Scoping & Zero `HoldAll`:** Undeclared identifiers are compile errors; all iteration/dummy-variable APIs use eager evaluation + `=>` rules/HOAS.
-2. **Strict `0` vs. `0.0`:** Exact `Int(0)` annihilates (`0 * x -> 0`); inexact `Float(0.0)` preserves symbolic structure (`0.0 * x -> Mul(0.0, x)`). Never coerce mixed `0` / `0.0` rows to `TensorFloat` (use `TensorGeneric`).
+2. **Strict `0` vs. `0.0`:** Exact `Int(0)` annihilates (`0 * x -> 0`); inexact `0.0` (`Float(0.0)` and `BigFloat(0.0, prec=p)`) preserves symbolic structure (`0.0 * x -> Mul(0.0, x)`). Never coerce mixed `0` / `0.0` rows to `TensorFloat` (use `TensorGeneric`).
 3. **Unified `=>` Callables:** Direct calls (`f(...)` / `call_callable`) raise `MatchError` / `ArityMismatch` / `UnknownKeywordArg` on miss; tree rewrites (`rewrite*`) leave unmatched nodes untouched; `subst` rejects unpinned wildcards (`UnpinnedSubstTarget`).
 4. **Strict Unary `|` & Flat `_`:** `lhs | rhs` lowers strictly to unary `rhs(lhs)`. Direct call-arg `_` desugars left-to-right (`f(_, b)` -> `__p1 => f(__p1, b)`); nested `_` (`map(_, _[1]^2)`) or bare expression `_` is a compile-time error. On `=>` LHS, `_` is `Pat::Any`.
 5. **1-Based Inclusive `..`, `end` & Zero-Copy Slicing:** `a..b` binds looser than `+`/`-` (`1..5 -> [1, 2, 3, 4, 5]`; non-unit steps use `range(a, b, step: s)`). Inside `target[...]`, `end` binds per axis and `a..b` lowers via `IndexArg` / `index_with_end` to $O(1)$ zero-copy `SliceBuf`/`StridedBuf` views (`a > b -> []`; `a <= b` strictly bounds-checked), while `..rest` in pattern position is `Pat::Rest`.

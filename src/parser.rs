@@ -21,7 +21,7 @@ use crate::ast::{
     Module, ParamAst, PatAst, PatAstKind, RuleLhsAst, Stmt, SymBind, UnaryOp,
 };
 use crate::lexer::{tokenize, Span, Token, TokenKind};
-use crate::Rational;
+use crate::{BigIntVal, BigRatVal};
 
 // Binding power levels
 const BP_NONE: u8 = 0;
@@ -495,14 +495,30 @@ impl Parser {
         match tok.kind {
             TokenKind::Int(raw) => {
                 self.advance();
-                let n = i64::try_from(raw)
-                    .map_err(|_| CompileError::IntegerLiteralOverflow { span: tok.span })?;
-                let num_expr = Expr::new(ExprKind::Int(n), tok.span);
+                let kind = match i64::try_from(raw) {
+                    Ok(n) => ExprKind::Int(n),
+                    Err(_) => ExprKind::BigInt(BigIntVal::from_u128(raw)),
+                };
+                let num_expr = Expr::new(kind, tok.span);
+                self.maybe_parse_juxtaposition(num_expr)
+            }
+            TokenKind::BigInt(digits) => {
+                self.advance();
+                let bi = BigIntVal::parse_decimal(&digits)
+                    .ok_or(CompileError::IntegerLiteralOverflow { span: tok.span })?;
+                let num_expr = Expr::new(ExprKind::BigInt(bi), tok.span);
                 self.maybe_parse_juxtaposition(num_expr)
             }
             TokenKind::Float(v) => {
                 self.advance();
                 let num_expr = Expr::new(ExprKind::Float(v), tok.span);
+                self.maybe_parse_juxtaposition(num_expr)
+            }
+            TokenKind::BigFloat { raw, bits } => {
+                self.advance();
+                let bf = crate::bignum::parse_decimal_bigfloat(&raw, bits)
+                    .map_err(|_| CompileError::IntegerLiteralOverflow { span: tok.span })?;
+                let num_expr = Expr::new(ExprKind::BigFloat(bf), tok.span);
                 self.maybe_parse_juxtaposition(num_expr)
             }
             TokenKind::True => {
@@ -992,28 +1008,38 @@ fn flatten_mul_pat(pat: PatAst, out: &mut Vec<PatAst>) {
 
 fn negate_pat(pat: PatAst, full_span: Span) -> Result<PatAst, CompileError> {
     match pat.kind {
-        PatAstKind::Int(n) => {
-            let neg = n
-                .checked_neg()
-                .ok_or(CompileError::IntegerLiteralOverflow { span: full_span })?;
-            Ok(PatAst::new(PatAstKind::Int(neg), full_span))
+        PatAstKind::Int(n) => match n.checked_neg() {
+            Some(neg) => Ok(PatAst::new(PatAstKind::Int(neg), full_span)),
+            None => Ok(PatAst::new(
+                PatAstKind::BigInt(BigIntVal::from_i128(-(n as i128))),
+                full_span,
+            )),
+        },
+        PatAstKind::BigInt(bi) => {
+            let neg = bi.neg();
+            if let Some(i) = neg.try_to_i64() {
+                Ok(PatAst::new(PatAstKind::Int(i), full_span))
+            } else {
+                Ok(PatAst::new(PatAstKind::BigInt(neg), full_span))
+            }
         }
         PatAstKind::Float(v) => Ok(PatAst::new(
             PatAstKind::Float(if v == 0.0 { 0.0 } else { -v }),
             full_span,
         )),
-        PatAstKind::Rational(r) => {
-            let neg_r = Rational::new(-r.num(), r.den())
-                .map_err(|_| CompileError::IntegerLiteralOverflow { span: full_span })?;
-            Ok(PatAst::new(PatAstKind::Rational(neg_r), full_span))
-        }
+        PatAstKind::BigFloat(bf) => Ok(PatAst::new(PatAstKind::BigFloat(bf.negate()), full_span)),
+        PatAstKind::Rational(r) => Ok(PatAst::new(PatAstKind::Rational(r.neg()), full_span)),
         PatAstKind::Mul(mut items) => {
             // Fold `-` into an existing numeric coefficient (`-2x` -> `Mul(-2, x)`, `u - 2v` -> `Add(u, Mul(-2, v))`)
             // so AC pattern matching sees a single canonical ground coefficient.
             if let Some(idx) = items.iter().position(|it| {
                 matches!(
                     it.kind,
-                    PatAstKind::Int(_) | PatAstKind::Float(_) | PatAstKind::Rational(_)
+                    PatAstKind::Int(_)
+                        | PatAstKind::BigInt(_)
+                        | PatAstKind::Float(_)
+                        | PatAstKind::BigFloat(_)
+                        | PatAstKind::Rational(_)
                 )
             }) {
                 let negated_coeff = negate_pat(items[idx].clone(), items[idx].span)?;
@@ -1051,7 +1077,9 @@ fn expr_to_pat(expr: Expr) -> Result<PatAst, CompileError> {
         ExprKind::Pin(ident) => Ok(PatAst::new(PatAstKind::Pin(ident), span)),
         ExprKind::Rest(opt_id) => Ok(PatAst::new(PatAstKind::Rest(opt_id), span)),
         ExprKind::Int(n) => Ok(PatAst::new(PatAstKind::Int(n), span)),
+        ExprKind::BigInt(bi) => Ok(PatAst::new(PatAstKind::BigInt(bi), span)),
         ExprKind::Float(v) => Ok(PatAst::new(PatAstKind::Float(v), span)),
+        ExprKind::BigFloat(bf) => Ok(PatAst::new(PatAstKind::BigFloat(bf), span)),
         ExprKind::Bool(b) => Ok(PatAst::new(PatAstKind::Bool(b), span)),
         ExprKind::Str(s) => Ok(PatAst::new(PatAstKind::Str(s), span)),
         ExprKind::Group(inner) => expr_to_pat(*inner),
@@ -1099,16 +1127,25 @@ fn expr_to_pat(expr: Expr) -> Result<PatAst, CompileError> {
                 let rp = expr_to_pat(*rhs)?;
                 // Fold exact integer literal fractions (`1 / 2` -> `Rational(1, 2)`) so patterns
                 // like `x ^ (1 / 2) => sqrt(x)` match canonical `DagArena` rationals!
-                if let (PatAstKind::Int(num), PatAstKind::Int(den)) = (&lp.kind, &rp.kind) {
-                    if *den == 0 {
+                let as_bi = |k: &PatAstKind| -> Option<BigIntVal> {
+                    match k {
+                        PatAstKind::Int(i) => Some(BigIntVal::from_i64(*i)),
+                        PatAstKind::BigInt(bi) => Some(bi.clone()),
+                        _ => None,
+                    }
+                };
+                if let (Some(num_bi), Some(den_bi)) = (as_bi(&lp.kind), as_bi(&rp.kind)) {
+                    if den_bi.is_zero() {
                         return Err(CompileError::DivisionByZeroInPattern { span });
                     }
-                    let r = Rational::new(*num as i128, *den as i128)
+                    let r = BigRatVal::from_bigint_pair(&num_bi, &den_bi)
                         .map_err(|_| CompileError::IntegerLiteralOverflow { span })?;
-                    if r.den() == 1 {
-                        if let Ok(iv) = i64::try_from(r.num()) {
+                    if r.is_integer() {
+                        let nbi = r.numerator_bigint();
+                        if let Some(iv) = nbi.try_to_i64() {
                             return Ok(PatAst::new(PatAstKind::Int(iv), span));
                         }
+                        return Ok(PatAst::new(PatAstKind::BigInt(nbi), span));
                     }
                     return Ok(PatAst::new(PatAstKind::Rational(r), span));
                 }

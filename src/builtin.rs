@@ -107,6 +107,24 @@ impl BuiltinId {
     pub const CONTAINS: Self = Self(100);
     pub const FREE_OF: Self = Self(101);
 
+    // --- Stage 5 Elementary Math Intrinsics & Arbitrary-Precision (`BigFloat`) ---
+    pub const TAN: Self = Self(110);
+    pub const ASIN: Self = Self(111);
+    pub const ACOS: Self = Self(112);
+    pub const ATAN: Self = Self(113);
+    pub const ATAN2: Self = Self(114);
+    pub const SINH: Self = Self(115);
+    pub const COSH: Self = Self(116);
+    pub const TANH: Self = Self(117);
+    pub const ASINH: Self = Self(118);
+    pub const ACOSH: Self = Self(119);
+    pub const ATANH: Self = Self(120);
+    pub const CBRT: Self = Self(121);
+    pub const AGM: Self = Self(122);
+    pub const BF: Self = Self(123);
+    pub const EVAL_BF: Self = Self(124);
+    pub const PREC_BITS: Self = Self(125);
+
     /// All standard library builtins registered in Cardinal's default lexical prelude.
     pub const ALL: &'static [Self] = &[
         Self::ADD,
@@ -185,6 +203,22 @@ impl BuiltinId {
         Self::IS_REAL,
         Self::CONTAINS,
         Self::FREE_OF,
+        Self::TAN,
+        Self::ASIN,
+        Self::ACOS,
+        Self::ATAN,
+        Self::ATAN2,
+        Self::SINH,
+        Self::COSH,
+        Self::TANH,
+        Self::ASINH,
+        Self::ACOSH,
+        Self::ATANH,
+        Self::CBRT,
+        Self::AGM,
+        Self::BF,
+        Self::EVAL_BF,
+        Self::PREC_BITS,
     ];
 
     /// Canonical surface identifier of this builtin.
@@ -266,6 +300,22 @@ impl BuiltinId {
             Self::IS_REAL => "is_real",
             Self::CONTAINS => "contains",
             Self::FREE_OF => "free_of",
+            Self::TAN => "tan",
+            Self::ASIN => "asin",
+            Self::ACOS => "acos",
+            Self::ATAN => "atan",
+            Self::ATAN2 => "atan2",
+            Self::SINH => "sinh",
+            Self::COSH => "cosh",
+            Self::TANH => "tanh",
+            Self::ASINH => "asinh",
+            Self::ACOSH => "acosh",
+            Self::ATANH => "atanh",
+            Self::CBRT => "cbrt",
+            Self::AGM => "agm",
+            Self::BF => "bf",
+            Self::EVAL_BF => "eval_bf",
+            Self::PREC_BITS => "prec_bits",
             _ => "<builtin>",
         }
     }
@@ -349,6 +399,22 @@ impl BuiltinId {
             "is_real" => Some(Self::IS_REAL),
             "contains" => Some(Self::CONTAINS),
             "free_of" => Some(Self::FREE_OF),
+            "tan" => Some(Self::TAN),
+            "asin" => Some(Self::ASIN),
+            "acos" => Some(Self::ACOS),
+            "atan" => Some(Self::ATAN),
+            "atan2" => Some(Self::ATAN2),
+            "sinh" => Some(Self::SINH),
+            "cosh" => Some(Self::COSH),
+            "tanh" => Some(Self::TANH),
+            "asinh" => Some(Self::ASINH),
+            "acosh" => Some(Self::ACOSH),
+            "atanh" => Some(Self::ATANH),
+            "cbrt" => Some(Self::CBRT),
+            "agm" => Some(Self::AGM),
+            "bf" => Some(Self::BF),
+            "eval_bf" => Some(Self::EVAL_BF),
+            "prec_bits" => Some(Self::PREC_BITS),
             _ => None,
         }
     }
@@ -367,8 +433,21 @@ impl BuiltinId {
             Self::GE => Some(HeadId::GE),
             Self::SIN => Some(HeadId::SIN),
             Self::COS => Some(HeadId::COS),
+            Self::TAN => Some(HeadId::TAN),
+            Self::ASIN => Some(HeadId::ASIN),
+            Self::ACOS => Some(HeadId::ACOS),
+            Self::ATAN => Some(HeadId::ATAN),
+            Self::ATAN2 => Some(HeadId::ATAN2),
+            Self::SINH => Some(HeadId::SINH),
+            Self::COSH => Some(HeadId::COSH),
+            Self::TANH => Some(HeadId::TANH),
+            Self::ASINH => Some(HeadId::ASINH),
+            Self::ACOSH => Some(HeadId::ACOSH),
+            Self::ATANH => Some(HeadId::ATANH),
             Self::EXP => Some(HeadId::EXP),
             Self::LN => Some(HeadId::LN),
+            Self::CBRT => Some(HeadId::CBRT),
+            Self::AGM => Some(HeadId::AGM),
             Self::ABS => Some(HeadId::ABS),
             Self::RANGE => Some(HeadId::RANGE),
             Self::PIECEWISE => Some(HeadId::PIECEWISE),
@@ -390,8 +469,21 @@ impl BuiltinId {
             HeadId::GE => Some(Self::GE),
             HeadId::SIN => Some(Self::SIN),
             HeadId::COS => Some(Self::COS),
+            HeadId::TAN => Some(Self::TAN),
+            HeadId::ASIN => Some(Self::ASIN),
+            HeadId::ACOS => Some(Self::ACOS),
+            HeadId::ATAN => Some(Self::ATAN),
+            HeadId::ATAN2 => Some(Self::ATAN2),
+            HeadId::SINH => Some(Self::SINH),
+            HeadId::COSH => Some(Self::COSH),
+            HeadId::TANH => Some(Self::TANH),
+            HeadId::ASINH => Some(Self::ASINH),
+            HeadId::ACOSH => Some(Self::ACOSH),
+            HeadId::ATANH => Some(Self::ATANH),
             HeadId::EXP => Some(Self::EXP),
             HeadId::LN => Some(Self::LN),
+            HeadId::CBRT => Some(Self::CBRT),
+            HeadId::AGM => Some(Self::AGM),
             HeadId::ABS => Some(Self::ABS),
             HeadId::RANGE => Some(Self::RANGE),
             HeadId::PIECEWISE => Some(Self::PIECEWISE),
@@ -532,28 +624,105 @@ fn expect_head_arg(arena: &mut DagArena, val: Value) -> Result<HeadId, EvalError
 }
 
 fn resolve_or_intern_head_name(arena: &mut DagArena, name: &str) -> HeadId {
+    if let Some(bid) = BuiltinId::from_name(name) {
+        if let Some(hid) = bid.head_id() {
+            return hid;
+        }
+    }
     match name {
-        "Add" => HeadId::ADD,
-        "Mul" => HeadId::MUL,
-        "Pow" => HeadId::POW,
-        "Eq" => HeadId::EQ,
-        "Ne" => HeadId::NE,
-        "Lt" => HeadId::LT,
-        "Le" => HeadId::LE,
-        "Gt" => HeadId::GT,
-        "Ge" => HeadId::GE,
-        "sin" => HeadId::SIN,
-        "cos" => HeadId::COS,
-        "exp" => HeadId::EXP,
-        "ln" => HeadId::LN,
         "Index" => HeadId::INDEX,
         "List" => HeadId::LIST,
-        "Range" => HeadId::RANGE,
         "pi" => HeadId::PI,
-        "abs" => HeadId::ABS,
-        "piecewise" => HeadId::PIECEWISE,
         other => arena.intern_head(other),
     }
+}
+
+fn expect_pos_u64(arena: &DagArena, val: Value, err_msg: &'static str) -> Result<u64, EvalError> {
+    match val {
+        Value::Int(n) if n > 0 => Ok(n as u64),
+        Value::Int(_) => Err(EvalError::DomainError(err_msg)),
+        Value::BigInt(id) => {
+            if !arena.bigint_val(id).is_positive() {
+                return Err(EvalError::DomainError(err_msg));
+            }
+            arena
+                .bigint_val(id)
+                .try_to_usize()
+                .and_then(|u| u64::try_from(u).ok())
+                .ok_or(EvalError::DomainError(
+                    "requested precision exceeds maximum supported limit",
+                ))
+        }
+        _ => Err(EvalError::TypeError(err_msg)),
+    }
+}
+
+/// Extracts target bit precision for `bf(x, ...)` and `eval_bf(expr, ...)` (`SPEC.md` §4.4):
+/// Supports `f(x)` (`DEFAULT_BF_BITS`), `f(x, bits)`, `f(x, bits: b)`, or `f(x, digits: d)`.
+fn extract_bf_prec_arg(
+    arena: &DagArena,
+    fn_name: &'static str,
+    pos_args: &[Value],
+    kw_args: &[(KeyId, Value)],
+) -> Result<u64, EvalError> {
+    let found = pos_args.len();
+    if found == 0 || found > 2 {
+        return Err(EvalError::ArityMismatch {
+            callable: fn_name.to_string(),
+            expected_min: 1,
+            expected_max: Some(2),
+            found,
+        });
+    }
+    if found == 2 && !kw_args.is_empty() {
+        return Err(EvalError::ArityMismatch {
+            callable: fn_name.to_string(),
+            expected_min: 1,
+            expected_max: Some(1),
+            found,
+        });
+    }
+
+    let mut bits_opt: Option<u64> = None;
+    let mut digits_opt: Option<u64> = None;
+    for &(k, v) in kw_args {
+        match arena.resolve_key(k) {
+            "bits" => {
+                let b = expect_pos_u64(arena, v, "`bits` precision must be an integer >= 2")?;
+                bits_opt = Some(b);
+            }
+            "digits" => {
+                let d = expect_pos_u64(arena, v, "`digits` precision must be an integer >= 1")?;
+                digits_opt = Some(d);
+            }
+            other => {
+                return Err(EvalError::UnknownKeywordArg {
+                    key: other.to_string(),
+                });
+            }
+        }
+    }
+
+    if bits_opt.is_some() && digits_opt.is_some() {
+        return Err(EvalError::DomainError(
+            "cannot specify both `bits` and `digits` precision on the same call",
+        ));
+    }
+    if found == 2 {
+        let b = expect_pos_u64(
+            arena,
+            pos_args[1],
+            "`bits` precision must be an integer >= 2",
+        )?;
+        return crate::bignum::validate_prec_bits(b);
+    }
+    if let Some(b) = bits_opt {
+        return crate::bignum::validate_prec_bits(b);
+    }
+    if let Some(d) = digits_opt {
+        return crate::bignum::digits_to_bits(d);
+    }
+    Ok(crate::DEFAULT_BF_BITS)
 }
 
 fn expect_domain_arg(arena: &DagArena, val: Value) -> Result<Domain, EvalError> {
@@ -716,15 +885,77 @@ pub(crate) fn call_builtin_impl(
             check_pos_arity(fname, pos_args, 1, Some(1))?;
             arena.sqrt(pos_args[0])
         }
+        BuiltinId::CBRT => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            arena.cbrt(pos_args[0])
+        }
+        BuiltinId::TAN => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            arena.tan(pos_args[0])
+        }
+        BuiltinId::ASIN => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            arena.asin(pos_args[0])
+        }
+        BuiltinId::ACOS => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            arena.acos(pos_args[0])
+        }
+        BuiltinId::ATAN => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            arena.atan(pos_args[0])
+        }
+        BuiltinId::ATAN2 => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 2, Some(2))?;
+            arena.atan2(pos_args[0], pos_args[1])
+        }
+        BuiltinId::SINH => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            arena.sinh(pos_args[0])
+        }
+        BuiltinId::COSH => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            arena.cosh(pos_args[0])
+        }
+        BuiltinId::TANH => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            arena.tanh(pos_args[0])
+        }
+        BuiltinId::ASINH => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            arena.asinh(pos_args[0])
+        }
+        BuiltinId::ACOSH => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            arena.acosh(pos_args[0])
+        }
+        BuiltinId::ATANH => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            arena.atanh(pos_args[0])
+        }
+        BuiltinId::AGM => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 2, Some(2))?;
+            arena.agm(pos_args[0], pos_args[1])
+        }
         BuiltinId::CHOP => {
             let tol_val = extract_single_opt_arg(arena, fname, pos_args, kw_args, 1, "tol")?;
-            let tol = match tol_val {
-                Some(v) => v
-                    .as_f64_lossy()
-                    .ok_or(EvalError::TypeError("`chop` tolerance must be numeric"))?,
-                None => 1e-12,
-            };
-            arena.chop(pos_args[0], tol)
+            match tol_val {
+                Some(v) => arena.chop_value(pos_args[0], v),
+                None => arena.chop(pos_args[0], 1e-12),
+            }
         }
         BuiltinId::RANGE => {
             let step = extract_single_opt_arg(arena, fname, pos_args, kw_args, 2, "step")?
@@ -1050,6 +1281,20 @@ pub(crate) fn call_builtin_impl(
             check_pos_arity(fname, pos_args, 1, Some(1))?;
             arena.eval_f64(pos_args[0])
         }
+        BuiltinId::BF => {
+            let prec = extract_bf_prec_arg(arena, fname, pos_args, kw_args)?;
+            arena.bf_convert(pos_args[0], prec)
+        }
+        BuiltinId::EVAL_BF => {
+            let prec = extract_bf_prec_arg(arena, fname, pos_args, kw_args)?;
+            arena.eval_bf(pos_args[0], prec)
+        }
+        BuiltinId::PREC_BITS => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            let bits = arena.prec_bits(pos_args[0])?;
+            Ok(arena.int_from_i128(bits as i128))
+        }
         BuiltinId::PIECEWISE => {
             reject_all_kwargs(arena, kw_args)?;
             check_pos_arity(fname, pos_args, 1, Some(1))?;
@@ -1098,7 +1343,7 @@ pub(crate) fn call_builtin_impl(
         BuiltinId::IS_FLOAT => {
             reject_all_kwargs(arena, kw_args)?;
             check_pos_arity(fname, pos_args, 1, Some(1))?;
-            Ok(Value::Bool(matches!(pos_args[0], Value::Float(_))))
+            Ok(Value::Bool(pos_args[0].is_inexact_float()))
         }
         BuiltinId::IS_SYM => {
             reject_all_kwargs(arena, kw_args)?;

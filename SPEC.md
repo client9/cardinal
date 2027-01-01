@@ -132,15 +132,16 @@ lhs | rhs
 ## 4. Runtime Data Model, Lists/Tensors, Ranges & Numeric Tower
 
 ### 4.1 Unified `Value` Representation & `DagArena`
-* **Compact `Copy` Handles (`Value`):** `Int(i64)`, `Rational(Rational)`, `Float(Float64)`, `Bool(bool)`, `Str(StrId)`, `Sym(SymId)`, `Expr(ExprId)`, `List(ListId)`, `Rule(RuleId)`, `Builtin(BuiltinId)`.
+* **Compact `Copy` Handles (`Value`, 16 bytes in Stage 5):** `Int(i64)` and `Float(Float64)` inline fast paths alongside arena-interned `BigInt(BigIntId)`, `Rational(RatId)`, and `BigFloat(BigFloatId)` (`malachite`-backed), plus `Bool(bool)`, `Str(StrId)`, `Sym(SymId)`, `Expr(ExprId)`, `List(ListId)`, `Rule(RuleId)`, `Builtin(BuiltinId)`.
+  * **Canonical Demotion Invariant:** To preserve $O(1)$ bit-exact `Eq`/`Hash` across `DagArena`, any integer within `i64::MIN..=i64::MAX` is canonically represented as `Value::Int(i64)` (`BigInt` holds only integers outside `i64`), and any reduced `Rational(p, q)` with `q == 1` demotes immediately to `Int(i64)` or `BigInt(BigIntId)`.
 * **Hash-Consed Expressions (`Expr(ExprId)`):** Non-zero 32-bit index into `DagArena`, storing `head: HeadId`, contiguous `args: ArgSpan`, `KeyId`-sorted `kwargs: KwargSpan`, `depth: u16`, `size: u32`, `has_list: bool`, and a 64-bit symbol bloom filter (`sym_bloom: u64`) for $O(1)$ symbol-absence fast paths (`contains_sym` / `free_of`).
 * **Lists & Packed Tensors (`List(ListId)`):** Copy-on-write (`Arc`) containers with **one unified `List` user type** covering 1D vectors, ragged nested lists, rulesets, and rectangular N-D matrices/tensors (`ListBuffer`):
   * **1D Windowed Buffers (`SliceBuf<T> = { data: Arc<Vec<T>>, offset, len }`):**
-    * `DenseInt(SliceBuf<i64>)` & `DenseFloat(SliceBuf<f64>)` for unboxed numeric vectors.
+    * `DenseInt(SliceBuf<i64>)` & `DenseFloat(SliceBuf<f64>)` for unboxed hardware numeric vectors (`BigInt`, `Rational`, and `BigFloat` elements use `Generic`).
     * `RuleSet(SliceBuf<RuleId>, OnceLock<Arc<CompiledRuleSet>>)` for indexable, zero-copy-sliceable rule lists.
-    * `Generic(SliceBuf<Value>)` for heterogeneous, symbolic, or ragged nested lists.
+    * `Generic(SliceBuf<Value>)` for heterogeneous, arbitrary-precision, symbolic, or ragged nested lists.
   * **Packed N-D Strided Buffers (`StridedBuf<T> = { data: Arc<Vec<T>>, offset, shape, strides }`, rank $\ge 2$):**
-    * `TensorInt(StridedBuf<i64>)`, `TensorFloat(StridedBuf<f64>)`, and `TensorGeneric(StridedBuf<Value>)` (e.g., symbolic Jacobians or exact rational matrices; mixed `Int`/`Float` rows pack into `TensorGeneric` so exact `0` vs. inexact `0.0` is strictly preserved).
+    * `TensorInt(StridedBuf<i64>)`, `TensorFloat(StridedBuf<f64>)`, and `TensorGeneric(StridedBuf<Value>)` (e.g., symbolic Jacobians, exact `BigInt`/`Rational` matrices, `BigFloat` matrices, or mixed `Int`/`Float` rows so exact `0` vs. inexact `0.0` is strictly preserved).
     * **Semantic Transparency:** A `Tensor*` of shape `[M, N]` behaves identically to a length-`M` `List` of length-`N` `List`s (`NodeView` / `LogicalVal`). Row access `M[i]` returns an $O(1)$ zero-copy `SliceBuf` view when row-contiguous (and a rank $K-1$ `StridedBuf` view for rank $> 2$); `transpose(M)` and `permute_axes(M, axes)` permute `shape` and `strides` in $O(1)$ without copying data. Mutating a row to a non-matching shape via `set_part` automatically demotes the outer container to a ragged `Generic` list via CoW, wrapping untouched rows as zero-copy `SliceBuf` views.
 
 ### 4.2 Inclusive Ranges (`..`), `end`, Indexing & Slicing (1-Based)
@@ -170,17 +171,36 @@ No generator uses non-standard evaluation; all iteration variables are bound via
 * **Symbolic Array Builders:** `sym_vec(prefix, n, domain?)` (`[x_1, ..., x_n]`) and `sym_mat(prefix, [m, n], domain?)` (packed `TensorGeneric` of fresh `SymId`s `x_{i,j}`).
 * **Iterative & Shape Combinators:** `nest(f, x, n)`, `nest_list(f, x, n)`, `nest_while(f, x, cond, max_steps: 1000)`, `flatten(xs, depth?)`, `flatten_head(expr, head)`, `reshape(xs, shape)`, `transpose(xs)`, `permute_axes(xs, axes)`, `chunk(xs, size, step?)`, `zip`, `zip_with`, `outer`, `map`, `map_elements`, `filter`, `fold`, `scan`, and `ExprId`-memoized DAG postorder `collect(expr_or_list, rule)`.
 
-### 4.4 Numeric Tower & Exactness Invariants
+### 4.4 Numeric Tower, Precision Tracking & Elementary Intrinsics
 
-| Tier | Type | Produced By | Promotion & Exactness Rules |
+| Tier | Representation | Produced By | Promotion, Precision & Exactness Rules |
 | :--- | :--- | :--- | :--- |
-| **1. Integer** | `Int` (`i64` fast path; planned `BigInt` promotion on overflow) | Integer literals (`42`) | Exact; closed under `+`, `-`, `*` (checked overflow raises `IntegerOverflow` until `BigInt` backend). |
-| **2. Rational** | `Rational` ($\gcd(\|p\|, q) = 1, q > 0$; `i128` fast path) | Exact integer division (`1 / 3`) | Exact; `Rational(n, 1)` auto-demotes to `Int(n)`. Exact dyadic comparison against `Float`. |
-| **3. Symbolic Exact** | `Expr` (`sqrt(2)`, `pi`, `sin(1)`) | Constants & exact intrinsics | Exact; never coerced to float unless mixed with `Float` or passed to `eval_f64()`. |
-| **4. Inexact Float** | `Float` (`Float64`: canonical `+0.0` / quiet NaN `f64`) | Float literals (`1.0`, `1e-5`) | Contagious: `Float` combined with `Int` or `Rational` evaluates to `Float` (`0.5 + 1/2 -> 1.0`). |
+| **1. Integer** | `Int(i64)` fast path $\leftrightarrow$ `BigInt(BigIntId)` (`malachite::Integer`) | Arbitrary-length integer literals (`42`, `10^100`) | Exact; closed under `+`, `-`, `*`, and non-negative integer `^`. Seamless overflow promotion to `BigInt` and canonical demotion back to `Int(i64)`. |
+| **2. Rational** | `Rational(RatId)` (`malachite::Rational`, $\gcd(\|p\|, q) = 1, q > 0$) | Exact integer division (`1 / 3`) | Exact; `q == 1` auto-demotes to `Int` / `BigInt`. Exact dyadic comparison against `Float` and `BigFloat`. |
+| **3. Symbolic Exact** | `Expr` (`pi`, `sqrt(2)`, `cbrt(5)`, `sin(1)`, `agm(1, 2)`) | Constants & exact intrinsics | Exact; folds trivial exact identities (`sin(0) -> 0`, `cos(0) -> 1`, `exp(0) -> 1`, `ln(1) -> 0`, `cbrt(8) -> 2`, etc.); never coerced to float unless combined with an inexact float or passed to `eval_f64` / `eval_bf`. |
+| **4. Inexact Float** | Unified floating-point concept with bit-precision $p \ge 2$: `Float(Float64)` ($p = 53$ unboxed fast path) & `BigFloat(BigFloatId)` (`malachite::Float` at precision $p$) | Float literals, `bf(...)`, `eval_f64(...)`, `eval_bf(...)` | Contagious over exact tiers (`Exact` $\circ$ `Float(p)` $\rightarrow$ precision $p$); mixed precisions combine without error at $p_{\text{out}} = \min(p_1, p_2)$ under MPFR Nearest-Even rounding. |
 
-* **Strict `0` vs. `0.0` Separation:** Exact `0` annihilates (`0 * x -> 0`, `x + 0 -> x`). Inexact `0.0` **does not** annihilate symbols (`0.0 * x -> Mul(0.0, x)`, `0.0 + x -> Add(0.0, x)`). Use `chop(expr, tol: 1e-12)` to replace small floats (`|v| < tol`) with exact `0` across expressions, lists, and packed tensors.
-* **Division by Zero:** Division by literal `0` or `0.0` (and `0 ^ 0`) raises `EvalError::DivisionByZero` / `EvalError::DomainError`.
+* **Source Literal Precision:**
+  * Decimal float literals with $\le 17$ significant digits construct hardware `Value::Float(Float64)` ($p = 53$).
+  * Decimal float literals with $> 17$ significant digits parse directly from source text into `Value::BigFloat` with $p = \lceil d \cdot \log_2(10) \rceil$ bits (never truncated through `f64`).
+* **Model A Per-Value Precision Tracking (`MPFR` Nearest-Even + $\min(p_1, p_2)$):**
+  * `Float(f64)` ($p = 53$) and `BigFloat(p)` represent one unified floating-point domain; combining any two floats of precisions $p_1, p_2$ succeeds without error at target precision $p_{\text{out}} = \min(p_1, p_2)$:
+    * `BigFloat(100) + BigFloat(200)` $\rightarrow$ `BigFloat(100)` (rounded once to $100$ bits).
+    * `Float(f64) + BigFloat(200)` $\rightarrow$ $p_{\text{out}} = \min(53, 200) = 53$ (`Float(f64)` when within normal IEEE-754 exponent range, or `BigFloat(53)` on extended exponents).
+    * `Float(f64) + BigFloat(24)` $\rightarrow$ `BigFloat(24)`.
+  * Exact operands (`Int`, `BigInt`, `Rational`) have infinite precision ($\min(\infty, p) = p$) and convert at precision $p$ without degrading `BigFloat(p)`.
+  * Formatting a `BigFloat(p)` emits $\lfloor p \cdot \log_{10}(2) \rfloor$ significant decimal digits.
+* **Arbitrary-Precision Constructors, Evaluators & Predicates:**
+  * `bf(val, bits: 256)` or `bf(val, digits: 50)`: constructs a `BigFloat` at precision $p$ (where `digits: d` maps to $\lceil d \cdot \log_2(10) \rceil$ bits; `bits:` and `digits:` are mutually exclusive kwargs, defaulting to `bits: 256`) from any real number or decimal `Str` (`bf("0.1", digits: 50)`).
+  * `eval_bf(expr, bits: 256)` or `eval_bf(expr, digits: 50)`: walks `expr` evaluating exact constants (`pi`) and exact subexpressions in `malachite::Float` using internal guard bits (`p + 32`) before rounding the final result to `p` (while respecting $\min(p_0, p)$ on already-inexact float leaves).
+  * `prec_bits(x)`: returns `53` for `Float(f64)` and `p` (`Int`) for `BigFloat(p)`.
+  * Type predicates: `is_int_lit` / `is_exact_int` (`Int` or `BigInt`), `is_rational` (`Int`, `BigInt`, or `Rational`), `is_float` (`Float` or `BigFloat`), `is_number` (any concrete numeric tier).
+* **Elementary Function Suite:**
+  * Unary heads: `abs`, `sqrt`, `cbrt`, `exp`, `ln`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`.
+  * Binary heads: `atan2(y, x)`, `agm(x, y)`, plus `+`, `-`, `*`, `/`, `^`, and constant `pi`.
+  * All elementary heads evaluate concretely on `Float(f64)` and `BigFloat(p)` (raising `EvalError::DomainError` on invalid real domains such as `ln(-1)` or `asin(2)`), fold exact trivial identities, and lift symbolic/irrational exact inputs into canonical `Expr` nodes.
+* **Strict `0` vs. `0.0` Separation:** Exact `0` annihilates (`0 * x -> 0`, `x + 0 -> x`). Both `Float(0.0)` and `BigFloat(0.0, prec=p)` canonicalize `-0.0` to `+0.0` (and NaNs to a canonical quiet NaN per tier) and **never** annihilate symbols (`0.0 * x -> Mul(0.0, x)`). `chop(expr, tol: 1e-12)` replaces both `Float` and `BigFloat` values satisfying `|v| < tol` with exact `Int(0)` across expressions, lists, and packed tensors.
+* **Division by Zero:** Division by literal `0` or inexact `0.0` (and `0 ^ 0`) raises `EvalError::DivisionByZero` / `EvalError::DomainError`.
 
 ---
 
@@ -189,7 +209,7 @@ No generator uses non-standard evaluation; all iteration variables are bound via
 Runs automatically inside `DagArena` node construction in $O(k \log k)$ time:
 
 1. **Operator Lowering:** `-a` $\rightarrow$ `Mul(-1, a)`; `a - b` $\rightarrow$ `Add(a, Mul(-1, b))`; symbolic `a / b` $\rightarrow$ `Mul(a, Pow(b, -1))`.
-2. **Total Term Ordering (`DagArena::total_cmp`):** `Numbers` (by exact mathematical value; exact `<` inexact on ties; NaN last) `<` `Bool` `<` `Str` (lexicographically) `<` `Symbols` (by `SymId`) `<` `Expressions` (by `HeadId`, positional arity, keyword arity, sorted `KeyId`s, lexicographic `args`, then `kwargs` values) `<` `Lists` (lexicographically by logical elements, independent of backing `SliceBuf`/`StridedBuf` layout) `<` `Rules` (by `RuleId`) `<` `Builtins` (by `BuiltinId`).
+2. **Total Term Ordering (`DagArena::total_cmp`):** `Numbers` (by exact mathematical dyadic value; on equal mathematical values, strict tie-break `Exact < Float(f64) < BigFloat(ascending prec)`; `Float(NaN) < BigFloat(NaN)` last) `<` `Bool` `<` `Str` (lexicographically) `<` `Symbols` (by `SymId`) `<` `Expressions` (by `HeadId`, positional arity, keyword arity, sorted `KeyId`s, lexicographic `args`, then `kwargs` values) `<` `Lists` (lexicographically by logical elements, independent of backing `SliceBuf`/`StridedBuf` layout) `<` `Rules` (by `RuleId`) `<` `Builtins` (by `BuiltinId`).
 3. **`Add([...])`:** Flatten nested `Add`; sum numeric constants (drop exact `0`, retain `0.0`); group `(coeff, base)` terms, sort by `base`, sum coefficients of equal bases (omit if exact `0`, reflattening if unit-coefficient unwrapping exposes `Add`); unwrap `Add([]) -> 0` and `Add([x]) -> x`.
 4. **`Mul([...])`:** Flatten nested `Mul`; multiply numeric constants (return exact `0` immediately if any factor is exact `0`; drop exact `1`); group `(base, exp)` factors, sort by `base`, sum exponents via `Add(e1, e2)` (omit if exact `0`, unwrap `Pow(b, 1) -> b`, reflattening if unwrapping exposes `Mul`); unwrap `Mul([]) -> 1` and `Mul([x]) -> x`.
 5. **`Pow(base, exp)`:** Fold concrete numbers; `Pow(x, 0) -> 1`; `Pow(x, 1) -> x`; `Pow(1, x) -> 1`; fold `Pow(Pow(x, a), b) -> Pow(x, Mul(a, b))` **iff** `b` is an exact integer OR `x` is known `Positive` (branch-cut safety: `(x^2)^(1/2)` does not collapse to `x` for general real/complex `x`).
@@ -296,3 +316,21 @@ PrimaryPat  := "_"                                   (* `Pat::Any` anonymous sin
 PatList     := PatArg ("," PatArg)* ","?
 PatArg      := (IDENT ":" Pattern) | Pattern
 ```
+
+---
+
+## 9. One-Shot Command-Line Interface (`cardinal`)
+
+Stage 5 provides a non-interactive, POSIX-friendly one-shot CLI binary (`cardinal`, recommended source extension `.cdl`):
+
+* **Invocation Modes:**
+  * `cardinal <path.cdl>`: Reads, compiles, and evaluates `<path.cdl>` as a `Module`.
+  * `cardinal -e '<source>'` (or `--eval '<source>'`): Compiles and evaluates `<source>` as an inline `Module`.
+  * `cardinal -` (or `cardinal` when `stdin` is non-TTY / piped): Reads source until EOF from `stdin` and evaluates as a `Module` (printing usage help when invoked with no arguments on an interactive TTY).
+* **Pure Output & Diagnostic Streams:**
+  * **`stdout`:** Emits only `arena.format_value(val)` followed by `\n` if the module's final statement produces `last_value = Some(val)`; emits nothing if empty or ending in a declaration/`Let`/`Sym`/`Fn` statement.
+  * **`stderr`:** Emits `CompileWarning`s (e.g., `PatternShadowsSymbol`) and compile/runtime diagnostics formatted as `<source_name>:<line>:<col>: warning|error: <message>` with source line and caret underline.
+* **Exit Codes:**
+  * `0`: Successful compilation and evaluation.
+  * `1`: Runtime evaluation or bounded rewrite error (`EvalError`, `RewriteError`, `PatternCompileError`).
+  * `2`: Static compile error (`CompileError`) or invalid CLI invocation / unreadable file.

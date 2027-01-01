@@ -24,7 +24,7 @@ use crate::ast::{
 use crate::lexer::Span;
 use crate::parser::{parse_expr, parse_module};
 use crate::pattern::{Slot, MAX_SLOTS};
-use crate::{BuiltinId, Domain, HeadId, Rational};
+use crate::{BigFloatVal, BigIntVal, BigRatVal, BuiltinId, Domain, HeadId};
 
 // ============================================================================
 // 1. Strongly-Typed Resolved Identifiers & Prelude Registry
@@ -190,7 +190,9 @@ impl ResolvedExpr {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ResolvedExprKind {
     Int(i64),
+    BigInt(BigIntVal),
     Float(f64),
+    BigFloat(BigFloatVal),
     Bool(bool),
     Str(String),
     Var(VarRef),
@@ -287,8 +289,10 @@ pub enum ResolvedPatKind {
         name: String,
     },
     Int(i64),
-    Rational(Rational),
+    BigInt(BigIntVal),
+    Rational(BigRatVal),
     Float(f64),
+    BigFloat(BigFloatVal),
     Bool(bool),
     Str(String),
     Rest(Option<(Slot, String)>),
@@ -591,7 +595,14 @@ impl Resolver {
         let span = expr.span;
         match &expr.kind {
             ExprKind::Int(n) => Ok(ResolvedExpr::new(ResolvedExprKind::Int(*n), span)),
+            ExprKind::BigInt(bi) => {
+                Ok(ResolvedExpr::new(ResolvedExprKind::BigInt(bi.clone()), span))
+            }
             ExprKind::Float(v) => Ok(ResolvedExpr::new(ResolvedExprKind::Float(*v), span)),
+            ExprKind::BigFloat(bf) => Ok(ResolvedExpr::new(
+                ResolvedExprKind::BigFloat(bf.clone()),
+                span,
+            )),
             ExprKind::Bool(b) => Ok(ResolvedExpr::new(ResolvedExprKind::Bool(*b), span)),
             ExprKind::Str(s) => Ok(ResolvedExpr::new(ResolvedExprKind::Str(s.clone()), span)),
             ExprKind::Ident(name) => {
@@ -1093,8 +1104,17 @@ impl Resolver {
                 ))
             }
             PatAstKind::Int(n) => Ok(ResolvedPat::new(ResolvedPatKind::Int(*n), span)),
-            PatAstKind::Rational(r) => Ok(ResolvedPat::new(ResolvedPatKind::Rational(*r), span)),
+            PatAstKind::BigInt(bi) => {
+                Ok(ResolvedPat::new(ResolvedPatKind::BigInt(bi.clone()), span))
+            }
+            PatAstKind::Rational(r) => {
+                Ok(ResolvedPat::new(ResolvedPatKind::Rational(r.clone()), span))
+            }
             PatAstKind::Float(v) => Ok(ResolvedPat::new(ResolvedPatKind::Float(*v), span)),
+            PatAstKind::BigFloat(bf) => Ok(ResolvedPat::new(
+                ResolvedPatKind::BigFloat(bf.clone()),
+                span,
+            )),
             PatAstKind::Bool(b) => Ok(ResolvedPat::new(ResolvedPatKind::Bool(*b), span)),
             PatAstKind::Str(s) => Ok(ResolvedPat::new(ResolvedPatKind::Str(s.clone()), span)),
             PatAstKind::Rest(opt_ident) => {
@@ -1253,7 +1273,9 @@ fn find_first_expr_placeholder(expr: &Expr) -> Option<Span> {
     match &expr.kind {
         ExprKind::Placeholder => Some(expr.span),
         ExprKind::Int(_)
+        | ExprKind::BigInt(_)
         | ExprKind::Float(_)
+        | ExprKind::BigFloat(_)
         | ExprKind::Bool(_)
         | ExprKind::Str(_)
         | ExprKind::Ident(_)
@@ -1474,15 +1496,15 @@ mod tests {
             other => panic!("expected right-assoc Pow(2, Pow(3, 2)), got {other:?}"),
         }
 
-        // Exact `i64::MIN` literal parses cleanly, while `+9223372036854775808` overflows:
+        // Exact `i64::MIN` literal parses cleanly, while `+9223372036854775808` promotes to `BigInt`:
         assert_eq!(
             parse_expr("-9223372036854775808").unwrap().kind,
             ExprKind::Int(i64::MIN)
         );
-        assert!(matches!(
-            parse_expr("9223372036854775808"),
-            Err(CompileError::IntegerLiteralOverflow { .. })
-        ));
+        assert_eq!(
+            parse_expr("9223372036854775808").unwrap().kind,
+            ExprKind::BigInt(BigIntVal::from_i128(9223372036854775808))
+        );
 
         // 2. Inclusive `..` binds looser than `+`/`-` and tighter than comparisons (`SPEC.md` §4.2 & §7.3):
         let r_expr = parse_expr("i + 1 .. n - 1 == 2..5").unwrap();
@@ -1830,7 +1852,7 @@ mod tests {
         };
         assert_eq!(
             exp_pat.kind,
-            ResolvedPatKind::Rational(Rational::new(1, 2).unwrap())
+            ResolvedPatKind::Rational(BigRatVal::from_i64_pair(1, 2).unwrap())
         );
 
         // Pattern error checks (`RestOutsideAcOrList`, `MultipleRestInNode`, `DivisionByZeroInPattern`, `TooManyPatternSlots`):

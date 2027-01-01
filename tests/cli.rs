@@ -1,0 +1,139 @@
+//! Stage 5A End-to-End Integration Tests for the one-shot `cardinal` CLI (`SPEC.md` §9).
+
+use std::fs;
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+fn cardinal_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_cardinal")
+}
+
+#[test]
+fn cli_eval_inline_pure_last_value_and_empty_declaration_output() {
+    let out = Command::new(cardinal_bin())
+        .args(["-e", "sym x; 2(x + 1) + 3x - 2"])
+        .output()
+        .expect("run cardinal -e");
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "5*x\n");
+    assert!(out.stderr.is_empty());
+
+    // Ending in a declaration produces empty stdout:
+    let decl_only = Command::new(cardinal_bin())
+        .args(["--eval=let a = 1..5"])
+        .output()
+        .expect("run cardinal --eval=");
+    assert_eq!(decl_only.status.code(), Some(0));
+    assert!(decl_only.stdout.is_empty());
+    assert!(decl_only.stderr.is_empty());
+
+    // Arbitrary-precision `eval_bf` through CLI:
+    let bf_out = Command::new(cardinal_bin())
+        .args(["-e", "eval_bf(pi, digits: 30)"])
+        .output()
+        .expect("run cardinal -e eval_bf");
+    assert_eq!(bf_out.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&bf_out.stdout),
+        "3.14159265358979323846264338328\n"
+    );
+}
+
+#[test]
+fn cli_file_and_piped_stdin_execution() {
+    let script_path = std::env::temp_dir().join(format!(
+        "cardinal_stage5_cli_test_{}.cdl",
+        std::process::id()
+    ));
+    let source = "\
+sym x
+fn diff = [
+  (c, v)     => 0                       where is_sym(v) && free_of(c, v),
+  (v, v)     => 1                       where is_sym(v),
+  (u + w, v) => diff(u, v) + diff(w, v) where is_sym(v),
+  (u * w, v) => diff(u, v) * w + u * diff(w, v) where is_sym(v),
+  (u^n, v)   => n * u^(n - 1) * diff(u, v) where is_sym(v) && is_int_lit(n),
+]
+x^4 + 3x^2 | diff(_, x) | subst(_, ^x => 2)
+";
+    fs::write(&script_path, source).expect("write temp .cdl script");
+
+    let file_out = Command::new(cardinal_bin())
+        .arg(&script_path)
+        .output()
+        .expect("run cardinal <file.cdl>");
+    let _ = fs::remove_file(&script_path);
+    assert_eq!(file_out.status.code(), Some(0));
+    // d/dx (x^4 + 3x^2) = 4x^3 + 6x; at x = 2 -> 32 + 12 = 44
+    assert_eq!(String::from_utf8_lossy(&file_out.stdout), "44\n");
+    assert!(file_out.stderr.is_empty());
+
+    // Piped stdin with zero CLI args:
+    let mut child = Command::new(cardinal_bin())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn cardinal with piped stdin");
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"1..5 | map(_, k => k^3)\n")
+        .expect("write to stdin");
+    let piped_out = child.wait_with_output().expect("wait piped cardinal");
+    assert_eq!(piped_out.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&piped_out.stdout),
+        "[1, 8, 27, 64, 125]\n"
+    );
+    assert!(piped_out.stderr.is_empty());
+}
+
+#[test]
+fn cli_warnings_compile_errors_runtime_errors_and_exit_codes() {
+    // 1. PatternShadowsSymbol warning goes to stderr with caret; pure value stays on stdout (exit 0):
+    let warn_out = Command::new(cardinal_bin())
+        .args(["-e", "sym x\nlet f = x => x + 1\nf(10)"])
+        .output()
+        .expect("run shadow warning");
+    assert_eq!(warn_out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&warn_out.stdout), "11\n");
+    let warn_err = String::from_utf8_lossy(&warn_out.stderr);
+    assert!(warn_err.contains("<eval>:2:9: warning:"));
+    assert!(warn_err.contains("shadows outer `sym x`"));
+    assert!(warn_err.contains("^"));
+
+    // 2. Static compile error (`UndeclaredIdent`) -> exit code 2, line:col + caret on stderr:
+    let comp_out = Command::new(cardinal_bin())
+        .args(["-e", "let a = 5\nSni(a)"])
+        .output()
+        .expect("run compile error");
+    assert_eq!(comp_out.status.code(), Some(2));
+    assert!(comp_out.stdout.is_empty());
+    let comp_err = String::from_utf8_lossy(&comp_out.stderr);
+    assert!(comp_err.contains("<eval>:2:1: error: undeclared identifier `Sni`"));
+    assert!(comp_err.contains("^^^"));
+
+    // 3. Runtime error (`DivisionByZero`) -> exit code 1, exact subexpression line:col + caret on stderr:
+    let rt_out = Command::new(cardinal_bin())
+        .args(["-e", "let a = 10\nlet b = a / 0\nb"])
+        .output()
+        .expect("run runtime error");
+    assert_eq!(rt_out.status.code(), Some(1));
+    assert!(rt_out.stdout.is_empty());
+    let rt_err = String::from_utf8_lossy(&rt_out.stderr);
+    assert!(rt_err.contains("<eval>:2:9: error: division by zero"));
+    assert!(rt_err.contains("^^^^^"));
+
+    // 4. Help / Version exit 0; unknown flag / missing file exit 2:
+    let help_out = Command::new(cardinal_bin()).arg("--help").output().unwrap();
+    assert_eq!(help_out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&help_out.stdout).contains("Usage:"));
+
+    let bad_flag = Command::new(cardinal_bin())
+        .arg("--nonexistent")
+        .output()
+        .unwrap();
+    assert_eq!(bad_flag.status.code(), Some(2));
+}

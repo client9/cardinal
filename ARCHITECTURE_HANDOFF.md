@@ -8,8 +8,9 @@
 * **Stage 2** (Unified `Value::Rule`, `ListBuffer::RuleSet`, Named Args, Auto-Hoisted AC Matcher & Bounded Rewriter — `src/pattern.rs`, `src/matcher.rs`, `src/rewrite.rs`): **Complete.**
 * **Stage 2.5** (Windowed `SliceBuf`, Packed Strided `StridedBuf` Tensors, Eager Generators & v0.4 Runtime Foundations — `src/tensor.rs`, `src/builtin.rs`): **Complete.**
 * **Stage 3** (Lexer with `2x` Juxtaposition, EBNF v0.4 Pratt Parser, Lexical Scope/`^pin` Resolver, `PatternShadowsSymbol` Diagnostics & Hygienic `_` Desugaring — `src/lexer.rs`, `src/ast.rs`, `src/parser.rs`, `src/resolve.rs`): **Complete.**
-* **Stage 4** (AST/HIR Evaluator, Lexical Closures, First-Class Builtins, `piecewise` & Zero-Copy `index_with_end` Slicing — `src/eval.rs`): **Complete** (zero external dependencies; 33/33 unit & acceptance tests and `clippy -D warnings` passing in `< 1s`).
-* **Stage 5 (Next):** CLI, REPL, LSP Diagnostics & External Math Backends (`BigInt` / `malachite`, `egg`, `faer`).
+* **Stage 4** (AST/HIR Evaluator, Lexical Closures, First-Class Builtins, `piecewise` & Zero-Copy `index_with_end` Slicing — `src/eval.rs`): **Complete.**
+* **Stage 5** (One-Shot CLI `cardinal` & `malachite` Arbitrary-Precision Numeric Tower: `BigInt`, `Rational`, Model A `BigFloat` & Full Elementary Suite — `src/bignum.rs`, `src/bin/cardinal.rs`): **Complete** (`40/40` unit, acceptance & CLI tests and `clippy -D warnings` passing).
+* **Stage 6+ (Next / Backlog):** Model C Certified Ball Arithmetic (`[mid ± rad]` inside `eval_bf` + optional `Ball` values), Persistent REPL, Module `import` / `Result` / I/O, Multi-Error LSP, and `egg` / Linear Algebra (`faer` + exact Bareiss).
 
 ---
 
@@ -74,10 +75,13 @@ However, Wolfram carries 1988 design baggage that makes it brittle as a real sof
 * Unified operators and math intrinsics (`+`, `*`, `^`, `sin`, `cos`, `exp`, `ln`) evaluate concrete inputs at native speed and lift symbolic inputs (`Sym` or `Expr`) into canonicalized DAG nodes.
 * **Higher-Order Abstract Syntax (HOAS) for Dummy Variables:** Functions like `tabulate([3, 3], (i, j) => 1 / (i + j - 1))` pass concrete integers into closures, while symbolic operators like `Integrate(t => sin(t)^2, 0..pi)` or `Plot(t => cos(t), 0..2*pi)` can pass a fresh temporary `Value::Sym` into the closure—achieving clean dummy-variable ergonomics with 100% standard lexical scoping and zero `HoldAll` hacks.
 
-### 4.3 Numeric Tower & Strict `0` vs. `0.0` Policy
-* **Exact Tiers (`src/lib.rs`):** `Int(i64)` $\rightarrow$ reduced `Rational { num: i128, den: i128 }` (`1 / 3` stays exact `1/3`; `den == 1` demotes to `Int(n)` when in `i64` range; exact dyadic `cmp_rational_f64` compares rationals and `f64` without precision loss) $\rightarrow$ Symbolic Exact (`sqrt(2)`, `pi`). Arbitrary-precision `BigInt` overflow promotion is slated for Stage 5.
-* **Inexact Tier:** `Float(Float64)` (canonicalizing `-0.0` to `+0.0` and NaNs to a single quiet NaN bit pattern for bit-exact `Eq`/`Hash`), contagious only when a float enters an expression (`1/2 + 0.5 -> 1.0`).
-* **Strict `0` vs. `0.0`:** Exact `0` annihilates (`0 * x -> 0`). Inexact `0.0` preserves symbolic structure (`0.0 * x -> Mul(0.0, x)`). `chop(expr, tol)` explicitly prunes floats with `|v| < tol` to exact `0` across DAGs, lists, and packed tensors.
+### 4.3 Numeric Tower, Precision Tracking & Strict `0` vs. `0.0` Policy
+* **Exact Tiers (`src/lib.rs` + `src/bignum.rs` in Stage 5):** `Int(i64)` inline fast path $\leftrightarrow$ arena-interned `BigInt(BigIntId)` (`malachite::Integer`) $\rightarrow$ reduced `Rational(RatId)` (`malachite::Rational`; `den == 1` demotes to `Int` or `BigInt`; exact dyadic comparison against `Float` and `BigFloat`) $\rightarrow$ Symbolic Exact (`sqrt(2)`, `cbrt(5)`, `pi`, `sin(1)`).
+* **Inexact Floating-Point Tier (Model A in Stage 5; Model C Certified Balls in Stage 6+):**
+  * Single logical floating-point concept with bit-precision $p \ge 2$: unboxed `Float(Float64)` ($p = 53$, $\le 17$ sig-digit literals, backing `DenseFloat`/`TensorFloat`) and arena-interned `BigFloat(BigFloatId)` (`malachite::Float` at precision $p$, $> 17$ sig-digit literals, `bf(...)`, and `eval_bf(...)`).
+  * Any two floats combine without error at $p_{\text{out}} = \min(p_1, p_2)$ under MPFR Nearest-Even rounding (`Exact` operands preserve $p$).
+  * Total ordering (`total_cmp`) breaks equal-value ties strictly by `Exact < Float(f64) < BigFloat(ascending prec)` so `total_cmp(a, b) == Equal <==> a == b` holds everywhere in AC canonicalization and `AcPlan` binary search.
+* **Strict `0` vs. `0.0`:** Exact `0` annihilates (`0 * x -> 0`). Inexact `0.0` (`Float(0.0)` and `BigFloat(0.0, prec=p)`) preserves symbolic structure (`0.0 * x -> Mul(0.0, x)`). `chop(expr, tol)` explicitly prunes floats (`Float` and `BigFloat`) with `|v| < tol` to exact `0` across DAGs, lists, and packed tensors.
 
 ---
 
@@ -171,4 +175,34 @@ Implemented in `src/rewrite.rs`:
 5. **Stage 4 — AST Evaluator, First-Class Builtin Callables & Zero-Copy Slice Dispatch (DONE):**
    * Connects HIR/AST evaluation (`src/eval.rs`) to `DagArena`, `call_callable`, lexical closures/upvalues, dependent parameter defaults, `{ ... }` blocks, `|` pipes, and lazy/symbolic `piecewise([...])`.
    * Exposes unary intrinsics (`sin`, `exp`, `cos`, `ln`, `abs`, `sqrt`, `eval_f64`), predicates (`is_sym`, `free_of`, ...), user `sym` constructors, and stdlib generators/combinators (`range(start, stop, step: ...)`, `tabulate`, `map`, `subst`, ...) as first-class callables; lowers `xs[a..b]` + `end` directly to `list_slice_1based_zero_copy` / `slice_nd`.
-6. **Stage 5 — CLI, REPL, LSP Diagnostics & External Math Backends (`BigInt` / `malachite`, `egg`, `faer`) (NEXT).**
+6. **Stage 5 — One-Shot CLI & `malachite` Arbitrary-Precision Numeric Tower (DONE):****
+   * **Stage 5A — One-Shot CLI (`src/bin/cardinal.rs`):**
+     * Flat single-crate binary `cardinal` with zero CLI external dependencies (`cardinal <file.cdl>`, `cardinal -e '<source>'`, piped `stdin` / `cardinal -`).
+     * Pure `last_value` output on `stdout` (no ad-hoc `print` I/O builtins yet); `file:line:col` source-caret diagnostics and `PatternShadowsSymbol` warnings on `stderr`; exit codes `0` (ok), `1` (eval/rewrite error), `2` (compile/CLI error).
+   * **Stage 5B — `malachite` `BigInt`, `Rational`, Model A `BigFloat` & Full Elementary Suite (`src/bignum.rs`):**
+     * Isolate all `malachite` (`Integer`, `Rational`, `Float`) operations inside private `src/bignum.rs`; intern `BigInt(BigIntId)`, `Rational(RatId)`, and `BigFloat(BigFloatId)` in `DagArena`, shrinking `Value` from `40 B` $\rightarrow$ `16 B` (`Copy`) with strict canonical demotion to `Int(i64)`.
+     * Support arbitrary-length integer literals and preserve raw decimal strings on float tokens ($\le 17$ sig digits $\rightarrow$ `Float(f64)` at $p=53$; $> 17$ sig digits $\rightarrow$ `BigFloat` at $p = \lceil d \log_2 10 \rceil$).
+     * Implement **Model A** per-value precision propagation ($p_{\text{out}} = \min(p_1, p_2)$ across `Float(f64)` at $p=53$ and `BigFloat(p)` without error; exact operands preserve $p$), `bf(val, bits: ... | digits: ...)`, dedicated symbolic-DAG evaluator `eval_bf(expr, bits: ... | digits: ...)` (with `p + 32` internal guard bits), and `prec_bits(x)`.
+     * Expand elementary heads across Symbolic `Expr` + `f64` + `BigFloat`: `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`, `exp`, `ln`, `sqrt`, `cbrt`, `abs`, `agm`, and `pi`.
+
+---
+
+## 10. Stage 6+ Roadmap & Backlog
+
+Stage 5 deliberately preserves clean upgrade seams (`src/bignum.rs` isolation, `BigFloatId` arena opacity, dedicated `eval_bf` DAG pass, and `prec_bits` naming) for the following backlog items:
+
+1. **Model C — Certified Midpoint-Radius Ball Arithmetic (`[mid ± rad]`, FLINT/Arb & Calcium Pattern):**
+   * **Motivation:** Model A ($\min(p_1, p_2)$) tracks nominal input mantissa width and keeps self-correcting loops (e.g., Newton's method via `nest`) well-behaved, but does not detect catastrophic cancellation (`(1 + 10^-50) - 1`) or ill-conditioning (`sin(10^40)`).
+   * **Phase 1 — Certified Adaptive `eval_bf` (Zero Breaking Changes to Model A Values):** Upgrade `eval_bf(expr, bits: p | digits: d)` internally to evaluate symbolic `Expr` DAGs over `(mid: malachite::Float, rad: DyadicMag)` balls using `malachite`'s ternary exactness `Ordering` + rigorous `Ceiling` derivative enclosures across all 18 elementary heads. When cancellation drops effective accuracy below `p` bits, automatically retry the symbolic DAG at $2p, 4p, \dots$ working bits until all `p` output bits are provably certified, returning a standard `BigFloat(p)`.
+   * **Phase 2 — Optional Explicit `Ball` Values:** Evaluate exposing user-level interval/ball values (`ball(mid, rad)`, `accuracy_bits(x)`) without compromising total ordering or concrete `<` branching on standard `Float`/`BigFloat`.
+2. **Persistent Interactive REPL (`ReplSession`):**
+   * Design history/previous-output references (`ans` / `Out[k]`, respecting `_`'s placeholder role), top-level lexical rebinding semantics, multi-line continuation, transactional error recovery, and interactive `:load`, `:trace`, and `:profile` commands exposing `src/rewrite.rs`'s `RewriteReport`.
+3. **Language I/O, `Result<T, E>` & Multi-File Modules (`import`):**
+   * Design explicit, composable I/O primitives beyond CLI `last_value`.
+   * Introduce user-level `Result` (`Ok` / `Err`) for fallible mathematical passes (`rewrite_fixpoint`, `solve`, `integrate`).
+   * Specify lexical multi-file `import` resolution consuming `pub fn` exports (`ModuleEvalOutput::pub_exports`).
+4. **Multi-Error Recovery & LSP Server (`cardinal-lsp`):**
+   * Add statement-boundary error recovery (`Vec<CompileError>`) and UTF-16 `Span` indexing in `cardinal-core`, backing a lightweight LSP binary (`publishDiagnostics`, hover signatures/domains, go-to-definition).
+5. **External CAS & Linear Algebra Backends (`egg`, Exact Bareiss & `faer`):**
+   * Domain-aware (`Real`/`Positive`) and `0 != 0.0`-preserving equality saturation (`simplify`) via `egg`.
+   * Hybrid linear algebra: exact fraction-free Bareiss / Gauss-Jordan over `BigInt`/`Rational` matrices alongside numerical `f64`/`BigFloat` decompositions (evaluating `faer` vs. alternatives once exact matrix semantics are settled).

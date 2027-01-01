@@ -3,7 +3,7 @@
 use std::fmt;
 
 use crate::lexer::{LexError, Span};
-use crate::Rational;
+use crate::{BigFloatVal, BigIntVal, BigRatVal};
 
 /// Source identifier paired with its byte `Span`.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
@@ -159,7 +159,9 @@ impl Expr {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExprKind {
     Int(i64),
+    BigInt(BigIntVal),
     Float(f64),
+    BigFloat(BigFloatVal),
     Bool(bool),
     Str(String),
     Ident(String),
@@ -250,8 +252,10 @@ pub enum PatAstKind {
     /// `^ident` pinned outer lexical binding (`Pat::Pin`).
     Pin(Ident),
     Int(i64),
-    Rational(Rational),
+    BigInt(BigIntVal),
+    Rational(BigRatVal),
     Float(f64),
+    BigFloat(BigFloatVal),
     Bool(bool),
     Str(String),
     /// `..` or `..ident` multiset/list rest binder (`Pat::Rest`).
@@ -554,3 +558,56 @@ impl fmt::Display for CompileError {
 }
 
 impl std::error::Error for CompileError {}
+
+/// Formats a compiler or runtime diagnostic in standard `<source_name>:<line>:<col>: <level>: <msg>`
+/// form along with the offending source line and caret underline (`SPEC.md` §9).
+pub fn format_diagnostic(
+    source_name: &str,
+    source: &str,
+    span: Option<Span>,
+    level: &str,
+    message: &dyn fmt::Display,
+) -> String {
+    let Some(sp) = span else {
+        return format!("{source_name}: {level}: {message}");
+    };
+
+    let (line_no, col_no) = sp.line_col(source);
+    let header = format!("{source_name}:{line_no}:{col_no}: {level}: {message}");
+
+    let line_str = source.lines().nth(line_no.saturating_sub(1)).unwrap_or("");
+    // Expand tabs to 4 spaces in both snippet and caret column so carets always align visually:
+    let mut display_line = String::with_capacity(line_str.len());
+    let mut visual_col0 = 0usize;
+    for (char_idx, ch) in line_str.chars().enumerate() {
+        if char_idx + 1 < col_no {
+            visual_col0 += if ch == '\t' { 4 } else { 1 };
+        }
+        if ch == '\t' {
+            display_line.push_str("    ");
+        } else {
+            display_line.push(ch);
+        }
+    }
+    let line_char_len = line_str.chars().count();
+    if col_no > line_char_len + 1 {
+        visual_col0 = display_line.chars().count();
+    }
+
+    let clamped_start = sp.start.min(source.len());
+    let clamped_end = sp.end.min(source.len()).max(clamped_start);
+    let span_slice = &source[clamped_start..clamped_end];
+    let first_line_slice = span_slice.split('\n').next().unwrap_or("");
+    let mut caret_width = 0usize;
+    for ch in first_line_slice.chars() {
+        caret_width += if ch == '\t' { 4 } else { 1 };
+    }
+    let caret_width = caret_width.max(1);
+
+    let gutter_num = line_no.to_string();
+    let pad = " ".repeat(gutter_num.len());
+    let caret_pad = " ".repeat(visual_col0);
+    let carets = "^".repeat(caret_width);
+
+    format!("{header}\n {gutter_num} | {display_line}\n {pad} | {caret_pad}{carets}")
+}

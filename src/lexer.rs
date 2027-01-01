@@ -51,9 +51,14 @@ impl Span {
 #[derive(Clone, Debug, PartialEq)]
 pub enum TokenKind {
     // --- Literals ---
-    /// Unsigned integer literal magnitude (`<= (i64::MAX as u128) + 1` so `-9223372036854775808` fits `i64::MIN`).
+    /// Unsigned integer literal magnitude fitting `u128`.
     Int(u128),
+    /// Arbitrary-length unsigned decimal integer literal (`> u128::MAX`, underscores stripped).
+    BigInt(String),
+    /// Hardware `f64` literal (`<= 17` significant digits within normal `f64` range).
     Float(f64),
+    /// High-precision (`> 17` sig digits) or extended-exponent float literal (`SPEC.md` §4.4).
+    BigFloat { raw: String, bits: u64 },
     Str(String),
 
     // --- Identifiers & Keywords ---
@@ -105,8 +110,8 @@ pub enum TokenKind {
 impl TokenKind {
     pub fn description(&self) -> &'static str {
         match self {
-            Self::Int(_) => "integer literal",
-            Self::Float(_) => "float literal",
+            Self::Int(_) | Self::BigInt(_) => "integer literal",
+            Self::Float(_) | Self::BigFloat { .. } => "float literal",
             Self::Str(_) => "string literal",
             Self::Ident(_) => "identifier",
             Self::Let => "`let`",
@@ -353,30 +358,45 @@ impl<'a> Lexer<'a> {
         };
 
         if is_float {
-            let val = clean.parse::<f64>().map_err(|_| LexError::InvalidNumber {
-                raw: raw.to_string(),
-                span,
-            })?;
-            if !val.is_finite() {
-                return Err(LexError::InvalidNumber {
+            let sig_digits =
+                crate::bignum::count_significant_decimal_digits(clean).ok_or_else(|| {
+                    LexError::InvalidNumber {
+                        raw: raw.to_string(),
+                        span,
+                    }
+                })?;
+            if sig_digits <= 17 {
+                if let Ok(val) = clean.parse::<f64>() {
+                    if val.is_finite() && (val == 0.0 || val.is_normal()) {
+                        return Ok(TokenKind::Float(if val == 0.0 { 0.0 } else { val }));
+                    }
+                }
+            }
+            let bits = if sig_digits <= 17 {
+                53
+            } else {
+                crate::bignum::digits_to_bits(sig_digits as u64).map_err(|_| {
+                    LexError::InvalidNumber {
+                        raw: raw.to_string(),
+                        span,
+                    }
+                })?
+            };
+            // Validate exponent/mantissa parseability upfront so malformed/overflowing exponents error in the lexer:
+            crate::bignum::parse_decimal_bigfloat(clean, bits).map_err(|_| {
+                LexError::InvalidNumber {
                     raw: raw.to_string(),
                     span,
-                });
-            }
-            Ok(TokenKind::Float(if val == 0.0 { 0.0 } else { val }))
-        } else {
-            let max_mag = (i64::MAX as u128) + 1; // allows 9223372036854775808 for `-i64::MIN`
-            let val = clean.parse::<u128>().map_err(|_| LexError::InvalidNumber {
-                raw: raw.to_string(),
-                span,
+                }
             })?;
-            if val > max_mag {
-                return Err(LexError::InvalidNumber {
-                    raw: raw.to_string(),
-                    span,
-                });
-            }
+            Ok(TokenKind::BigFloat {
+                raw: clean.to_string(),
+                bits,
+            })
+        } else if let Ok(val) = clean.parse::<u128>() {
             Ok(TokenKind::Int(val))
+        } else {
+            Ok(TokenKind::BigInt(clean.to_string()))
         }
     }
 

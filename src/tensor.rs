@@ -2,6 +2,7 @@
 //! Multi-Dimensional Indexing/Slicing, Structural Updates (`part`/`set_part`/`update_part`),
 //! and Strictly Eager List/Matrix Generators & DAG Combinators (v0.3).
 
+use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 
@@ -1176,8 +1177,12 @@ impl DagArena {
                 for &v in sb.as_slice() {
                     match v {
                         Value::Int(n) => out.push(n),
-                        Value::Rational(r) if r.den() == 1 => {
-                            let clamped = if r.num() < 0 { i64::MIN } else { i64::MAX };
+                        Value::BigInt(bid) => {
+                            let clamped = if self.bigint_val(bid).is_negative() {
+                                i64::MIN
+                            } else {
+                                i64::MAX
+                            };
                             out.push(clamped);
                         }
                         _ => {
@@ -1252,10 +1257,10 @@ impl DagArena {
         let mut has_symbolic_idx = false;
         for &idx in indices {
             match idx {
-                Value::Int(_) | Value::List(_) => {}
-                Value::Rational(r) if r.den() == 1 => {}
+                Value::Int(_) | Value::BigInt(_) | Value::List(_) => {}
                 Value::Sym(_) | Value::Expr(_) => has_symbolic_idx = true,
                 Value::Float(_)
+                | Value::BigFloat(_)
                 | Value::Rational(_)
                 | Value::Bool(_)
                 | Value::Str(_)
@@ -1345,8 +1350,12 @@ impl DagArena {
             for &iv in indices {
                 match iv {
                     Value::Int(i) => specs.push(IndexSpec::Index(i)),
-                    Value::Rational(r) if r.den() == 1 => {
-                        let clamped = if r.num() < 0 { i64::MIN } else { i64::MAX };
+                    Value::BigInt(bid) => {
+                        let clamped = if self.bigint_val(bid).is_negative() {
+                            i64::MIN
+                        } else {
+                            i64::MAX
+                        };
                         specs.push(IndexSpec::Index(clamped));
                     }
                     Value::List(glid) => {
@@ -1573,11 +1582,15 @@ impl DagArena {
             });
         }
 
-        let validate_int_or_sym_bound = |v: Value| -> Result<Option<i64>, EvalError> {
+        let validate_int_or_sym_bound = |arena: &DagArena, v: Value| -> Result<Option<i64>, EvalError> {
             match v {
                 Value::Int(i) => Ok(Some(i)),
-                Value::Rational(r) if r.den() == 1 => {
-                    let clamped = if r.num() < 0 { i64::MIN } else { i64::MAX };
+                Value::BigInt(bid) => {
+                    let clamped = if arena.bigint_val(bid).is_negative() {
+                        i64::MIN
+                    } else {
+                        i64::MAX
+                    };
                     Ok(Some(clamped))
                 }
                 Value::Sym(_) | Value::Expr(_) => Ok(None),
@@ -1592,8 +1605,7 @@ impl DagArena {
         for arg in args {
             match *arg {
                 IndexArg::Scalar(v) => match v {
-                    Value::Int(_) | Value::List(_) => {}
-                    Value::Rational(r) if r.den() == 1 => {}
+                    Value::Int(_) | Value::BigInt(_) | Value::List(_) => {}
                     Value::Sym(_) | Value::Expr(_) => any_symbolic_arg = true,
                     _ => {
                         return Err(EvalError::TypeError(
@@ -1602,19 +1614,19 @@ impl DagArena {
                     }
                 },
                 IndexArg::Range { start, stop } => {
-                    if validate_int_or_sym_bound(start)?.is_none()
-                        || validate_int_or_sym_bound(stop)?.is_none()
+                    if validate_int_or_sym_bound(self, start)?.is_none()
+                        || validate_int_or_sym_bound(self, stop)?.is_none()
                     {
                         any_symbolic_arg = true;
                     }
                 }
                 IndexArg::SteppedRange { start, stop, step } => {
-                    let s_opt = validate_int_or_sym_bound(step)?;
+                    let s_opt = validate_int_or_sym_bound(self, step)?;
                     if s_opt == Some(0) {
                         return Err(EvalError::DomainError("slice step cannot be zero"));
                     }
-                    if validate_int_or_sym_bound(start)?.is_none()
-                        || validate_int_or_sym_bound(stop)?.is_none()
+                    if validate_int_or_sym_bound(self, start)?.is_none()
+                        || validate_int_or_sym_bound(self, stop)?.is_none()
                         || s_opt.is_none()
                     {
                         any_symbolic_arg = true;
@@ -1665,8 +1677,8 @@ impl DagArena {
             match args[0] {
                 IndexArg::Scalar(v) => return self.index(target, v),
                 IndexArg::Range { start, stop } => {
-                    let a = validate_int_or_sym_bound(start)?.unwrap();
-                    let b = validate_int_or_sym_bound(stop)?.unwrap();
+                    let a = validate_int_or_sym_bound(self, start)?.unwrap();
+                    let b = validate_int_or_sym_bound(self, stop)?.unwrap();
                     return self.list_slice_1based_zero_copy(lid, a, b);
                 }
                 IndexArg::All => return Ok(target),
@@ -1694,19 +1706,21 @@ impl DagArena {
                     specs.push(IndexSpec::Gather(self.extract_1d_index_vec(glid)?));
                 }
                 IndexArg::Scalar(v) => {
-                    specs.push(IndexSpec::Index(validate_int_or_sym_bound(v)?.unwrap()));
+                    specs.push(IndexSpec::Index(
+                        validate_int_or_sym_bound(self, v)?.unwrap(),
+                    ));
                 }
                 IndexArg::Range { start, stop } => {
                     specs.push(IndexSpec::Range {
-                        start: validate_int_or_sym_bound(start)?.unwrap(),
-                        end: validate_int_or_sym_bound(stop)?.unwrap(),
+                        start: validate_int_or_sym_bound(self, start)?.unwrap(),
+                        end: validate_int_or_sym_bound(self, stop)?.unwrap(),
                     });
                 }
                 IndexArg::SteppedRange { start, stop, step } => {
                     specs.push(IndexSpec::SteppedRange {
-                        start: validate_int_or_sym_bound(start)?.unwrap(),
-                        end: validate_int_or_sym_bound(stop)?.unwrap(),
-                        step: validate_int_or_sym_bound(step)?.unwrap(),
+                        start: validate_int_or_sym_bound(self, start)?.unwrap(),
+                        end: validate_int_or_sym_bound(self, stop)?.unwrap(),
+                        step: validate_int_or_sym_bound(self, step)?.unwrap(),
                     });
                 }
                 IndexArg::All => specs.push(IndexSpec::All),
@@ -3089,7 +3103,7 @@ impl DagArena {
 
     /// `range(start, stop, step)` (`a..b` or `range(start, stop, step: s)` — inclusive endpoints matching 1-based indexing).
     pub fn range(&mut self, start: Value, stop: Value, step: Value) -> Result<Value, EvalError> {
-        if step.is_exact_zero() || matches!(step, Value::Float(fl) if fl.get() == 0.0) {
+        if step.is_exact_zero() || self.is_inexact_zero(step) {
             return Err(EvalError::DomainError("`range` step cannot be zero"));
         }
         if !start.is_number() || !stop.is_number() || !step.is_number() {
@@ -3101,14 +3115,17 @@ impl DagArena {
             return self.range_int(a, b, s);
         }
 
-        // Fast single-pass unboxed `DenseFloat` path when any operand is `Float`:
-        if matches!(start, Value::Float(_))
+        // Fast single-pass unboxed `DenseFloat` path when any operand is `Float(f64)` and none is `BigFloat`:
+        if (matches!(start, Value::Float(_))
             || matches!(stop, Value::Float(_))
-            || matches!(step, Value::Float(_))
+            || matches!(step, Value::Float(_)))
+            && !matches!(start, Value::BigFloat(_))
+            && !matches!(stop, Value::BigFloat(_))
+            && !matches!(step, Value::BigFloat(_))
         {
-            let a = start.as_f64_lossy().unwrap();
-            let b = stop.as_f64_lossy().unwrap();
-            let s = step.as_f64_lossy().unwrap();
+            let a = self.as_f64_lossy(start).unwrap();
+            let b = self.as_f64_lossy(stop).unwrap();
+            let s = self.as_f64_lossy(step).unwrap();
             if !a.is_finite() || !b.is_finite() || !s.is_finite() {
                 return Err(EvalError::DomainError(
                     "`range` requires finite floating-point bounds and step",
@@ -3119,7 +3136,6 @@ impl DagArena {
             }
             let raw_steps = ((b - a) / s).floor();
             let mut count = (raw_steps as usize) + 1;
-            // Guard tiny floating-point overshoot on the last point:
             while count > 0 {
                 let last = a + ((count - 1) as f64) * s;
                 if (s > 0.0 && last > b && (last - b) > 1e-12 * s.abs())
@@ -3137,22 +3153,31 @@ impl DagArena {
             return Ok(self.alloc_dense_float(SliceBuf::new(out)));
         }
 
-        // Exact `Rational` / big `Int` range:
-        let ra = start.as_exact_rational().unwrap();
-        let rb = stop.as_exact_rational().unwrap();
-        let rs = step.as_exact_rational().unwrap();
-        let s_pos = rs.num() > 0;
-        if (s_pos && ra > rb) || (!s_pos && ra < rb) {
+        // General `BigInt` / `Rational` / `BigFloat` range:
+        if self.is_nonfinite_inexact(start)
+            || self.is_nonfinite_inexact(stop)
+            || self.is_nonfinite_inexact(step)
+        {
+            return Err(EvalError::DomainError(
+                "`range` requires finite bounds and step",
+            ));
+        }
+        let s_pos = self.numeric_cmp(step, Value::Int(0)) == Some(Ordering::Greater);
+        let init_ord = self.numeric_cmp(start, stop).unwrap();
+        if (s_pos && init_ord == Ordering::Greater) || (!s_pos && init_ord == Ordering::Less) {
             return Ok(self.make_list(Vec::new()));
         }
         let mut acc = ElementsAcc::with_capacity(16);
-        let mut cur = ra;
+        let mut k: i64 = 0;
         loop {
-            if (s_pos && cur > rb) || (!s_pos && cur < rb) {
+            let offset = self.mul_numbers(Value::Int(k), step)?;
+            let cur = self.add_numbers(start, offset)?;
+            let ord = self.numeric_cmp(cur, stop).unwrap();
+            if (s_pos && ord == Ordering::Greater) || (!s_pos && ord == Ordering::Less) {
                 break;
             }
-            acc.push(Value::from_rational(cur));
-            cur = cur.checked_add(rs)?;
+            acc.push(cur);
+            k = k.checked_add(1).ok_or(EvalError::IntegerOverflow)?;
         }
         Ok(acc.finish_1d(self))
     }
@@ -3192,11 +3217,13 @@ impl DagArena {
         }
 
         if (matches!(start, Value::Float(_)) || matches!(stop, Value::Float(_)))
+            && !matches!(start, Value::BigFloat(_))
+            && !matches!(stop, Value::BigFloat(_))
             && start.is_number()
             && stop.is_number()
         {
-            let a = start.as_f64_lossy().unwrap();
-            let b = stop.as_f64_lossy().unwrap();
+            let a = self.as_f64_lossy(start).unwrap();
+            let b = self.as_f64_lossy(stop).unwrap();
             if !a.is_finite() || !b.is_finite() {
                 return Err(EvalError::DomainError(
                     "`linspace` requires finite floating-point bounds",
@@ -3214,7 +3241,12 @@ impl DagArena {
             return Ok(self.alloc_dense_float(SliceBuf::new(out)));
         }
 
-        // Exact numeric or symbolic `start + k / (n - 1) * (stop - start)`:
+        if self.is_nonfinite_inexact(start) || self.is_nonfinite_inexact(stop) {
+            return Err(EvalError::DomainError(
+                "`linspace` requires finite floating-point bounds",
+            ));
+        }
+        // Exact numeric, `BigFloat`, or symbolic `start + k / (n - 1) * (stop - start)`:
         let span = self.sub(stop, start)?;
         let denom_i64 = i64::try_from(n - 1).map_err(|_| EvalError::IntegerOverflow)?;
         let denom_val = Value::Int(denom_i64);
@@ -4185,11 +4217,12 @@ mod tests {
             arena.format_value(hilbert),
             "[[1, 1/2, 1/3], [1/2, 1/3, 1/4], [1/3, 1/4, 1/5]]"
         );
+        let expected_quarter = arena.rational(1, 4).unwrap();
         assert_eq!(
             arena
                 .index_multi(hilbert, &[Value::int(2), Value::int(3)])
                 .unwrap(),
-            Value::rational(1, 4).unwrap()
+            expected_quarter
         );
 
         // 2. 3x3 symbolic Vandermonde matrix via `sym_vec` + `tabulate` (`V[i, j] = x_i^(j - 1)`):
@@ -5106,7 +5139,7 @@ mod tests {
         assert_eq!(arena.format_value(sin_mapped), "[0, sin(t)]");
 
         let step_key = arena.intern_key("step");
-        let quarter = Value::rational(1, 4).unwrap();
+        let quarter = arena.rational(1, 4).unwrap();
         let rat_range = arena
             .call_callable(
                 range_fn,
