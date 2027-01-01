@@ -257,3 +257,34 @@ fn agm_handles_the_full_f64_range() {
         assert_eq!(run(&src), "true", "{src}");
     }
 }
+
+// --- Printing of indexed and range expressions ---
+
+#[test]
+fn printed_index_and_range_expressions_parse_back_to_the_same_value() {
+    let cases = [
+        ("(x + y)[1]", "(x + y)[1]"),
+        ("(x^2)[1]", "(x^2)[1]"),
+        ("(2*x)[1]", "(2*x)[1]"),
+        ("(-x)[1]", "(-1*x)[1]"),
+        ("(1/x)[1]", "(x^(-1))[1]"),
+        ("(x + y)[1][2]", "(x + y)[1][2]"),
+        ("(x + y)[1..n, 2]", "(x + y)[1..n, 2]"),
+        ("x + y[1]", "x + y[1]"),
+        ("2*(1..n)", "2*(1..n)"),
+        ("(1..n) + x", "x + (1..n)"),
+        // No redundant parentheses around targets that already bind tightly:
+        ("x[1][2]", "x[1][2]"),
+        ("sin(x + y)[1]", "sin(x + y)[1]"),
+        ("x[n + 1]", "x[1 + n]"),
+    ];
+    for (src, expected) in cases {
+        let printed = run(&format!("sym x, y, n; {src}"));
+        assert_eq!(printed, expected, "{src}");
+        assert_eq!(
+            run(&format!("sym x, y, n; ({printed}) == ({src})")),
+            "true",
+            "{src} printed as {printed}"
+        );
+    }
+}

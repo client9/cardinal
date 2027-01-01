@@ -4222,6 +4222,17 @@ impl DagArena {
         }
     }
 
+    /// True if `v` prints with one of the infix `operators`, so a tighter-binding context must
+    /// parenthesize it. Nodes carrying kwargs print as `Head(...)` calls and never need parentheses.
+    fn prints_infix(&self, v: Value, operators: &[HeadId]) -> bool {
+        match v {
+            Value::Expr(id) => {
+                self.kwargs_of(id).is_empty() && operators.contains(&self.node(id).head)
+            }
+            _ => false,
+        }
+    }
+
     fn needs_pow_parens(&self, v: Value) -> bool {
         match v {
             Value::Expr(_) | Value::Rational(_) => true,
@@ -4246,7 +4257,14 @@ impl DagArena {
             HeadId::ADD if kwargs.is_empty() => {
                 let parts: Vec<String> = args
                     .iter()
-                    .map(|&a| self.lookup_formatted(a, expr_memo, list_memo))
+                    .map(|&a| {
+                        let s = self.lookup_formatted(a, expr_memo, list_memo);
+                        if self.prints_infix(a, &[HeadId::RANGE]) {
+                            format!("({s})")
+                        } else {
+                            s
+                        }
+                    })
                     .collect();
                 parts.join(" + ")
             }
@@ -4255,12 +4273,11 @@ impl DagArena {
                     .iter()
                     .map(|&a| {
                         let s = self.lookup_formatted(a, expr_memo, list_memo);
-                        if let Value::Expr(cid) = a {
-                            if self.node(cid).head == HeadId::ADD {
-                                return format!("({s})");
-                            }
+                        if self.prints_infix(a, &[HeadId::ADD, HeadId::RANGE]) {
+                            format!("({s})")
+                        } else {
+                            s
                         }
-                        s
                     })
                     .collect();
                 parts.join("*")
@@ -4287,11 +4304,15 @@ impl DagArena {
                     .iter()
                     .map(|&a| self.lookup_formatted(a, expr_memo, list_memo))
                     .collect();
-                format!(
-                    "{}[{}]",
-                    self.lookup_formatted(args[0], expr_memo, list_memo),
-                    idx_strs.join(", ")
-                )
+                // `[...]` binds tighter than every infix operator: `(x + y)[1]`, not `x + y[1]`.
+                let infix = [HeadId::ADD, HeadId::MUL, HeadId::POW, HeadId::RANGE];
+                let target = self.lookup_formatted(args[0], expr_memo, list_memo);
+                let idx = idx_strs.join(", ");
+                if self.prints_infix(args[0], &infix) {
+                    format!("({target})[{idx}]")
+                } else {
+                    format!("{target}[{idx}]")
+                }
             }
             HeadId::RANGE if kwargs.is_empty() && args.len() == 2 => {
                 let needs_range_parens = |v: Value| -> bool {
