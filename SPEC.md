@@ -260,8 +260,8 @@ Runs automatically inside `DagArena` node construction in $O(k \log k)$ time:
 
 All multi-step rewrites accept a `Value::Rule` or `List<Rule>` and execute under explicit `RewriteBudget` bounds (`max_steps`, `max_nodes`, `max_depth`, defaulting in `cardinal-core` to `10_000` steps, `100_000` nodes, depth `512` and configurable via named options) plus optional `TraceFilter` and profiler flags (`RewriteConfig` / `RewriteReport`):
 * `rewrite_once(expr, rules)`
-* `rewrite_bottom_up(expr, rules, ...)` (iterative post-order worklist + per-pass `Value` memoization so shared DAG subgraphs are visited once)
-* `rewrite_top_down(expr, rules, ...)` (iterative pre-order worklist + per-pass `Value` memoization)
+* `rewrite_bottom_up(expr, rules, ...)` (iterative post-order worklist + per-pass `Value` memoization so shared DAG subgraphs are visited once; replacements are not re-walked within the same pass)
+* `rewrite_top_down(expr, rules, ...)` (iterative pre-order worklist + per-pass `Value` memoization; once a node matches, its replacement is finalized without descending into it during the same pass)
 * `rewrite_fixpoint(expr, rules, ...)` / `rewrite(expr, rules, ...)` -> `Result<Value, RewriteError>`
   * Tracks visited root values to halt immediately on cycles with `RewriteError::CycleDetected { cycle, formatted }` reporting the minimal loop.
   * Halts on DAG size/depth blowups with `RewriteError::NodeBudgetExceeded` / `DepthBudgetExceeded`, blaming the rule with the highest cumulative positive node-size growth (`blamed_rule`), or `StepBudgetExceeded`.

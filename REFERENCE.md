@@ -2457,16 +2457,16 @@ rewrite_bottom_up(h(h(x)), h(u) => [u])
 rewrite_top_down(expr, rules, max_steps: 10000, max_nodes: 100000, max_depth: 512)
 ```
 
-**Single-pass preorder (parent-before-children) DAG rewrite with shared-subgraph memoization.**
+**Single-pass preorder (outermost-first) DAG rewrite with shared-subgraph memoization.**
 
-Attempts `rules` at each parent node before descending into its resulting arguments.
+Attempts `rules` at each node before descending into its children; once a node matches, its replacement is left untouched within the pass (use `rewrite` / `rewrite_fixpoint` for repeated application).
 
 **Examples:**
 
 ```cardinal
 sym g, x
-rewrite_top_down(g(x) + 1, g(u) => u^2)
-// => 1 + x^2
+[rewrite_top_down(g(g(x)) + 1, g(u) => [u]), rewrite_top_down(x + 1, ^x => sin(x))]
+// => [1 + [g(x)], 1 + sin(x)]
 ```
 
 *See also:* `rewrite_bottom_up`, `rewrite_fixpoint`, `rewrite_once`

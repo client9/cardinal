@@ -669,6 +669,8 @@ impl<'a> RewriteSession<'a> {
     }
 
     /// Single iterative pre-order (top-down) pass over the DAG with per-pass `Value` memoization.
+    /// Once a rule matches a node, its replacement is left untouched within the pass (matching
+    /// `rewrite_bottom_up`; use `rewrite` / `rewrite_fixpoint` for repeated application).
     fn run_top_down_pass(
         &mut self,
         arena: &mut DagArena,
@@ -678,10 +680,9 @@ impl<'a> RewriteSession<'a> {
 
         enum Frame {
             Pre(Value, u16),
-            /// `(original, value after the top-level rewrite, walk, depth)`
-            Piecewise(Value, Value, PiecewiseWalk, u16),
-            PostExpr(Value, Value, crate::ExprId),
-            PostList(Value, Value, Vec<Value>),
+            Piecewise(Value, PiecewiseWalk, u16),
+            PostExpr(Value, crate::ExprId),
+            PostList(Value, Vec<Value>),
         }
 
         let mut memo: HashMap<Value, Value> = HashMap::new();
@@ -694,21 +695,19 @@ impl<'a> RewriteSession<'a> {
                     if memo.contains_key(&orig) {
                         continue;
                     }
-                    let after_top =
-                        if let Some((rewritten, rid)) = self.apply_once_at(arena, orig, depth)? {
-                            last_rule = Some(rid);
-                            rewritten
-                        } else {
-                            orig
-                        };
+                    if let Some((rewritten, rid)) = self.apply_once_at(arena, orig, depth)? {
+                        last_rule = Some(rid);
+                        memo.insert(orig, rewritten);
+                        continue;
+                    }
 
-                    match after_top {
+                    match orig {
                         Value::Expr(id) if arena.node(id).head == HeadId::PIECEWISE => {
                             let walk = PiecewiseWalk::new(arena.args_of(id));
-                            stack.push(Frame::Piecewise(orig, after_top, walk, depth));
+                            stack.push(Frame::Piecewise(orig, walk, depth));
                         }
                         Value::Expr(id) => {
-                            stack.push(Frame::PostExpr(orig, after_top, id));
+                            stack.push(Frame::PostExpr(orig, id));
                             let kwargs = arena.kwargs_of(id).to_vec();
                             for (_, kv) in kwargs.into_iter().rev() {
                                 if !memo.contains_key(&kv) {
@@ -724,7 +723,7 @@ impl<'a> RewriteSession<'a> {
                         }
                         Value::List(lid) => {
                             let items = arena.list_children_values(lid);
-                            stack.push(Frame::PostList(orig, after_top, items.clone()));
+                            stack.push(Frame::PostList(orig, items.clone()));
                             for child in items.into_iter().rev() {
                                 if !memo.contains_key(&child) {
                                     stack.push(Frame::Pre(child, depth.saturating_add(1)));
@@ -736,14 +735,14 @@ impl<'a> RewriteSession<'a> {
                         }
                     }
                 }
-                Frame::Piecewise(orig, top_val, mut walk, depth) => match walk.advance(&memo) {
+                Frame::Piecewise(orig, mut walk, depth) => match walk.advance(&memo) {
                     PiecewiseStep::Need(child) => {
-                        stack.push(Frame::Piecewise(orig, top_val, walk, depth));
+                        stack.push(Frame::Piecewise(orig, walk, depth));
                         stack.push(Frame::Pre(child, depth.saturating_add(1)));
                     }
                     PiecewiseStep::Done(kept) => {
                         let rebuilt = if walk.is_unchanged(arena, &kept) {
-                            top_val
+                            orig
                         } else {
                             let v = arena.piecewise(kept)?;
                             self.check_value_bounds(arena, v)?;
@@ -752,7 +751,7 @@ impl<'a> RewriteSession<'a> {
                         memo.insert(orig, rebuilt);
                     }
                 },
-                Frame::PostExpr(orig, top_val, id) => {
+                Frame::PostExpr(orig, id) => {
                     if memo.contains_key(&orig) {
                         continue;
                     }
@@ -784,11 +783,11 @@ impl<'a> RewriteSession<'a> {
                         self.check_value_bounds(arena, v)?;
                         v
                     } else {
-                        top_val
+                        orig
                     };
                     memo.insert(orig, rebuilt);
                 }
-                Frame::PostList(orig, top_val, items) => {
+                Frame::PostList(orig, items) => {
                     if memo.contains_key(&orig) {
                         continue;
                     }
@@ -806,7 +805,7 @@ impl<'a> RewriteSession<'a> {
                         self.check_value_bounds(arena, v)?;
                         v
                     } else {
-                        top_val
+                        orig
                     };
                     memo.insert(orig, rebuilt);
                 }

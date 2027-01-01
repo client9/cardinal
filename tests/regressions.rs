@@ -855,3 +855,30 @@ fn slices_of_mixed_lists_act_like_the_same_list_written_out() {
         assert_eq!(run(&format!("sym x; {src}")), expected, "{src}");
     }
 }
+
+// --- `rewrite_top_down` leaves replacements untouched within a pass ---
+
+#[test]
+fn rewrite_top_down_does_not_descend_into_replacements() {
+    let cases = [
+        // Self-embedding rules terminate in a single step instead of looping:
+        ("rewrite_top_down(x, ^x => sin(x))", "sin(x)"),
+        ("rewrite_top_down(x + y, ^x => sin(x))", "y + sin(x)"),
+        ("rewrite_top_down([x, x + 1], ^x => x + dx)", "[x + dx, 1 + x + dx]"),
+        // Outermost match stops along each spine, contrasting with `rewrite_bottom_up`:
+        ("rewrite_top_down(f(f(x)), f(u) => g(u))", "g(f(x))"),
+        ("rewrite_bottom_up(f(f(x)), f(u) => g(u))", "g(g(x))"),
+        // Outer rule shields inner subtrees from fallback rules in the same pass:
+        (
+            "rewrite_top_down(h(x) + x, [h(u) => h(u), ^x => y])",
+            "y + h(x)",
+        ),
+        (
+            "rewrite_top_down(sin(2*x) + sin(y), [sin(2*u) => 2*sin(u)*cos(u), sin(u) => u])",
+            "y + 2*sin(x)*cos(x)",
+        ),
+    ];
+    for (src, expected) in cases {
+        assert_eq!(run(&format!("sym f, g, h, x, y, dx; {src}")), expected, "{src}");
+    }
+}

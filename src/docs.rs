@@ -1870,10 +1870,10 @@ pub fn builtin_doc(bid: BuiltinId) -> DocEntry {
             signatures: &[
                 "rewrite_top_down(expr, rules, max_steps: 10000, max_nodes: 100000, max_depth: 512)",
             ],
-            summary: "Single-pass preorder (parent-before-children) DAG rewrite with shared-subgraph memoization.",
-            details: "Attempts `rules` at each parent node before descending into its resulting arguments.",
+            summary: "Single-pass preorder (outermost-first) DAG rewrite with shared-subgraph memoization.",
+            details: "Attempts `rules` at each node before descending into its children; once a node matches, its replacement is left untouched within the pass (use `rewrite` / `rewrite_fixpoint` for repeated application).",
             examples: &[
-                ("sym g, x\nrewrite_top_down(g(x) + 1, g(u) => u^2)", "1 + x^2"),
+                ("sym g, x\n[rewrite_top_down(g(g(x)) + 1, g(u) => [u]), rewrite_top_down(x + 1, ^x => sin(x))]", "[1 + [g(x)], 1 + sin(x)]"),
             ],
             see_also: &["rewrite_bottom_up", "rewrite_fixpoint", "rewrite_once"],
         },
