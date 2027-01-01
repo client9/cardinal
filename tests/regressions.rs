@@ -453,3 +453,113 @@ fn huge_arguments_with_small_results_still_work() {
         assert_eq!(run(&src), expected, "{src}");
     }
 }
+
+// --- Defaults that use names bound inside earlier patterns ---
+
+#[test]
+fn defaults_may_use_names_bound_by_earlier_patterns() {
+    let cases = [
+        ("fn f([a, b], k: a) => k; f([1, 2])", "1"),
+        ("fn f([a, b], k: a) => k; f([1, 2], k: 3)", "3"),
+        ("fn f([a, ..r], k: r, j: k) => j; f([1, 2, 3])", "[2, 3]"),
+        ("fn f(x, [a, b], k: a + x) => k; f(10, [1, 2])", "11"),
+        ("fn f([a, b], k: (x => x + a)) => k(5); f([1, 2])", "6"),
+        ("sym x; rewrite_once([x, 2], ([a, b], k: b) => k)", "2"),
+        ("fn f(a, k: a) => k; f(7)", "7"),
+        // A clause whose pattern misses never evaluates its defaults.
+        ("[([a, b], k: 1/0) => k, (x) => \"other\"](5)", "\"other\""),
+    ];
+    for (src, expected) in cases {
+        assert_eq!(run(src), expected, "{src}");
+    }
+}
+
+// --- Repeated variables in sums and products ---
+
+#[test]
+fn repeated_variables_never_absorb_several_operands() {
+    let cases = [
+        ("rewrite(x + y + z, u + u => 1)", "x + y + z"),
+        ("rewrite(x*y*z, u*u => 1)", "x*y*z"),
+        ("rewrite(x + y + z, u + u + v => 1)", "x + y + z"),
+        ("[(u + u => 1), (_ => \"miss\")](x + y + z)", "\"miss\""),
+        ("(f(u) + u + v => [u, v])(f(x) + x + y + z)", "[x, y + z]"),
+        ("(u + v => \"hit\")(x + y + z)", "\"hit\""),
+    ];
+    for (src, expected) in cases {
+        assert_eq!(run(&format!("sym f, x, y, z; {src}")), expected, "{src}");
+    }
+}
+
+// --- Simultaneous substitution ---
+
+#[test]
+fn subst_never_rewrites_its_own_results() {
+    let cases = [
+        ("subst(a*x, [^a => 1, ^x => y, ^y => x])", "y"),
+        ("subst(x + y, [^x => y, ^y => 0])", "y"),
+        ("subst(x + y, [^x => 0, ^y => x])", "x"),
+        ("subst(f(f(x)), f(^x) => x)", "f(x)"),
+        ("subst([x, y], [^x => y, ^y => x])", "[y, x]"),
+        ("subst(piecewise([a => x, true => 0]), [^a => true, ^x => y, ^y => x])", "y"),
+        // Unchanged compound nodes and single rules still match.
+        ("subst(f(x) + y, [f(^x) => 3, ^y => 4])", "7"),
+        ("subst(x^2 + 2y, ^x => y, ^y => x)", "2*x + y^2"),
+    ];
+    for (src, expected) in cases {
+        assert_eq!(run(&format!("sym a, f, x, y; {src}")), expected, "{src}");
+    }
+}
+
+// --- Exact vs. inexact numbers in pins and repeated variables ---
+
+#[test]
+fn pins_and_repeated_variables_keep_exact_and_inexact_apart() {
+    let cases = [
+        ("[(a, a) => \"same\", (a, b) => \"diff\"](0, 0.0)", "\"diff\""),
+        ("[(a, a) => \"same\", (a, b) => \"diff\"](0.0, 0.0)", "\"same\""),
+        ("let z = 0; [^z => \"hit\", _ => \"miss\"](0.0)", "\"miss\""),
+        ("let z = 0; [^z => \"hit\", _ => \"miss\"](0)", "\"hit\""),
+        ("let o = 1; [^o => \"hit\", _ => \"miss\"](1.0)", "\"miss\""),
+        ("sym x; let o = 1; [^o + u => \"hit\", _ => \"miss\"](1.0 + x)", "\"miss\""),
+        ("sym x; let o = 1; [^o + u => \"hit\", _ => \"miss\"](1 + x)", "\"hit\""),
+        ("[([..r], r) => \"same\", _ => \"diff\", (a, b) => \"diff\"]([0], [0.0])", "\"diff\""),
+    ];
+    for (src, expected) in cases {
+        assert_eq!(run(src), expected, "{src}");
+    }
+}
+
+// --- Function symbols sharing a name ---
+
+#[test]
+fn applied_symbols_with_the_same_name_stay_distinct() {
+    let cases = [
+        ("let g = { sym f; f(t) }; g == f(t)", "false"),
+        ("f(t) == f(t)", "true"),
+        ("let g = { sym f; f(t) }; [f(u) => \"outer\", _ => \"other\"](g)", "\"other\""),
+        ("(f(u) => u)(f(t))", "t"),
+        ("free_of(f(t), f)", "false"),
+        ("free_of([1, t + f(1)], f)", "false"),
+        ("{ sym g; free_of(f(t), g) }", "true"),
+        // Heads are still reported and accepted by name.
+        ("head(f(t))", "\"f\""),
+        ("with_head(f(t), head(f(t))) == f(t)", "true"),
+        ("with_head([t], f) == f(t)", "true"),
+        ("with_head([t], \"f\") == f(t)", "true"),
+        ("{ sym sin; with_head([t], sin) == sin(t) }", "true"),
+    ];
+    for (src, expected) in cases {
+        assert_eq!(run(&format!("sym f, t; {src}")), expected, "{src}");
+    }
+}
+
+#[test]
+fn many_applied_symbols_do_not_collide() {
+    // More heads than fit in 16 bits.
+    let src = "fn fresh(i) => { sym f; f(i) }\n\
+               let a = fresh(0)\n\
+               map(1..70000, fresh)\n\
+               [a == fresh(0), head(fresh(1)), args(fresh(2))]";
+    assert_eq!(run(src), "[false, \"f\", [2]]");
+}

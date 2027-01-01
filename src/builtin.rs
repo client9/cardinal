@@ -729,8 +729,7 @@ fn expect_head_arg(arena: &mut DagArena, val: Value) -> Result<HeadId, EvalError
             Ok(resolve_or_intern_head_name(arena, &s))
         }
         Value::Sym(sym_id) => {
-            let name = arena.sym_meta(sym_id).name.clone();
-            Ok(resolve_or_intern_head_name(arena, &name))
+            Ok(arena.sym_head(sym_id))
         }
         _ => Err(EvalError::TypeError(
             "head argument must be a builtin head, string, or symbol",

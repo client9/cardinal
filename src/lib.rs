@@ -114,7 +114,7 @@ pub struct FnSlotId(pub u32);
 
 /// Expression head identifier (built-in algebraic/relational ops + user-interned heads).
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
-pub struct HeadId(pub u16);
+pub struct HeadId(pub u32);
 
 impl HeadId {
     pub const ADD: Self = Self(1);
@@ -157,7 +157,7 @@ impl HeadId {
     pub const MOD: Self = Self(38);
     pub const REM: Self = Self(39);
 
-    pub const FIRST_USER_HEAD: u16 = 64;
+    pub const FIRST_USER_HEAD: u32 = 64;
 
     #[inline]
     pub fn is_ac(self) -> bool {
@@ -507,6 +507,12 @@ pub(crate) enum LogicalVal<'a> {
     },
 }
 
+/// Bit representing `sym` in the 64-bit `sym_bloom` filters.
+#[inline]
+fn sym_bloom_bit(sym: SymId) -> u64 {
+    1u64 << (sym.0 & 63)
+}
+
 /// Compact span into `DagArena::args_pool`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub struct ArgSpan {
@@ -758,7 +764,13 @@ pub struct DagArena {
     str_intern: HashMap<StrKey, StrId>,
     keys: Vec<String>,
     key_intern: HashMap<String, KeyId>,
+    /// Heads interned by name alone, with no declared symbol behind them.
     user_heads: HashMap<String, HeadId>,
+    /// Heads of applied symbols (`f(x)`), one per `SymId`, and the reverse mapping.
+    sym_heads: HashMap<SymId, HeadId>,
+    head_syms: HashMap<HeadId, SymId>,
+    /// First symbol declared under each name.
+    first_sym_named: HashMap<String, SymId>,
     head_names: HashMap<HeadId, String>,
     pub(crate) rules: Vec<Arc<CompiledRule>>,
     fn_slots: Vec<(String, Option<Value>)>,
@@ -892,6 +904,9 @@ impl DagArena {
             keys: Vec::new(),
             key_intern: HashMap::new(),
             user_heads: HashMap::new(),
+            sym_heads: HashMap::new(),
+            head_syms: HashMap::new(),
+            first_sym_named: HashMap::new(),
             head_names,
             rules: Vec::new(),
             fn_slots: Vec::new(),
@@ -1115,10 +1130,11 @@ impl DagArena {
     /// Declares a fresh lexical symbolic atom (`sym x` or `sym x: Domain`).
     pub fn decl_sym(&mut self, name: impl Into<String>, domain: Domain) -> Value {
         let id = SymId(self.syms.len() as u32);
-        self.syms.push(SymMeta {
-            name: name.into(),
-            domain,
-        });
+        let name = name.into();
+        if !self.first_sym_named.contains_key(&name) {
+            self.first_sym_named.insert(name.clone(), id);
+        }
+        self.syms.push(SymMeta { name, domain });
         Value::Sym(id)
     }
 
@@ -1280,15 +1296,37 @@ impl DagArena {
         &self.keys[id.0 as usize]
     }
 
-    /// Interns or looks up a custom expression head (e.g., user symbolic function `f`).
+    /// Interns or looks up a custom expression head by name.
+    ///
+    /// Resolves to the first symbol declared as `name`, or to a name-only head if there is none.
+    /// Use `sym_head` when the symbol is known, since distinct symbols may share a name.
     pub fn intern_head(&mut self, name: &str) -> HeadId {
         if let Some(&id) = self.user_heads.get(name) {
             return id;
         }
-        let next = HeadId::FIRST_USER_HEAD + (self.user_heads.len() as u16);
-        let id = HeadId(next);
+        if let Some(&sym) = self.first_sym_named.get(name) {
+            return self.sym_head(sym);
+        }
+        let id = self.alloc_user_head(name.to_string());
         self.user_heads.insert(name.to_string(), id);
-        self.head_names.insert(id, name.to_string());
+        id
+    }
+
+    /// Head of `sym` applied as a symbolic function (`f(x)`), distinct for every `SymId`.
+    pub fn sym_head(&mut self, sym: SymId) -> HeadId {
+        if let Some(&id) = self.sym_heads.get(&sym) {
+            return id;
+        }
+        let id = self.alloc_user_head(self.sym_meta(sym).name.clone());
+        self.sym_heads.insert(sym, id);
+        self.head_syms.insert(id, sym);
+        id
+    }
+
+    fn alloc_user_head(&mut self, name: String) -> HeadId {
+        let count = self.user_heads.len() + self.sym_heads.len();
+        let id = HeadId(HeadId::FIRST_USER_HEAD + count as u32);
+        self.head_names.insert(id, name);
         id
     }
 
@@ -1532,7 +1570,7 @@ impl DagArena {
     #[inline]
     pub(crate) fn value_metadata(&self, v: Value) -> (u64, u16, u32) {
         match v {
-            Value::Sym(sid) => (1u64 << (sid.0 & 63), 0, 1),
+            Value::Sym(sid) => (sym_bloom_bit(sid), 0, 1),
             Value::Expr(cid) => {
                 let cnode = self.node(cid);
                 (cnode.sym_bloom, cnode.depth, cnode.size)
@@ -1614,8 +1652,11 @@ impl DagArena {
     }
 
     /// Fast bloom-accelerated, stack-safe, memoized symbol occurrence check (`free_of` / `contains`).
+    ///
+    /// A symbol occurs both as an atom (`f`) and as the head of an application (`f(x)`).
     pub fn contains_sym(&self, val: Value, target: SymId) -> bool {
-        let bit = 1u64 << (target.0 & 63);
+        let bit = sym_bloom_bit(target);
+        let target_head = self.sym_heads.get(&target).copied();
         match val {
             Value::Sym(s) => return s == target,
             Value::Expr(id) if (self.node(id).sym_bloom & bit) == 0 => return false,
@@ -1633,6 +1674,9 @@ impl DagArena {
                 Value::Sym(s) if s == target => return true,
                 Value::Expr(id) => {
                     if (self.node(id).sym_bloom & bit) != 0 && seen_exprs.insert(id) {
+                        if Some(self.node(id).head) == target_head {
+                            return true;
+                        }
                         worklist.extend_from_slice(self.args_of(id));
                         for &(_, kv) in self.kwargs_of(id) {
                             worklist.push(kv);
@@ -4169,7 +4213,7 @@ impl DagArena {
         } else {
             self.kwargs_pool.len() as u32
         };
-        let mut sym_bloom = 0u64;
+        let mut sym_bloom = self.head_syms.get(&head).map_or(0, |&s| sym_bloom_bit(s));
         let mut max_child_depth = 0u16;
         let mut size = 1u32;
         let mut has_list = false;

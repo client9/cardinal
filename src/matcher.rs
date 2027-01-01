@@ -28,11 +28,11 @@ pub(crate) enum MatchOp {
     CheckSymBloom(u64),
     /// Exact canonical `Value` match (`cur == lit`).
     CheckLit(Value),
-    /// Pinned outer value match (`arena.structural_eq(cur, pinned)`).
+    /// Pinned outer value match (`arena.logical_eq(cur, pinned)`).
     CheckPin(Value),
     /// First occurrence of a pattern slot: binds `cur` and immediately runs hoisted 1-slot & ready multi-slot guards.
     Bind(Slot),
-    /// Subsequent occurrence of a pattern slot: `arena.structural_eq(cur, slots[slot])`.
+    /// Subsequent occurrence of a pattern slot: `arena.logical_eq(cur, slots[slot])`.
     CheckEq(Slot),
     /// Requires `cur` to be `Expr` (with 0 kwargs) or `List` (if `head == LIST`) with exact `arity`.
     CheckHeadArity { head: HeadId, arity: u16 },
@@ -428,7 +428,35 @@ pub(crate) enum RootKey {
 pub(crate) struct CompiledParam {
     pub kw_name: Option<KeyId>,
     pub default: Option<CompiledRhs>,
-    pub var_slot: Option<Slot>,
+}
+
+/// Arguments of one tuple-rule call. Omitted parameters fall back to their defaults.
+#[derive(Copy, Clone)]
+struct TupleArgs<'a> {
+    params: &'a [CompiledParam],
+    positional: &'a [Value],
+    keyword: &'a [(KeyId, Value)],
+}
+
+impl TupleArgs<'_> {
+    /// The value the caller passed for parameter `idx`, if any.
+    fn given(&self, idx: usize) -> Option<Value> {
+        if let Some(&v) = self.positional.get(idx) {
+            return Some(v);
+        }
+        let key = self.params[idx].kw_name?;
+        self.keyword.iter().find(|(k, _)| *k == key).map(|&(_, v)| v)
+    }
+
+    /// Value of parameter `idx`. Patterns run left to right, so `slots` already holds everything the
+    /// earlier parameters bound (including names inside `[a, b]`) when a default is evaluated.
+    fn load(&self, arena: &mut DagArena, idx: usize, slots: &SlotValues) -> Result<Value, EvalError> {
+        if let Some(v) = self.given(idx) {
+            return Ok(v);
+        }
+        let default = self.params[idx].default.as_ref().expect("missing required argument");
+        default.eval(arena, slots)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -945,6 +973,10 @@ impl<'a> RuleCompiler<'a> {
             _ => unreachable!(),
         });
 
+        // A repeated variable must equal a single operand, so it can never absorb several of them.
+        let is_repeated =
+            |name: &String| args.iter().filter(|p| matches!(p, Pat::Var(n) if n == name)).count() > 1;
+
         let mut fresh_wildcard_positions = Vec::new();
         for p in vars_and_wilds {
             match p {
@@ -955,7 +987,7 @@ impl<'a> RuleCompiler<'a> {
                 Pat::Var(name) => {
                     let (slot, is_fresh) = self.mark_or_check_emitted(name);
                     if is_fresh {
-                        if !self.slot_forbids_multi_ac[slot as usize] {
+                        if !self.slot_forbids_multi_ac[slot as usize] && !is_repeated(name) {
                             fresh_wildcard_positions.push(compiled_items.len());
                         }
                         compiled_items.push(AcItemKind::FreshVar(slot));
@@ -1322,14 +1354,9 @@ impl CompiledRule {
                     for name in sub_collector.slot_names.keys() {
                         prefix_slots.insert(compiler.slot_names[name]);
                     }
-                    let var_slot = match &p.pat {
-                        Pat::Var(name) => Some(compiler.slot_names[name]),
-                        _ => None,
-                    };
                     compiled_params.push(CompiledParam {
                         kw_name: p.kw_name,
                         default: def,
-                        var_slot,
                     });
                 }
 
@@ -1377,26 +1404,12 @@ impl CompiledRule {
                 ..
             } if *min_pos <= 1 && *max_pos >= 1 => {
                 // Single-arg tuple with optional defaults (e.g. `(x, tol: 1e-12) => ...`)
-                if params.len() == 1 {
-                    let args = [target];
-                    self.run_vm(arena, &[target], Some(&args))
-                } else {
-                    let mut resolved = Vec::with_capacity(params.len());
-                    let mut def_slots = [None; MAX_SLOTS];
-                    resolved.push(target);
-                    if let Some(s0) = params[0].var_slot {
-                        def_slots[s0 as usize] = Some(target);
-                    }
-                    for p in &params[1..] {
-                        let def = p.default.as_ref().expect("min_pos <= 1");
-                        let v = def.eval(arena, &def_slots)?;
-                        if let Some(s) = p.var_slot {
-                            def_slots[s as usize] = Some(v);
-                        }
-                        resolved.push(v);
-                    }
-                    self.run_vm(arena, &[target], Some(&resolved))
-                }
+                let args = TupleArgs {
+                    params,
+                    positional: &[target],
+                    keyword: &[],
+                };
+                self.run_vm(arena, &[target], Some(args))
             }
             RuleSignature::Tuple { .. } => Ok((None, 0)),
         }
@@ -1427,11 +1440,6 @@ impl CompiledRule {
                 if k > *max_pos {
                     return Ok((None, 0));
                 }
-                // Fast zero-allocation path when all parameters are passed positionally with 0 kwargs!
-                if kw_args.is_empty() && k == params.len() {
-                    let dummy = if k > 0 { pos_args[0] } else { Value::Int(0) };
-                    return self.run_vm(arena, &[dummy], Some(pos_args));
-                }
                 if k + kw_args.len() < *min_pos {
                     return Ok((None, 0));
                 }
@@ -1447,36 +1455,17 @@ impl CompiledRule {
                     }
                 }
 
-                let mut resolved = Vec::with_capacity(params.len());
-                let mut def_slots = [None; MAX_SLOTS];
-                for (idx, &v) in pos_args.iter().enumerate() {
-                    if let Some(s) = params[idx].var_slot {
-                        def_slots[s as usize] = Some(v);
-                    }
-                    resolved.push(v);
+                // Defaults are evaluated lazily by `LoadTupleArg`, so only check here that none is missing.
+                let args = TupleArgs {
+                    params,
+                    positional: pos_args,
+                    keyword: kw_args,
+                };
+                if (k..params.len()).any(|i| args.given(i).is_none() && params[i].default.is_none()) {
+                    return Ok((None, 0));
                 }
-                for p in &params[k..] {
-                    let v = if let Some(kid) = p.kw_name {
-                        if let Some(&(_, val)) = kw_args.iter().find(|&&(k_in, _)| k_in == kid) {
-                            val
-                        } else if let Some(def) = &p.default {
-                            def.eval(arena, &def_slots)?
-                        } else {
-                            return Ok((None, 0));
-                        }
-                    } else if let Some(def) = &p.default {
-                        def.eval(arena, &def_slots)?
-                    } else {
-                        return Ok((None, 0));
-                    };
-                    if let Some(s) = p.var_slot {
-                        def_slots[s as usize] = Some(v);
-                    }
-                    resolved.push(v);
-                }
-
-                let dummy = resolved.first().copied().unwrap_or(Value::Int(0));
-                self.run_vm(arena, &[dummy], Some(&resolved))
+                let dummy = pos_args.first().copied().unwrap_or(Value::Int(0));
+                self.run_vm(arena, &[dummy], Some(args))
             }
         }
     }
@@ -1501,7 +1490,7 @@ impl CompiledRule {
         &self,
         arena: &mut DagArena,
         initial_cursors: &[Value],
-        tuple_args: Option<&[Value]>,
+        tuple_args: Option<TupleArgs<'_>>,
     ) -> Result<(Option<SlotValues>, u64), EvalError> {
         let mut state = MatchState::new();
         // Hoisted 0-slot guards execute once upfront before touching any AST node!
@@ -1593,7 +1582,7 @@ fn exec_program(
     prog: &MatchProgram,
     start_pc: usize,
     initial_cursors: &[Value],
-    tuple_args: Option<&[Value]>,
+    tuple_args: Option<TupleArgs<'_>>,
     state: &mut MatchState,
     backtracks: &mut u64,
     guards: &HoistedGuards,
@@ -1607,7 +1596,9 @@ fn exec_program(
         let cur = *cursors.last().expect("non-empty cursor stack");
         match prog.ops[pc] {
             MatchOp::LoadTupleArg { idx0 } => {
-                let targ = tuple_args.expect("tuple_args present for LoadTupleArg")[idx0 as usize];
+                let targ = tuple_args
+                    .expect("tuple_args present for LoadTupleArg")
+                    .load(arena, idx0 as usize, &state.slots)?;
                 *cursors.last_mut().unwrap() = targ;
             }
             MatchOp::CheckSymBloom(mask) => {
@@ -1621,7 +1612,7 @@ fn exec_program(
                 }
             }
             MatchOp::CheckPin(pinned) => {
-                if !arena.structural_eq(cur, pinned) {
+                if !arena.logical_eq(cur, pinned) {
                     return Ok(false);
                 }
             }
@@ -1632,7 +1623,7 @@ fn exec_program(
             }
             MatchOp::CheckEq(slot) => {
                 let expected = state.slots[slot as usize].expect("slot bound prior to CheckEq");
-                if !arena.structural_eq(cur, expected) {
+                if !arena.logical_eq(cur, expected) {
                     return Ok(false);
                 }
             }
@@ -1726,7 +1717,7 @@ fn exec_program(
                         }
                     } else {
                         let prev = state.slots[s as usize].expect("rest slot previously bound");
-                        if !arena.structural_eq(prev, slice_val) {
+                        if !arena.logical_eq(prev, slice_val) {
                             return Ok(false);
                         }
                     }
@@ -1859,18 +1850,11 @@ fn find_ground_in_ac(
     args: &[Value],
     used: &[bool],
     target: Value,
-    exact_lit: bool,
 ) -> Option<usize> {
     if args.is_empty() {
         return None;
     }
-    let matches_target = |cand: Value| -> bool {
-        if exact_lit {
-            cand == target
-        } else {
-            arena.structural_eq(cand, target)
-        }
-    };
+    let matches_target = |cand: Value| arena.logical_eq(cand, target);
 
     // In canonical `Add` and `Mul`, at most one numeric constant exists and is always at `args[0]`.
     if target.is_number() {
@@ -2016,7 +2000,7 @@ fn ac_step(
                 }
             } else {
                 let prev = state.slots[rest_slot as usize].expect("rest slot previously bound");
-                if !arena.structural_eq(prev, rem) {
+                if !arena.logical_eq(prev, rem) {
                     return Ok(false);
                 }
             }
@@ -2042,7 +2026,7 @@ fn ac_step(
 
     match &plan.items[item_idx] {
         AcItemKind::GroundLit(lit) => {
-            if let Some(k) = find_ground_in_ac(arena, plan.head, args, used, *lit, true) {
+            if let Some(k) = find_ground_in_ac(arena, plan.head, args, used, *lit) {
                 used[k] = true;
                 let ok = ac_step(
                     arena,
@@ -2063,7 +2047,7 @@ fn ac_step(
             Ok(false)
         }
         AcItemKind::GroundPin(pinned) => {
-            if let Some(k) = find_ground_in_ac(arena, plan.head, args, used, *pinned, false) {
+            if let Some(k) = find_ground_in_ac(arena, plan.head, args, used, *pinned) {
                 used[k] = true;
                 let ok = ac_step(
                     arena,
@@ -2085,7 +2069,7 @@ fn ac_step(
         }
         AcItemKind::BoundVar(slot) => {
             let expected = state.slots[*slot as usize].expect("bound prior to BoundVar");
-            if let Some(k) = find_ground_in_ac(arena, plan.head, args, used, expected, false) {
+            if let Some(k) = find_ground_in_ac(arena, plan.head, args, used, expected) {
                 used[k] = true;
                 let ok = ac_step(
                     arena,
@@ -2677,8 +2661,7 @@ pub(crate) fn call_callable_impl(
         }
         Value::Builtin(bid) => call_builtin_impl(arena, bid, pos_args, kw_args),
         Value::Sym(sym_id) => {
-            let hname = arena.sym_meta(sym_id).name.clone();
-            let hid = arena.intern_head(&hname);
+            let hid = arena.sym_head(sym_id);
             arena.app_with_kwargs(hid, pos_args.to_vec(), kw_args.to_vec())
         }
         _ => Err(EvalError::NotCallable),

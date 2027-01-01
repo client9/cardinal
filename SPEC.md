@@ -31,7 +31,7 @@ Evaluates `expr` eagerly (without `x` in scope on the RHS) and binds the resulti
 ```text
 sym x, y: Real, z: Positive, k: Integer
 ```
-Allocates a fresh symbolic atom (`SymId`) with display name `"x"` and `Domain` metadata (`Complex` by default, or `Real`, `Positive`, `Integer`), binding `Value::Sym(SymId)` to `x` in the current lexical scope. Separate `sym x` declarations in distinct scopes produce distinct `SymId`s.
+Allocates a fresh symbolic atom (`SymId`) with display name `"x"` and `Domain` metadata (`Complex` by default, or `Real`, `Positive`, `Integer`), binding `Value::Sym(SymId)` to `x` in the current lexical scope. Separate `sym x` declarations in distinct scopes produce distinct `SymId`s, and applying them (`f(x)`) produces distinct heads. Where a head is given by name (`with_head(e, "f")`), the first symbol declared with that name is used.
 
 ### 2.3 First-Class Rules (`=>`) & Lists of Rules (`[...]`)
 There is no separate `rules` keyword, `match` keyword, or `|x|` closure syntax. Instead, `=>` is a fundamental right-associative binding operator producing a first-class `Value::Rule(RuleId)`:
@@ -84,7 +84,7 @@ Inside the LHS of `=>` (`Pat`):
 * **Pinned Outer Variables (`^ident` / `Pat::Pin`):** Prefixing an identifier with `^` resolves `ident` from the enclosing lexical scope and matches only values equal (`==`) to that outer binding.
 * **Shadowing Diagnostic & `subst` Guard:**
   * If an unpinned pattern variable `x` on the LHS of `=>` shadows an in-scope `sym x`, the compiler emits a static warning (`PatternShadowsSymbol`) recommending `^x` (to match the outer symbol) or renaming the slot.
-  * `subst(expr, ^x => 2, ^y => 5)` (or `subst(expr, [^x => 2])`) validates that every rule LHS is a concrete/pinned target (`Pat::is_concrete_subst_target`: `Pin`, `Lit`, or compound patterns thereof with zero unpinned wildcards), rejecting unpinned bare wildcards (`x => 2`) with `EvalError::UnpinnedSubstTarget`. `subst` is a single terminating pass and is not subject to `RewriteBudget`.
+  * `subst(expr, ^x => 2, ^y => 5)` (or `subst(expr, [^x => 2])`) validates that every rule LHS is a concrete/pinned target (`Pat::is_concrete_subst_target`: `Pin`, `Lit`, or compound patterns thereof with zero unpinned wildcards), rejecting unpinned bare wildcards (`x => 2`) with `EvalError::UnpinnedSubstTarget`. `subst` is a single terminating pass and is not subject to `RewriteBudget`. It is simultaneous: rules match only nodes of the original `expr`, never a node rebuilt from substituted children.
 * **Rest / Multiset Wildcards (`..name` or `..` / `Pat::Rest`):** Inside `Add`, `Mul`, or `List` patterns, binds 0 or more remaining unmatched elements back into `Add` (identity `0`), `Mul` (identity `1`), or `List` (an $O(1)$ zero-copy `SliceBuf` view when matching 1D `List` prefixes/suffixes, or a sub-`StridedBuf` row slice on packed tensors). At most **one** `..rest` pattern is permitted per AC or `List` node (`PatternCompileError::MultipleRestInNode`); using `..rest` under non-AC/non-List heads is rejected statically (`PatternCompileError::RestOutsideAcOrList`).
 * **Auto-Hoisted `where` Guards:** Pattern trees remain free of inline `: Type` annotations. All type, domain, and relational constraints live in `where` (`is_number(x)`, `is_int_lit(n)` / `is_exact_int(n)`, `is_rational(x)`, `is_float(x)`, `is_sym(v)`, `is_positive(x)`, `is_real(x)`, `contains(e, v)`, `free_of(c, v)`). Top-level `&&` conjuncts are partitioned by the rule compiler into:
   1. **0-slot guards:** checked once before matching starts.

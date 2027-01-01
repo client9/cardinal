@@ -785,8 +785,11 @@ impl Evaluator {
                         let hid = arena.intern_head(other);
                         Ok(Pat::app_with_kwargs(hid, r_args, r_kwargs))
                     }
-                    ResolvedPatHead::UserSym { name, .. } => {
-                        let hid = arena.intern_head(name);
+                    ResolvedPatHead::UserSym { id, .. } => {
+                        let Some(LocalBinding::Val(Value::Sym(sym))) = self.env.locals.get(id) else {
+                            unreachable!("pattern head resolved to a `sym` declaration");
+                        };
+                        let hid = arena.sym_head(*sym);
                         Ok(Pat::app_with_kwargs(hid, r_args, r_kwargs))
                     }
                 }
