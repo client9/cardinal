@@ -2378,7 +2378,7 @@ subst(expr, [^x => v1, ^y => v2])
 
 **Simultaneous bottom-up substitution of pinned symbols or concrete subexpressions.**
 
-Validates that every rule LHS is a concrete/pinned target (`^x`, literals, or compound patterns with zero unpinned wildcards), raising `UnpinnedSubstTarget` on bare `x => v` so forgotten `^` pins never wipe out `expr`.
+Validates that every rule LHS is a concrete/pinned target (`^x`, literals, or compound patterns with zero unpinned wildcards), raising `UnpinnedSubstTarget` on bare `x => v` so forgotten `^` pins never wipe out `expr`. Runs as a single pass with no size or depth budget, and skips `piecewise` branches whose guard becomes `false`.
 
 **Examples:**
 

@@ -765,6 +765,64 @@ pub struct DagArena {
     call_depth: usize,
 }
 
+/// Lazy bottom-up traversal of a `piecewise` node: each guard is processed before its branch value, and
+/// values behind a `false` guard (or after a `true` one) are never visited, so they cannot raise errors.
+pub(crate) struct PiecewiseWalk {
+    /// Flattened `[guard_1, value_1, guard_2, value_2, ...]` of the original node.
+    args: Vec<Value>,
+    next: usize,
+    kept: Vec<(Value, Value)>,
+}
+
+pub(crate) enum PiecewiseStep {
+    /// This child must be processed (and added to the memo) before advancing again.
+    Need(Value),
+    /// The processed live branches, ready for `DagArena::piecewise`.
+    Done(Vec<(Value, Value)>),
+}
+
+impl PiecewiseWalk {
+    pub(crate) fn new(args: &[Value]) -> Self {
+        Self {
+            args: args.to_vec(),
+            next: 0,
+            kept: Vec::with_capacity(args.len() / 2),
+        }
+    }
+
+    pub(crate) fn advance(&mut self, memo: &HashMap<Value, Value>) -> PiecewiseStep {
+        while let Some(&[guard, value]) = self.args.get(self.next..self.next + 2) {
+            let Some(&new_guard) = memo.get(&guard) else {
+                return PiecewiseStep::Need(guard);
+            };
+            if new_guard != Value::Bool(false) {
+                let Some(&new_value) = memo.get(&value) else {
+                    return PiecewiseStep::Need(value);
+                };
+                self.kept.push((new_guard, new_value));
+                if new_guard == Value::Bool(true) {
+                    break;
+                }
+            }
+            self.next += 2;
+        }
+        let mut kept = std::mem::take(&mut self.kept);
+        if kept.is_empty() {
+            // Let `DagArena::piecewise` report that every guard was false.
+            kept.push((Value::Bool(false), Value::Int(0)));
+        }
+        PiecewiseStep::Done(kept)
+    }
+
+    /// True if `kept` is exactly the original node's branches.
+    pub(crate) fn is_unchanged(&self, arena: &DagArena, kept: &[(Value, Value)]) -> bool {
+        kept.len() * 2 == self.args.len()
+            && kept.iter().zip(self.args.chunks(2)).all(|(&(g, v), orig)| {
+                arena.logical_eq(g, orig[0]) && arena.logical_eq(v, orig[1])
+            })
+    }
+}
+
 impl Default for DagArena {
     fn default() -> Self {
         Self::new()
@@ -2541,6 +2599,7 @@ impl DagArena {
 
         enum ChopFrame {
             Visit(Value),
+            Piecewise(Value, PiecewiseWalk),
             PostExpr(Value, ExprId),
             PostList(Value, Vec<Value>),
         }
@@ -2573,6 +2632,10 @@ impl DagArena {
                                 self.numeric_cmp(abs_v, tol) == Some(Ordering::Less)
                             };
                             memo.insert(cur, if below { Value::Int(0) } else { cur });
+                        }
+                        Value::Expr(id) if self.node(id).head == HeadId::PIECEWISE => {
+                            let walk = PiecewiseWalk::new(self.args_of(id));
+                            stack.push(ChopFrame::Piecewise(cur, walk));
                         }
                         Value::Expr(id) => {
                             stack.push(ChopFrame::PostExpr(cur, id));
@@ -2662,6 +2725,16 @@ impl DagArena {
                         }
                     }
                 }
+                ChopFrame::Piecewise(cur, mut walk) => match walk.advance(&memo) {
+                    PiecewiseStep::Need(child) => {
+                        stack.push(ChopFrame::Piecewise(cur, walk));
+                        stack.push(ChopFrame::Visit(child));
+                    }
+                    PiecewiseStep::Done(kept) => {
+                        let out = self.piecewise(kept)?;
+                        memo.insert(cur, out);
+                    }
+                },
                 ChopFrame::PostExpr(cur, id) => {
                     if memo.contains_key(&cur) {
                         continue;
@@ -3398,11 +3471,19 @@ impl DagArena {
         self.intern_raw(HeadId::PIECEWISE, flat).map(Value::Expr)
     }
 
+    /// True if an index argument is a symbol-free expression such as `floor(pi)`, which numeric
+    /// evaluation may reduce to an exact integer. Other indices are left untouched.
+    fn is_constant_index_expr(&self, v: Value) -> bool {
+        matches!(v, Value::Expr(id) if self.node(id).head != HeadId::RANGE)
+            && self.value_bloom(v) == 0
+    }
+
     /// Coerces exact numbers, constants (`pi`), and exact math expressions (`sqrt(2)`, `sin(1)`)
     /// across DAGs, lists, and packed tensors to `Float(f64)` (`SPEC.md` §4.4).
     pub fn eval_f64(&mut self, root: Value) -> Result<Value, EvalError> {
         enum F64Frame {
             Visit(Value),
+            Piecewise(Value, PiecewiseWalk),
             PostExpr(Value, ExprId),
             PostList(Value, Vec<Value>),
         }
@@ -3435,13 +3516,19 @@ impl DagArena {
                                 && self.node(id).kwargs.len == 0
                             {
                                 memo.insert(cur, Value::float(std::f64::consts::PI));
+                            } else if self.node(id).head == HeadId::PIECEWISE {
+                                let walk = PiecewiseWalk::new(self.args_of(id));
+                                stack.push(F64Frame::Piecewise(cur, walk));
                             } else {
                                 stack.push(F64Frame::PostExpr(cur, id));
                                 for &(_, kv) in self.kwargs_of(id).iter().rev() {
                                     stack.push(F64Frame::Visit(kv));
                                 }
-                                for &a in self.args_of(id).iter().rev() {
-                                    stack.push(F64Frame::Visit(a));
+                                let is_index = self.node(id).head == HeadId::INDEX;
+                                for (i, &a) in self.args_of(id).iter().enumerate().rev() {
+                                    if !is_index || i == 0 || self.is_constant_index_expr(a) {
+                                        stack.push(F64Frame::Visit(a));
+                                    }
                                 }
                             }
                         }
@@ -3477,6 +3564,16 @@ impl DagArena {
                         }
                     }
                 }
+                F64Frame::Piecewise(cur, mut walk) => match walk.advance(&memo) {
+                    PiecewiseStep::Need(child) => {
+                        stack.push(F64Frame::Piecewise(cur, walk));
+                        stack.push(F64Frame::Visit(child));
+                    }
+                    PiecewiseStep::Done(kept) => {
+                        let out = self.piecewise(kept)?;
+                        memo.insert(cur, out);
+                    }
+                },
                 F64Frame::PostExpr(cur, id) => {
                     if memo.contains_key(&cur) {
                         continue;
@@ -3485,8 +3582,16 @@ impl DagArena {
                     let orig_args = self.args_of(id).to_vec();
                     let orig_kwargs = self.kwargs_of(id).to_vec();
                     let mut new_args = Vec::with_capacity(orig_args.len());
-                    for a in orig_args {
-                        new_args.push(memo[&a]);
+                    for (i, a) in orig_args.into_iter().enumerate() {
+                        new_args.push(if head == HeadId::INDEX && i > 0 {
+                            // Indices stay exact: `x[1]` must not become `x[1.0]`.
+                            match memo.get(&a) {
+                                Some(&idx) if idx.is_exact_integer() => idx,
+                                _ => a,
+                            }
+                        } else {
+                            memo[&a]
+                        });
                     }
                     let mut new_kwargs = Vec::with_capacity(orig_kwargs.len());
                     for (k, v) in orig_kwargs {
@@ -3520,6 +3625,7 @@ impl DagArena {
 
         enum BfFrame {
             Visit(Value),
+            Piecewise(Value, PiecewiseWalk),
             PostExpr(Value, ExprId),
             PostList(Value, Vec<Value>),
         }
@@ -3569,13 +3675,19 @@ impl DagArena {
                             {
                                 let bf = BigFloatVal::pi(work_bits);
                                 memo.insert(cur, self.intern_bigfloat(bf));
+                            } else if self.node(id).head == HeadId::PIECEWISE {
+                                let walk = PiecewiseWalk::new(self.args_of(id));
+                                stack.push(BfFrame::Piecewise(cur, walk));
                             } else {
                                 stack.push(BfFrame::PostExpr(cur, id));
                                 for &(_, kv) in self.kwargs_of(id).iter().rev() {
                                     stack.push(BfFrame::Visit(kv));
                                 }
-                                for &a in self.args_of(id).iter().rev() {
-                                    stack.push(BfFrame::Visit(a));
+                                let is_index = self.node(id).head == HeadId::INDEX;
+                                for (i, &a) in self.args_of(id).iter().enumerate().rev() {
+                                    if !is_index || i == 0 || self.is_constant_index_expr(a) {
+                                        stack.push(BfFrame::Visit(a));
+                                    }
                                 }
                             }
                         }
@@ -3596,6 +3708,16 @@ impl DagArena {
                         }
                     }
                 }
+                BfFrame::Piecewise(cur, mut walk) => match walk.advance(&memo) {
+                    PiecewiseStep::Need(child) => {
+                        stack.push(BfFrame::Piecewise(cur, walk));
+                        stack.push(BfFrame::Visit(child));
+                    }
+                    PiecewiseStep::Done(kept) => {
+                        let out = self.piecewise(kept)?;
+                        memo.insert(cur, out);
+                    }
+                },
                 BfFrame::PostExpr(cur, id) => {
                     if memo.contains_key(&cur) {
                         continue;
@@ -3604,8 +3726,16 @@ impl DagArena {
                     let orig_args = self.args_of(id).to_vec();
                     let orig_kwargs = self.kwargs_of(id).to_vec();
                     let mut new_args = Vec::with_capacity(orig_args.len());
-                    for a in orig_args {
-                        new_args.push(memo[&a]);
+                    for (i, a) in orig_args.into_iter().enumerate() {
+                        new_args.push(if head == HeadId::INDEX && i > 0 {
+                            // Indices stay exact: `x[1]` must not become `x[1.0]`.
+                            match memo.get(&a) {
+                                Some(&idx) if idx.is_exact_integer() => idx,
+                                _ => a,
+                            }
+                        } else {
+                            memo[&a]
+                        });
                     }
                     let mut new_kwargs = Vec::with_capacity(orig_kwargs.len());
                     for (k, v) in orig_kwargs {

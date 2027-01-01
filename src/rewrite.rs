@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::matcher::CompiledRuleSet;
-use crate::{DagArena, EvalError, RuleId, Value};
+use crate::{DagArena, EvalError, HeadId, PiecewiseStep, PiecewiseWalk, RuleId, Value};
 
 // ============================================================================
 // 1. Strategies, Budgets, Trace Configuration & Diagnostics Types
@@ -482,6 +482,7 @@ impl<'a> RewriteSession<'a> {
 
         enum BuFrame {
             Visit(Value, u16),
+            Piecewise(Value, PiecewiseWalk, u16),
             PostExpr(Value, crate::ExprId, u16),
             PostList(Value, Vec<Value>, u16),
         }
@@ -497,6 +498,10 @@ impl<'a> RewriteSession<'a> {
                         continue;
                     }
                     match curr {
+                        Value::Expr(id) if arena.node(id).head == HeadId::PIECEWISE => {
+                            let walk = PiecewiseWalk::new(arena.args_of(id));
+                            worklist.push(BuFrame::Piecewise(curr, walk, depth));
+                        }
                         Value::Expr(id) => {
                             worklist.push(BuFrame::PostExpr(curr, id, depth));
                             let kwargs = arena.kwargs_of(id).to_vec();
@@ -534,6 +539,30 @@ impl<'a> RewriteSession<'a> {
                         }
                     }
                 }
+                BuFrame::Piecewise(curr, mut walk, depth) => match walk.advance(&memo) {
+                    PiecewiseStep::Need(child) => {
+                        worklist.push(BuFrame::Piecewise(curr, walk, depth));
+                        worklist.push(BuFrame::Visit(child, depth.saturating_add(1)));
+                    }
+                    PiecewiseStep::Done(kept) => {
+                        let rebuilt = if walk.is_unchanged(arena, &kept) {
+                            curr
+                        } else {
+                            let v = arena.piecewise(kept)?;
+                            self.check_value_bounds(arena, v)?;
+                            v
+                        };
+                        let final_val = if let Some((rewritten, rid)) =
+                            self.apply_once_at(arena, rebuilt, depth)?
+                        {
+                            last_rule = Some(rid);
+                            rewritten
+                        } else {
+                            rebuilt
+                        };
+                        memo.insert(curr, final_val);
+                    }
+                },
                 BuFrame::PostExpr(curr, id, depth) => {
                     if memo.contains_key(&curr) {
                         continue;
@@ -631,6 +660,8 @@ impl<'a> RewriteSession<'a> {
 
         enum Frame {
             Pre(Value, u16),
+            /// `(original, value after the top-level rewrite, walk, depth)`
+            Piecewise(Value, Value, PiecewiseWalk, u16),
             PostExpr(Value, Value, crate::ExprId),
             PostList(Value, Value, Vec<Value>),
         }
@@ -654,6 +685,10 @@ impl<'a> RewriteSession<'a> {
                         };
 
                     match after_top {
+                        Value::Expr(id) if arena.node(id).head == HeadId::PIECEWISE => {
+                            let walk = PiecewiseWalk::new(arena.args_of(id));
+                            stack.push(Frame::Piecewise(orig, after_top, walk, depth));
+                        }
                         Value::Expr(id) => {
                             stack.push(Frame::PostExpr(orig, after_top, id));
                             let kwargs = arena.kwargs_of(id).to_vec();
@@ -683,6 +718,22 @@ impl<'a> RewriteSession<'a> {
                         }
                     }
                 }
+                Frame::Piecewise(orig, top_val, mut walk, depth) => match walk.advance(&memo) {
+                    PiecewiseStep::Need(child) => {
+                        stack.push(Frame::Piecewise(orig, top_val, walk, depth));
+                        stack.push(Frame::Pre(child, depth.saturating_add(1)));
+                    }
+                    PiecewiseStep::Done(kept) => {
+                        let rebuilt = if walk.is_unchanged(arena, &kept) {
+                            top_val
+                        } else {
+                            let v = arena.piecewise(kept)?;
+                            self.check_value_bounds(arena, v)?;
+                            v
+                        };
+                        memo.insert(orig, rebuilt);
+                    }
+                },
                 Frame::PostExpr(orig, top_val, id) => {
                     if memo.contains_key(&orig) {
                         continue;
@@ -1031,7 +1082,13 @@ pub fn subst(arena: &mut DagArena, expr: Value, rules: Value) -> Result<Value, R
         }
     }
 
-    let mut session = RewriteSession::new(&rs, RewriteBudget::default(), None, false);
+    // Substitution is a single pass that always terminates, so unlike `rewrite*` it needs no budget.
+    let unlimited = RewriteBudget {
+        max_steps: usize::MAX,
+        max_nodes: u32::MAX,
+        max_depth: u16::MAX,
+    };
+    let mut session = RewriteSession::new(&rs, unlimited, None, false);
     let (out, _) = session.run_bottom_up_pass(arena, expr)?;
     Ok(out)
 }

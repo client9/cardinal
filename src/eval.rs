@@ -1223,8 +1223,12 @@ fn collect_rule_slots_mask(expr: &ResolvedExpr, target_rule_id: ResolvedRuleId) 
         }),
         ResolvedExprKind::Rule(r) => {
             let mut m = 0u32;
+            if let ResolvedRuleLhs::Unary(pat) = &r.lhs {
+                m |= collect_pinned_slots_mask(pat, target_rule_id);
+            }
             if let ResolvedRuleLhs::Tuple(params) = &r.lhs {
                 for p in params {
+                    m |= collect_pinned_slots_mask(&p.pat, target_rule_id);
                     if let Some(def) = &p.default {
                         m |= collect_rule_slots_mask(def, target_rule_id);
                     }
@@ -1235,6 +1239,41 @@ fn collect_rule_slots_mask(expr: &ResolvedExpr, target_rule_id: ResolvedRuleId) 
             }
             m | collect_rule_slots_mask(&r.body, target_rule_id)
         }
+    }
+}
+
+/// Slots of `target_rule_id` that `pat` reads through `^pin`s.
+fn collect_pinned_slots_mask(pat: &ResolvedPat, target_rule_id: ResolvedRuleId) -> u32 {
+    let union = |pats: &[ResolvedPat]| {
+        pats.iter()
+            .fold(0u32, |acc, p| acc | collect_pinned_slots_mask(p, target_rule_id))
+    };
+    match &pat.kind {
+        ResolvedPatKind::Pin {
+            target: VarRef::PatSlot { rule_id, slot, .. },
+            ..
+        } if *rule_id == target_rule_id => 1u32 << (*slot as u32),
+        ResolvedPatKind::Add(items) | ResolvedPatKind::Mul(items) | ResolvedPatKind::List(items) => {
+            union(items)
+        }
+        ResolvedPatKind::Pow(base, exp) => {
+            collect_pinned_slots_mask(base, target_rule_id)
+                | collect_pinned_slots_mask(exp, target_rule_id)
+        }
+        ResolvedPatKind::App { args, kwargs, .. } => kwargs.iter().fold(union(args), |acc, (_, p)| {
+            acc | collect_pinned_slots_mask(p, target_rule_id)
+        }),
+        ResolvedPatKind::Pin { .. }
+        | ResolvedPatKind::Any
+        | ResolvedPatKind::Var { .. }
+        | ResolvedPatKind::Int(_)
+        | ResolvedPatKind::BigInt(_)
+        | ResolvedPatKind::Rational(_)
+        | ResolvedPatKind::Float(_)
+        | ResolvedPatKind::BigFloat(_)
+        | ResolvedPatKind::Bool(_)
+        | ResolvedPatKind::Str(_)
+        | ResolvedPatKind::Rest(_) => 0,
     }
 }
 

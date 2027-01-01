@@ -288,3 +288,94 @@ fn printed_index_and_range_expressions_parse_back_to_the_same_value() {
         );
     }
 }
+
+// --- `piecewise` branches behind false guards ---
+
+#[test]
+fn dead_piecewise_branches_are_not_evaluated_by_traversals() {
+    let inv = "sym x, y; let f = piecewise([Ne(x, 0) => 1/x, true => 0]); ";
+    let cases = [
+        ("subst(f, ^x => 0)", "0"),
+        ("subst(f, ^x => 4)", "1/4"),
+        ("subst([f, f + 1], ^x => 0)", "[0, 1]"),
+        ("rewrite_bottom_up(f, ^x => 0)", "0"),
+        ("rewrite_top_down(f, ^x => 0)", "0"),
+        ("rewrite(f, ^x => 0)", "0"),
+        // A live symbolic guard keeps its branch:
+        ("subst(f, ^x => y)", "piecewise([Ne(0, y) => y^(-1), true => 0])"),
+        ("subst(f, ^y => 0) == f", "true"),
+        // Branches after one that becomes `true` are dead as well:
+        (
+            "subst(piecewise([Eq(x, 0) => 1, Gt(y, 0) => 1/x, true => 2]), ^x => 0)",
+            "1",
+        ),
+        ("chop(piecewise([Ne(1e-15*x, 0) => 1/(1e-15*x), true => 7]))", "7"),
+        ("eval_f64(piecewise([Lt(pi, 3) => ln(-1), true => 2]))", "2.0"),
+    ];
+    for (src, expected) in cases {
+        assert_eq!(run(&format!("{inv}{src}")), expected, "{src}");
+    }
+    assert!(matches!(
+        run_err("sym x; subst(piecewise([Ne(x, 0) => 1/x]), ^x => 0)"),
+        RuntimeError::Eval(EvalError::MatchError { .. })
+    ));
+    // A live branch still reports its error.
+    assert_eq!(
+        run_err("sym x, y; subst(piecewise([Ne(y, 0) => 1/x, true => 0]), ^x => 0)"),
+        RuntimeError::Eval(EvalError::DivisionByZero)
+    );
+}
+
+// --- Numeric evaluation of indexed symbols ---
+
+#[test]
+fn numeric_evaluation_keeps_indices_exact() {
+    let cases = [
+        ("eval_f64(x[1])", "x[1]"),
+        ("eval_f64(2*x[1] + 1/2)", "0.5 + 2.0*x[1]"),
+        ("eval_f64(x[n + 1, 2])", "x[1 + n, 2]"),
+        ("eval_f64(x[1..n])", "x[1..n]"),
+        ("eval_f64(x[y[1]])", "x[y[1]]"),
+        ("eval_f64(x[floor(pi)])", "x[3]"),
+        ("eval_bf(x[1], 64)", "x[1]"),
+        ("eval_bf(x[1] + pi, 64) - x[1] == eval_bf(pi, 64)", "true"),
+        // The same integer is still converted outside the index:
+        ("eval_f64(1 + x[1])", "1.0 + x[1]"),
+    ];
+    for (src, expected) in cases {
+        assert_eq!(run(&format!("sym x, y, n; {src}")), expected, "{src}");
+    }
+}
+
+// --- Guards with nested rules that pin an outer parameter ---
+
+#[test]
+fn guards_wait_for_parameters_pinned_by_nested_rules() {
+    let cases = [
+        ("((xs, a) => 1 where subst(xs, ^a => 0) == 0)(2, 2)", "1"),
+        ("((xs, a) => 1 where subst(xs, [^a => 0]) == [0, 3])([2, 3], 2)", "1"),
+        (
+            "((xs, a) => 1 where map(xs, [[^a, k] => k, _ => 0]) == [5])([[2, 5]], 2)",
+            "1",
+        ),
+        ("((e, a) => 1 where subst(e, sin(^a) => 0) == 0)(sin(x), x)", "1"),
+    ];
+    for (src, expected) in cases {
+        assert_eq!(run(&format!("sym x; {src}")), expected, "{src}");
+    }
+}
+
+// --- `subst` on large inputs ---
+
+#[test]
+fn subst_has_no_size_or_depth_limit() {
+    assert_eq!(run("sym x; len(subst(1..200000, ^x => 1))"), "200000");
+    assert_eq!(
+        run("sym x; let e = nest(t => sin(t), x, 2000); subst(e, ^x => 0)"),
+        "0"
+    );
+    assert_eq!(
+        run("sym x; let xs = map(1..20000, k => x + k); subst(xs, ^x => 0) == (1..20000)"),
+        "true"
+    );
+}
