@@ -1081,6 +1081,23 @@ impl DagArena {
         self.alloc_list_entry(ListEntry::lazy(ListBuffer::Generic(sb), conservative_bloom))
     }
 
+    /// Packed form of a slice of a mixed or ragged list whose remaining elements form a matrix or a
+    /// ruleset, so that it behaves like the same list written out. Stops at the first misfit.
+    fn try_pack_slice(&self, items: &[Value]) -> Option<ListBuffer> {
+        match items.first()? {
+            Value::List(_) => self.try_pack_rectangular_lists(items),
+            Value::Rule(_) => {
+                let ids = items.iter().map(|v| match *v {
+                    Value::Rule(rid) => Some(rid),
+                    _ => None,
+                });
+                let ids = ids.collect::<Option<Vec<RuleId>>>()?;
+                Some(ListBuffer::RuleSet(SliceBuf::new(ids), OnceLock::new()))
+            }
+            _ => None,
+        }
+    }
+
     /// 1-based top-level element access supporting both 1D lists and N-D tensors (`M[i]`).
     pub fn list_get_1based(&mut self, id: ListId, index: i64) -> Result<Value, EvalError> {
         let len = self.lists[id.0 as usize].buffer.len();
@@ -1146,6 +1163,9 @@ impl DagArena {
             ListBuffer::RuleSet(sb, _) => Ok(self.alloc_ruleset_slice(sb.slice(s0, sub_len))),
             ListBuffer::Generic(sb) => {
                 let sliced = sb.slice(s0, sub_len);
+                if let Some(packed) = self.try_pack_slice(sliced.as_slice()) {
+                    return Ok(self.alloc_list_entry(ListEntry::lazy(packed, parent_bloom)));
+                }
                 if parent_eager_atoms {
                     let sz = 1u32.saturating_add(u32::try_from(sub_len).unwrap_or(u32::MAX));
                     Ok(self.alloc_list_entry(ListEntry::eager(
@@ -2390,8 +2410,8 @@ impl DagArena {
         }
     }
 
-    /// Demotes axis 0 of a packed `Tensor*` to a ragged `ListBuffer::Generic`, wrapping every
-    /// untouched row as a zero-copy `SliceBuf` (or sub-`StridedBuf`) view without copying its data.
+    /// Demotes axis 0 of a packed `Tensor*` to a list of rows, wrapping every untouched row as a
+    /// zero-copy `SliceBuf` (or sub-`StridedBuf`) view. Repacks if the rows are still rectangular.
     fn demote_tensor_and_set_part(
         &mut self,
         lid: ListId,
@@ -2414,7 +2434,7 @@ impl DagArena {
                 rows.push(self.list_elem_0based(lid, r0));
             }
         }
-        Ok(self.alloc_generic_unpacked(SliceBuf::new(rows)))
+        Ok(self.make_list(rows))
     }
 
     /// Functional in-place transform `update_part(val, path, f)` (`SPEC.md` §4.2, Architecture §6.3).

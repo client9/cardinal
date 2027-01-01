@@ -728,7 +728,7 @@ impl Evaluator {
                 for it in items {
                     out.push(self.lower_pat(arena, it)?);
                 }
-                Ok(Pat::add(out))
+                canonical_add_pat(arena, out)
             }
             ResolvedPatKind::Mul(items) => {
                 let mut out = Vec::with_capacity(items.len());
@@ -1048,8 +1048,99 @@ impl Evaluator {
 // 4. Concrete Condition Validation & Slot-Mask Analysis Helpers
 // ============================================================================
 
-/// Builds a `Mul` pattern in the form `DagArena::mul_many` stores products: numeric factors folded into
-/// one coefficient, a unit coefficient dropped, and a coefficient distributed over a lone sum.
+/// Builds an `Add` pattern in the form `DagArena::add_many` stores sums: like terms merged, so that
+/// `u + u` is `2*u`.
+fn canonical_add_pat(arena: &mut DagArena, items: Vec<Pat>) -> Result<Pat, RuntimeError> {
+    let original = Pat::add(items);
+    let Pat::App { args, .. } = &original else {
+        return Ok(original);
+    };
+    let split = |term: &Pat| match term {
+        Pat::App {
+            head: HeadId::MUL,
+            args,
+            kwargs,
+        } if kwargs.is_empty() => match args.as_slice() {
+            [Pat::Lit(c), base] if c.is_number() => (*c, base.clone()),
+            [Pat::Lit(c), rest @ ..] if c.is_number() => (*c, Pat::mul(rest.to_vec())),
+            _ => (Value::Int(1), term.clone()),
+        },
+        _ => (Value::Int(1), term.clone()),
+    };
+    let mut terms = merge_like_pats(arena, args, split, |arena, coeff, base| {
+        canonical_mul_pat(arena, vec![Pat::Lit(coeff), base])
+    })?;
+    Ok(if terms.len() == 1 && args.len() > 1 {
+        terms.remove(0)
+    } else {
+        Pat::add(terms)
+    })
+}
+
+/// Merges equal patterns within a sum or product. `split` gives an item's `(weight, base)` (coefficient
+/// or exponent) and `rebuild` turns the total weight of several equal bases back into a pattern.
+///
+/// Items stay as written where merging would change what the rule means: wildcards `_` match
+/// independently, a total of `0` would no longer bind its variables, and a total of `1` on a bare
+/// variable (`sqrt(u)*sqrt(u)`) would match everything.
+fn merge_like_pats(
+    arena: &mut DagArena,
+    items: &[Pat],
+    split: impl Fn(&Pat) -> (Value, Pat),
+    mut rebuild: impl FnMut(&mut DagArena, Value, Pat) -> Result<Pat, RuntimeError>,
+) -> Result<Vec<Pat>, RuntimeError> {
+    struct Group {
+        weight: Value,
+        base: Pat,
+        members: Vec<Pat>,
+    }
+
+    let mut groups: Vec<Group> = Vec::with_capacity(items.len());
+    for item in items {
+        let (weight, base) = split(item);
+        let mergeable = !has_independent_wildcard(&base) && !matches!(base, Pat::Lit(_));
+        let same = groups.iter_mut().find(|g| mergeable && g.base == base);
+        if let Some(group) = same {
+            group.weight = arena.add(group.weight, weight)?;
+            group.members.push(item.clone());
+        } else {
+            groups.push(Group {
+                weight,
+                base,
+                members: vec![item.clone()],
+            });
+        }
+    }
+
+    let mut out = Vec::with_capacity(groups.len());
+    for mut group in groups {
+        let keep = group.members.len() == 1
+            || group.weight.is_exact_zero()
+            || (group.weight.is_exact_one() && matches!(group.base, Pat::Var(_)));
+        if keep {
+            out.append(&mut group.members);
+        } else {
+            out.push(rebuild(arena, group.weight, group.base)?);
+        }
+    }
+    Ok(out)
+}
+
+/// True if two copies of `pat` may match different values: it contains `_`, `..` or `..rest`.
+fn has_independent_wildcard(pat: &Pat) -> bool {
+    match pat {
+        Pat::Any | Pat::Rest(_) => true,
+        Pat::Var(_) | Pat::Pin(_) | Pat::Lit(_) => false,
+        Pat::App { args, kwargs, .. } => {
+            args.iter().any(has_independent_wildcard)
+                || kwargs.iter().any(|(_, p)| has_independent_wildcard(p))
+        }
+        Pat::List(items) => items.iter().any(has_independent_wildcard),
+    }
+}
+
+/// Builds a `Mul` pattern in the form `DagArena::mul_many` stores products: repeated factors merged into
+/// powers (`u*u` is `u^2`), numeric factors folded into one coefficient, a unit coefficient dropped, and a coefficient distributed over a lone sum.
 fn canonical_mul_pat(arena: &mut DagArena, items: Vec<Pat>) -> Result<Pat, RuntimeError> {
     let original = Pat::mul(items);
     let Pat::App { args, .. } = &original else {
@@ -1070,8 +1161,30 @@ fn canonical_mul_pat(arena: &mut DagArena, items: Vec<Pat>) -> Result<Pat, Runti
         }
     }
 
+    let split = |factor: &Pat| match factor {
+        Pat::App {
+            head: HeadId::POW,
+            args,
+            ..
+        } => match args.as_slice() {
+            [base, Pat::Lit(e)] if e.is_number() => (*e, base.clone()),
+            _ => (Value::Int(1), factor.clone()),
+        },
+        _ => (Value::Int(1), factor.clone()),
+    };
+    let unmerged_len = factors.len();
+    let mut factors = merge_like_pats(arena, &factors, split, |arena, exp, base| {
+        canonical_pow_pat(arena, base, Pat::Lit(exp))
+    })?;
+
     let Some(c) = coeff else {
-        return Ok(original);
+        return Ok(if factors.len() == unmerged_len {
+            original
+        } else if factors.len() == 1 {
+            factors.remove(0)
+        } else {
+            Pat::mul(factors)
+        });
     };
     if factors.is_empty() {
         return Ok(Pat::Lit(c));
@@ -1098,7 +1211,7 @@ fn canonical_mul_pat(arena: &mut DagArena, items: Vec<Pat>) -> Result<Pat, Runti
             for term in terms {
                 distributed.push(canonical_mul_pat(arena, vec![Pat::Lit(c), term.clone()])?);
             }
-            return Ok(Pat::add(distributed));
+            return canonical_add_pat(arena, distributed);
         }
     }
     factors.insert(0, Pat::Lit(c));

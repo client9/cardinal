@@ -163,6 +163,12 @@ impl HeadId {
     pub fn is_ac(self) -> bool {
         matches!(self, Self::ADD | Self::MUL)
     }
+
+    /// Binary heads whose two arguments are stored in canonical order, whichever way they were written.
+    #[inline]
+    pub fn is_symmetric(self) -> bool {
+        matches!(self, Self::EQ | Self::NE | Self::AGM)
+    }
 }
 
 /// Mathematical domain attached to a declared `sym`.

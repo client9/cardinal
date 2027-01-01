@@ -63,6 +63,8 @@ pub(crate) enum MatchOp {
     },
     /// Invokes greedy-first AC multiset matching on `cur` (`Add` or `Mul`).
     AcMatch { head: HeadId, plan_idx: u16 },
+    /// Matches the two arguments of a symmetric head (`Eq`, `Ne`, `agm`) in stored order, then swapped.
+    SymmetricMatch { head: HeadId, pair_idx: u16 },
     /// Pattern and all hoisted guards succeeded; runs any remaining custom guards and accepts.
     Accept,
 }
@@ -103,6 +105,8 @@ pub(crate) struct AcPlan {
 pub(crate) struct MatchProgram {
     pub ops: Vec<MatchOp>,
     pub ac_plans: Vec<AcPlan>,
+    /// Argument subprograms of each `SymmetricMatch`.
+    pub symmetric_pairs: Vec<[MatchProgram; 2]>,
 }
 
 /// A top-level `&&` conjunct together with its position in the source `where` clause.
@@ -642,6 +646,7 @@ impl<'a> RuleCompiler<'a> {
         let mut prog = MatchProgram {
             ops: Vec::new(),
             ac_plans: Vec::new(),
+            symmetric_pairs: Vec::new(),
         };
         let bloom = Self::required_bloom(pat, arena);
         if bloom != 0 && matches!(pat, Pat::App { .. } | Pat::List(_)) {
@@ -660,6 +665,7 @@ impl<'a> RuleCompiler<'a> {
         let mut prog = MatchProgram {
             ops: Vec::new(),
             ac_plans: Vec::new(),
+            symmetric_pairs: Vec::new(),
         };
         for (i, param) in params.iter().enumerate() {
             prog.ops.push(MatchOp::LoadTupleArg { idx0: i as u16 });
@@ -681,6 +687,7 @@ impl<'a> RuleCompiler<'a> {
         let mut prog = MatchProgram {
             ops: Vec::new(),
             ac_plans: Vec::new(),
+            symmetric_pairs: Vec::new(),
         };
         self.emit_pat(pat, arena, &mut prog)?;
         prog.ops.push(MatchOp::Accept);
@@ -733,6 +740,22 @@ impl<'a> RuleCompiler<'a> {
                             rule_name: self.rule_name.to_string(),
                         });
                     }
+                }
+
+                if let ([first, second], true, true) =
+                    (args.as_slice(), head.is_symmetric(), kwargs.is_empty())
+                {
+                    let pair = [
+                        self.compile_subprogram(first, arena)?,
+                        self.compile_subprogram(second, arena)?,
+                    ];
+                    let pair_idx = prog.symmetric_pairs.len() as u16;
+                    prog.symmetric_pairs.push(pair);
+                    prog.ops.push(MatchOp::SymmetricMatch {
+                        head: *head,
+                        pair_idx,
+                    });
+                    return Ok(());
                 }
 
                 let arity = args.len() as u16;
@@ -1751,6 +1774,61 @@ fn exec_program(
                         )
                     },
                 );
+            }
+            MatchOp::SymmetricMatch { head, pair_idx } => {
+                let args = match cur {
+                    Value::Expr(id) if arena.node(id).head == head && arena.node(id).kwargs.len == 0 => {
+                        arena.args_of(id)
+                    }
+                    _ => return Ok(false),
+                };
+                let &[x, y] = args else {
+                    return Ok(false);
+                };
+                let [first, second] = &prog.symmetric_pairs[pair_idx as usize];
+                for (attempt, (for_first, for_second)) in [(x, y), (y, x)].into_iter().enumerate() {
+                    if attempt > 0 {
+                        *backtracks += 1;
+                    }
+                    let saved_state = state.clone();
+                    // Each argument's program continues into the next, then into the rest of `prog`, so
+                    // a later mismatch backtracks to the swapped order.
+                    let matched = exec_program(
+                        arena,
+                        first,
+                        0,
+                        &[for_first],
+                        None,
+                        state,
+                        backtracks,
+                        guards,
+                        slot_names,
+                        &mut |arena, state, backtracks| {
+                            exec_program(
+                                arena,
+                                second,
+                                0,
+                                &[for_second],
+                                None,
+                                state,
+                                backtracks,
+                                guards,
+                                slot_names,
+                                &mut |arena, state, backtracks| {
+                                    exec_program(
+                                        arena, prog, pc + 1, &cursors, tuple_args, state, backtracks,
+                                        guards, slot_names, on_accept,
+                                    )
+                                },
+                            )
+                        },
+                    )?;
+                    if matched {
+                        return Ok(true);
+                    }
+                    *state = saved_state;
+                }
+                return Ok(false);
             }
             MatchOp::Accept => {
                 return on_accept(arena, state, backtracks);

@@ -774,3 +774,84 @@ fn flatten_depth_does_not_depend_on_matrix_packing() {
         assert_eq!(run(&format!("sym x; {src}")), expected, "{src}");
     }
 }
+
+// --- Patterns on heads that sort their two arguments ---
+
+#[test]
+fn symmetric_heads_match_in_either_order() {
+    let cases = [
+        ("rewrite(Eq(x, 0), Eq(u, 0) => 1)", "1"),
+        ("rewrite(Eq(x, 0), Eq(0, u) => 1)", "1"),
+        ("(Eq(u, 0) => u)(Eq(x, 0))", "x"),
+        ("(Ne(u, 0) => u)(Ne(0, x))", "x"),
+        ("(agm(u, 2) => u)(agm(2, x))", "x"),
+        ("(agm(u, 1) => u)(agm(1, 2))", "2"),
+        // Stored order is preferred when both fit.
+        ("(Eq(a, b) => [a, b])(Eq(y, x))", "[x, y]"),
+        ("(Eq(a, f(u)) => [a, u])(Eq(f(x), f(y)))", "[f(x), y]"),
+        // Guards and the rest of the pattern can force the swapped order.
+        ("(Eq(a, b) => [a, b] where is_sym(a))(Eq(x, 0))", "[x, 0]"),
+        ("([Eq(a, b), a] => b)([Eq(x, y), y])", "x"),
+        ("((Eq(a, b), a) => b)(Eq(x, y), y)", "x"),
+        ("([Eq(a, b), Eq(b, c), c] => a)([Eq(x, y), Eq(x, z), z])", "y"),
+        ("(f(Eq(u, 0)) + v => [u, v])(f(Eq(x, 0)) + y)", "[x, y]"),
+        ("subst(f(Eq(x, 0)), Eq(^x, 0) => y)", "f(y)"),
+        ("[(Eq(u, u) => 1), (_ => 2)](Eq(x, y))", "2"),
+        ("[(Eq(u, 1) => 1), (_ => 2)](Eq(x, 0))", "2"),
+        // Ordered relations still match in written order only.
+        ("[(Lt(u, 0) => 1), (_ => 2)](Lt(0, x))", "2"),
+    ];
+    for (src, expected) in cases {
+        assert_eq!(run(&format!("sym f, x, y, z; {src}")), expected, "{src}");
+    }
+}
+
+// --- Patterns that repeat a term or factor ---
+
+#[test]
+fn repeated_terms_and_factors_match_their_merged_form() {
+    let cases = [
+        ("rewrite(x*x, u*u => \"sq\")", "\"sq\""),
+        ("rewrite(x + x, u + u => \"dbl\")", "\"dbl\""),
+        ("(u*u*v => [u, v])(x^2*y)", "[x, y]"),
+        ("(u + u + v => [u, v])(2*x + y)", "[x, y]"),
+        ("(u^2*u => u)(x^3)", "x"),
+        ("(2*u + 3*u => u)(5*x)", "x"),
+        ("(u - 3*u => u)(-2*x)", "x"),
+        ("(sin(u)*sin(u) + cos(u)*cos(u) => u)(sin(x)^2 + cos(x)^2)", "x"),
+        ("(3*u*u => u)(3*x^2)", "x"),
+        ("(f(u)/f(u)^3 => u)(f(x)^(-2))", "x"),
+        // Independent wildcards must not be merged.
+        ("(f(_)*f(_) => \"hit\")(f(x)*f(y))", "\"hit\""),
+        ("(_ + _ => \"hit\")(x + y)", "\"hit\""),
+        // Merging must not turn these into patterns that match everything.
+        ("[(sqrt(u)*sqrt(u) => 1), (_ => 2)](y)", "2"),
+        ("[(u - u => 1), (_ => 2)](y)", "2"),
+    ];
+    for (src, expected) in cases {
+        assert_eq!(run(&format!("sym f, x, y; {src}")), expected, "{src}");
+    }
+}
+
+// --- Slices that form a matrix or a ruleset ---
+
+#[test]
+fn slices_of_mixed_lists_act_like_the_same_list_written_out() {
+    let cases = [
+        ("transpose(take([[1, 2], [3, 4], [5]], 2))", "[[1, 3], [2, 4]]"),
+        ("transpose(([[5], [1, 2], [3, 4]])[2..end])", "[[1, 3], [2, 4]]"),
+        ("transpose(set_part([[1, 2]], [1], [1, 2, 3]))", "[[1], [2], [3]]"),
+        ("transpose(chunk([[1, 2], [3, 4], [5], [6]], 2)[1])", "[[1, 3], [2, 4]]"),
+        ("transpose(reverse([[1, 2], [3, x], [5]])[2..3])", "[[3, 1], [x, 2]]"),
+        ("([..r, _] => transpose(r))([[1, 2], [3, 4], 5])", "[[1, 3], [2, 4]]"),
+        ("let fs = [7, 1 => \"a\", 2 => \"b\"]; rest(fs)(2)", "\"b\""),
+        ("let fs = [7, 1 => \"a\", 2 => \"b\"]; rewrite_once(1, fs[2..2])", "\"a\""),
+        ("free_of(take([[1, 2], [3, 4], [x]], 2), x)", "true"),
+        // Still ragged or mixed: unchanged.
+        ("take([[1, 2], [3], 4], 2)", "[[1, 2], [3]]"),
+        ("set_part([[1, 2], [3, 4]], [1], 0)", "[0, [3, 4]]"),
+    ];
+    for (src, expected) in cases {
+        assert_eq!(run(&format!("sym x; {src}")), expected, "{src}");
+    }
+}

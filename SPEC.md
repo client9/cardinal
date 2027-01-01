@@ -80,7 +80,7 @@ A `Rule` or `List<Rule>` (`f`) supports two distinct invocation modes:
 ### 2.6 Pattern Scope, Wildcards (`_`), Pinning (`^`), Rest (`..`), and Shadowing Safety
 Inside the LHS of `=>` (`Pat`):
 * **Anonymous Wildcard (`_` / `Pat::Any`):** Matches any single `Value` without allocating or binding a pattern slot.
-* **Named Wildcard Slots (`Pat::Var`):** Any bare identifier `p` introduces a local pattern slot (`Slot`, up to `MAX_SLOTS = 32` per rule) scoped to that `=>` arm. Repeating `p` in the same LHS enforces structural/logical equality (`CheckEq`).
+* **Named Wildcard Slots (`Pat::Var`):** Any bare identifier `p` introduces a local pattern slot (`Slot`, up to `MAX_SLOTS = 32` per rule) scoped to that `=>` arm. Repeating `p` in the same LHS enforces structural/logical equality (`CheckEq`). Repeated terms and factors are merged as in expressions, so `u + u` matches as `2*u` and `u*u` as `u^2`. The arguments of `Eq`, `Ne` and `agm` patterns match in either order (stored order first).
 * **Pinned Outer Variables (`^ident` / `Pat::Pin`):** Prefixing an identifier with `^` resolves `ident` from the enclosing lexical scope and matches only values equal (`==`) to that outer binding.
 * **Shadowing Diagnostic & `subst` Guard:**
   * If an unpinned pattern variable `x` on the LHS of `=>` shadows an in-scope `sym x`, the compiler emits a static warning (`PatternShadowsSymbol`) recommending `^x` (to match the outer symbol) or renaming the slot.
