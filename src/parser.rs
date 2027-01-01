@@ -65,6 +65,9 @@ struct Parser {
     bracket_depth: usize,
     /// Current recursion depth of nested expressions (bounded by `MAX_NESTING_DEPTH`).
     nesting_depth: usize,
+    /// Positions of `piecewise(` calls already found not to use the `[guard => value]` syntax, so that
+    /// rewinding does not probe nested calls again (which would double the work at every level).
+    plain_piecewise_calls: HashSet<usize>,
 }
 
 impl Parser {
@@ -74,6 +77,7 @@ impl Parser {
             pos: 0,
             bracket_depth: 0,
             nesting_depth: 0,
+            plain_piecewise_calls: HashSet::new(),
         }
     }
 
@@ -871,6 +875,9 @@ impl Parser {
     fn try_parse_piecewise_call(&mut self, callee: &Expr) -> Result<Option<Expr>, CompileError> {
         let saved_pos = self.pos;
         let saved_depth = self.bracket_depth;
+        if self.plain_piecewise_calls.contains(&saved_pos) {
+            return Ok(None);
+        }
 
         self.advance(); // '('
         self.advance(); // '['
@@ -893,12 +900,14 @@ impl Parser {
             Err(_) => {
                 self.pos = saved_pos;
                 self.bracket_depth = saved_depth;
+                self.plain_piecewise_calls.insert(saved_pos);
                 return Ok(None);
             }
         };
         if self.eat(&TokenKind::FatArrow).is_none() {
             self.pos = saved_pos;
             self.bracket_depth = saved_depth;
+            self.plain_piecewise_calls.insert(saved_pos);
             return Ok(None);
         }
 

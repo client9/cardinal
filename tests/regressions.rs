@@ -563,3 +563,102 @@ fn many_applied_symbols_do_not_collide() {
                [a == fresh(0), head(fresh(1)), args(fresh(2))]";
     assert_eq!(run(src), "[false, \"f\", [2]]");
 }
+
+// --- Work that used to double with every level of nesting or sharing ---
+
+/// Fails instead of hanging if `f` is exponential again.
+fn within_seconds(secs: u64, f: impl FnOnce() + Send + 'static) {
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        f();
+        let _ = done.send(());
+    });
+    finished
+        .recv_timeout(std::time::Duration::from_secs(secs))
+        .expect("finished without panicking, in time");
+}
+
+#[test]
+fn nested_plain_piecewise_calls_parse_quickly() {
+    within_seconds(20, || {
+        let nest = |open: &str, core: &str, close: &str| {
+            format!("{}{core}{}", open.repeat(60), close.repeat(60))
+        };
+        assert_eq!(run(&nest("piecewise([[true, ", "7", "]])")), "7");
+        assert_eq!(run(&nest("piecewise([[true, piecewise([true => ", "7", "])]])")), "7");
+        // A syntax error at the innermost level makes every level rewind.
+        assert!(matches!(
+            run_err(&nest("piecewise([[true, ", "7 +", "]])")),
+            RuntimeError::Compile(_)
+        ));
+    });
+}
+
+#[test]
+fn comparing_shared_expressions_with_lists_is_fast() {
+    within_seconds(20, || {
+        let pair = |x: &str, y: &str| {
+            format!(
+                "sym f; let a = nest(e => f(e, e), take({x}, 2), 200); \
+                 let b = nest(e => f(e, e), take({y}, 2), 200); "
+            )
+        };
+        let same = pair("[1, 2, 3]", "[1, 2, 9]");
+        let different = pair("[1, 2, 3]", "[1, 5, 9]");
+        assert_eq!(run(&format!("{same} a == b")), "true");
+        assert_eq!(run(&format!("{different} a == b")), "false");
+        // Sorting the terms of a sum uses the total order.
+        assert_eq!(run(&format!("{same} a - b")), "0");
+        // The same through nested lists.
+        assert_eq!(
+            run("let g = (s) => nest(e => [e, e, 0.5], take(s, 2), 200)\n\
+                 [g([1, 2, 3]) == g([1, 2, 9]), g([1, 2, 3]) == g([1, 5, 9])]"),
+            "[true, false]"
+        );
+    });
+}
+
+#[test]
+fn printing_a_huge_shared_expression_fails_cleanly() {
+    within_seconds(20, || {
+        let huge = "sym f, x; let big = nest(e => f(e, e), x, 200);";
+        assert_eq!(
+            run_err(&format!("{huge} to_str(big)")),
+            RuntimeError::Eval(EvalError::SizeLimitExceeded { max: MAX_LIST_LEN })
+        );
+        let mut arena = DagArena::new();
+        let big = eval_module(&mut arena, &format!("{huge} big")).unwrap().last_value.unwrap();
+        assert!(arena.try_format_value(big).is_err());
+        let short = arena.format_value(big);
+        assert!(short.starts_with("f(f(f(") && short.ends_with("..."), "{short}");
+        assert!(short.len() < 2_000);
+        // Error messages that quote the value stay short, too.
+        assert!(run_err(&format!("{huge} (0 => 1)(big)")).to_string().len() < 2_000);
+    });
+}
+
+#[test]
+fn printing_a_deep_expression_uses_linear_memory() {
+    within_seconds(20, || {
+        let text = run("sym f, x; nest(e => f(e), x, 50000)");
+        assert_eq!(text, format!("{}x{}", "f(".repeat(50_000), ")".repeat(50_000)));
+    });
+}
+
+#[test]
+fn printing_places_separators_and_parentheses() {
+    let cases = [
+        ("[]", "[]"),
+        ("[[], [1, [2, x]], [[1, 2], [3, 4]], x]", "[[], [1, [2, x]], [[1, 2], [3, 4]], x]"),
+        ("[[x, 1], [2, y]]", "[[x, 1], [2, y]]"),
+        ("f(k: 1)", "f(k: 1)"),
+        ("f(x, [1, y], k: x + 1)", "f(x, [1, y], k: 1 + x)"),
+        ("f()", "f()"),
+        ("x*(x + y)^2", "x*(x + y)^2"),
+        ("(x + y)[1, 2]", "(x + y)[1, 2]"),
+        ("x^(-1)", "x^(-1)"),
+    ];
+    for (src, expected) in cases {
+        assert_eq!(run(&format!("sym f, x, y; {src}")), expected, "{src}");
+    }
+}

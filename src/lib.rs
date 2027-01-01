@@ -513,6 +513,18 @@ fn sym_bloom_bit(sym: SymId) -> u64 {
     1u64 << (sym.0 & 63)
 }
 
+/// Length to which `DagArena::format_value` abbreviates values that are too large to print.
+const ABBREVIATED_LEN: usize = 1_000;
+
+/// Pending output of the pretty-printer.
+#[derive(Copy, Clone)]
+enum FormatPiece<'a> {
+    Text(&'a str),
+    Val(Value),
+    /// The elements of a list from this 0-based position on, and its closing bracket.
+    ListFrom(LogicalVal<'a>, usize),
+}
+
 /// Compact span into `DagArena::args_pool`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub struct ArgSpan {
@@ -1890,6 +1902,29 @@ impl DagArena {
         bignum::total_cmp_num(na, nb)
     }
 
+    /// Records a pair about to be compared, returning `false` if it was already compared (and found equal).
+    /// Without this, subexpressions shared within a DAG are compared once per path leading to them.
+    ///
+    /// Only pairs containing lists are recorded: all others are equal only if identical.
+    fn is_new_pair(
+        &self,
+        seen: &mut HashSet<(Value, Value)>,
+        a: LogicalVal<'_>,
+        b: LogicalVal<'_>,
+    ) -> bool {
+        let has_list = |v: Value| match v {
+            Value::Expr(id) => self.node(id).has_list,
+            Value::List(_) => true,
+            _ => false,
+        };
+        match (a, b) {
+            (LogicalVal::Val(va), LogicalVal::Val(vb)) if va != vb && has_list(va) && has_list(vb) => {
+                seen.insert((va, vb))
+            }
+            _ => true,
+        }
+    }
+
     /// Exact logical equality across all `Value`s (`SPEC.md` §5.2 & §6, Architecture §6.2):
     /// - Preserves strict `Int(0)` vs `Float(0.0)` separation.
     /// - Compares `List`s and `Tensor*`s by logical structure, independent of `SliceBuf`/`StridedBuf` layout.
@@ -1921,7 +1956,11 @@ impl DagArena {
         }
 
         let mut stack = vec![(LogicalVal::Val(a), LogicalVal::Val(b))];
+        let mut seen = HashSet::new();
         while let Some((la, lb)) = stack.pop() {
+            if !self.is_new_pair(&mut seen, la, lb) {
+                continue;
+            }
             match (la, lb) {
                 (LogicalVal::Val(va), LogicalVal::Val(vb)) if va == vb => continue,
                 (LogicalVal::Val(Value::Expr(ea)), LogicalVal::Val(Value::Expr(eb))) => {
@@ -2059,7 +2098,11 @@ impl DagArena {
         }
 
         let mut stack = vec![(root_a, root_b)];
+        let mut seen = HashSet::new();
         while let Some((la, lb)) = stack.pop() {
+            if !self.is_new_pair(&mut seen, la, lb) {
+                continue;
+            }
             match cmp_shallow(la, lb) {
                 Ok(Ordering::Equal) => continue,
                 Ok(ord) => return ord,
@@ -4266,82 +4309,93 @@ impl DagArena {
         Ok(id)
     }
 
-    // --- Stack-Safe, DAG-Memoized Algebraic Pretty-Printer ---
+    // --- Stack-Safe, Size-Limited Algebraic Pretty-Printer ---
 
+    /// Formats `root`, abbreviating output over `MAX_LIST_LEN` bytes to a short prefix ending in `...`.
+    ///
+    /// Shared subexpressions print once per occurrence, so a small DAG can have an astronomically long
+    /// text form. Use `try_format_value` to detect that instead.
     pub fn format_value(&self, root: Value) -> String {
-        if !matches!(root, Value::Expr(_) | Value::List(_)) {
-            return self.format_atom(root);
+        self.try_format_value(root).unwrap_or_else(|_| {
+            let mut out = String::new();
+            self.write_value(&mut out, root, ABBREVIATED_LEN);
+            let mut cut = ABBREVIATED_LEN.min(out.len());
+            while !out.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            out.truncate(cut);
+            out.push_str("...");
+            out
+        })
+    }
+
+    /// Formats `root`, or fails with `SizeLimitExceeded` if the text would exceed `MAX_LIST_LEN` bytes.
+    pub fn try_format_value(&self, root: Value) -> Result<String, EvalError> {
+        let too_long = EvalError::SizeLimitExceeded { max: MAX_LIST_LEN };
+        // Every node of the expanded tree prints at least one byte, so most oversized values fail here.
+        if self.value_size(root) as usize > MAX_LIST_LEN {
+            return Err(too_long);
         }
+        let mut out = String::new();
+        if self.write_value(&mut out, root, MAX_LIST_LEN) {
+            Ok(out)
+        } else {
+            Err(too_long)
+        }
+    }
 
-        let mut expr_memo: HashMap<ExprId, String> = HashMap::new();
-        let mut list_memo: HashMap<ListId, String> = HashMap::new();
-        let mut stack: Vec<(Value, bool)> = vec![(root, false)];
-
-        while let Some((val, expanded)) = stack.pop() {
-            match val {
-                Value::Expr(id) => {
-                    if expr_memo.contains_key(&id) {
-                        continue;
+    /// Appends the text of `root` to `out`. Stops early and returns `false` once `out` exceeds `max_len`.
+    fn write_value(&self, out: &mut String, root: Value, max_len: usize) -> bool {
+        let mut stack = vec![FormatPiece::Val(root)];
+        while let Some(piece) = stack.pop() {
+            match piece {
+                FormatPiece::Text(text) => out.push_str(text),
+                FormatPiece::Val(Value::Expr(id)) => {
+                    let start = stack.len();
+                    self.push_expr_pieces(id, &mut stack);
+                    stack[start..].reverse();
+                }
+                FormatPiece::Val(list @ Value::List(_)) => {
+                    stack.push(FormatPiece::ListFrom(LogicalVal::Val(list), 0));
+                }
+                FormatPiece::Val(atom) => out.push_str(&self.format_atom(atom)),
+                FormatPiece::ListFrom(list, start) => {
+                    if start == 0 {
+                        out.push('[');
                     }
-                    if !expanded {
-                        stack.push((val, true));
-                        for &(_, kv) in self.kwargs_of(id).iter().rev() {
-                            if matches!(kv, Value::Expr(_) | Value::List(_)) {
-                                stack.push((kv, false));
+                    let len = self.logical_list_len(list);
+                    let mut next = start;
+                    // Atoms are written in place; a compound element suspends this list until it is done.
+                    let mut nested = None;
+                    while next < len && nested.is_none() && out.len() <= max_len {
+                        if next > 0 {
+                            out.push_str(", ");
+                        }
+                        let child = self.logical_list_child(list, next);
+                        next += 1;
+                        match child {
+                            LogicalVal::Val(v @ (Value::Expr(_) | Value::List(_))) => {
+                                nested = Some(FormatPiece::Val(v));
+                            }
+                            LogicalVal::Val(atom) => out.push_str(&self.format_atom(atom)),
+                            row @ LogicalVal::TensorSubView { .. } => {
+                                nested = Some(FormatPiece::ListFrom(row, 0));
                             }
                         }
-                        for &arg in self.args_of(id).iter().rev() {
-                            if matches!(arg, Value::Expr(_) | Value::List(_)) {
-                                stack.push((arg, false));
-                            }
-                        }
+                    }
+                    if let Some(nested) = nested {
+                        stack.push(FormatPiece::ListFrom(list, next));
+                        stack.push(nested);
                     } else {
-                        let rendered = self.format_expr_from_memo(id, &expr_memo, &list_memo);
-                        expr_memo.insert(id, rendered);
+                        out.push(']');
                     }
                 }
-                Value::List(lid) => {
-                    if list_memo.contains_key(&lid) {
-                        continue;
-                    }
-                    let buf = &self.lists[lid.0 as usize].buffer;
-                    if !expanded {
-                        stack.push((val, true));
-                        match buf {
-                            ListBuffer::Generic(sb) => {
-                                for &elem in sb.as_slice().iter().rev() {
-                                    if matches!(elem, Value::Expr(_) | Value::List(_)) {
-                                        stack.push((elem, false));
-                                    }
-                                }
-                            }
-                            ListBuffer::TensorGeneric(tb) => {
-                                let mut leaves = Vec::new();
-                                tb.for_each_logical(|&elem| {
-                                    if matches!(elem, Value::Expr(_) | Value::List(_)) {
-                                        leaves.push(elem);
-                                    }
-                                });
-                                for elem in leaves.into_iter().rev() {
-                                    stack.push((elem, false));
-                                }
-                            }
-                            _ => {}
-                        }
-                    } else {
-                        let formatted = self.format_logical_list(
-                            LogicalVal::Val(val),
-                            &expr_memo,
-                            &list_memo,
-                        );
-                        list_memo.insert(lid, formatted);
-                    }
-                }
-                _ => {}
+            }
+            if out.len() > max_len {
+                return false;
             }
         }
-
-        self.lookup_formatted(root, &expr_memo, &list_memo)
+        true
     }
 
     fn format_atom(&self, v: Value) -> String {
@@ -4367,42 +4421,6 @@ impl DagArena {
         }
     }
 
-    fn format_logical_list(
-        &self,
-        lv: LogicalVal<'_>,
-        expr_memo: &HashMap<ExprId, String>,
-        list_memo: &HashMap<ListId, String>,
-    ) -> String {
-        let len = self.logical_list_len(lv);
-        let mut items = Vec::with_capacity(len);
-        for idx0 in 0..len {
-            let child = self.logical_list_child(lv, idx0);
-            match child {
-                LogicalVal::Val(v) => {
-                    items.push(self.lookup_formatted(v, expr_memo, list_memo));
-                }
-                sub @ LogicalVal::TensorSubView { .. } => {
-                    items.push(self.format_logical_list(sub, expr_memo, list_memo));
-                }
-            }
-        }
-        format!("[{}]", items.join(", "))
-    }
-
-    #[inline]
-    fn lookup_formatted(
-        &self,
-        v: Value,
-        expr_memo: &HashMap<ExprId, String>,
-        list_memo: &HashMap<ListId, String>,
-    ) -> String {
-        match v {
-            Value::Expr(id) => expr_memo[&id].clone(),
-            Value::List(lid) => list_memo[&lid].clone(),
-            _ => self.format_atom(v),
-        }
-    }
-
     /// True if `v` prints with one of the infix `operators`, so a tighter-binding context must
     /// parenthesize it. Nodes carrying kwargs print as `Head(...)` calls and never need parentheses.
     fn prints_infix(&self, v: Value, operators: &[HeadId]) -> bool {
@@ -4425,75 +4443,45 @@ impl DagArena {
         }
     }
 
-    fn format_expr_from_memo(
-        &self,
-        id: ExprId,
-        expr_memo: &HashMap<ExprId, String>,
-        list_memo: &HashMap<ListId, String>,
-    ) -> String {
-        let node = self.node(id);
+    /// Pushes the pieces of `id`'s text, in reading order.
+    fn push_expr_pieces<'a>(&'a self, id: ExprId, out: &mut Vec<FormatPiece<'a>>) {
+        use FormatPiece::{Text, Val};
+
         let args = self.args_of(id);
         let kwargs = self.kwargs_of(id);
-        match node.head {
-            HeadId::ADD if kwargs.is_empty() => {
-                let parts: Vec<String> = args
-                    .iter()
-                    .map(|&a| {
-                        let s = self.lookup_formatted(a, expr_memo, list_memo);
-                        if self.prints_infix(a, &[HeadId::RANGE]) {
-                            format!("({s})")
-                        } else {
-                            s
-                        }
-                    })
-                    .collect();
-                parts.join(" + ")
+        let push_parens_if = |out: &mut Vec<FormatPiece<'a>>, parens: bool, v: Value| {
+            if parens {
+                out.extend([Text("("), Val(v), Text(")")]);
+            } else {
+                out.push(Val(v));
             }
+        };
+        let push_joined = |out: &mut Vec<FormatPiece<'a>>, vals: &[Value], sep: &'static str, parens: &[HeadId]| {
+            for (i, &v) in vals.iter().enumerate() {
+                if i > 0 {
+                    out.push(Text(sep));
+                }
+                push_parens_if(out, self.prints_infix(v, parens), v);
+            }
+        };
+
+        match self.node(id).head {
+            HeadId::ADD if kwargs.is_empty() => push_joined(out, args, " + ", &[HeadId::RANGE]),
             HeadId::MUL if kwargs.is_empty() => {
-                let parts: Vec<String> = args
-                    .iter()
-                    .map(|&a| {
-                        let s = self.lookup_formatted(a, expr_memo, list_memo);
-                        if self.prints_infix(a, &[HeadId::ADD, HeadId::RANGE]) {
-                            format!("({s})")
-                        } else {
-                            s
-                        }
-                    })
-                    .collect();
-                parts.join("*")
+                push_joined(out, args, "*", &[HeadId::ADD, HeadId::RANGE]);
             }
             HeadId::POW if kwargs.is_empty() => {
-                let b = args[0];
-                let e = args[1];
-                let b_raw = self.lookup_formatted(b, expr_memo, list_memo);
-                let e_raw = self.lookup_formatted(e, expr_memo, list_memo);
-                let b_str = if self.needs_pow_parens(b) {
-                    format!("({b_raw})")
-                } else {
-                    b_raw
-                };
-                let e_str = if self.needs_pow_parens(e) {
-                    format!("({e_raw})")
-                } else {
-                    e_raw
-                };
-                format!("{b_str}^{e_str}")
+                push_parens_if(out, self.needs_pow_parens(args[0]), args[0]);
+                out.push(Text("^"));
+                push_parens_if(out, self.needs_pow_parens(args[1]), args[1]);
             }
             HeadId::INDEX if kwargs.is_empty() => {
-                let idx_strs: Vec<String> = args[1..]
-                    .iter()
-                    .map(|&a| self.lookup_formatted(a, expr_memo, list_memo))
-                    .collect();
                 // `[...]` binds tighter than every infix operator: `(x + y)[1]`, not `x + y[1]`.
                 let infix = [HeadId::ADD, HeadId::MUL, HeadId::POW, HeadId::RANGE];
-                let target = self.lookup_formatted(args[0], expr_memo, list_memo);
-                let idx = idx_strs.join(", ");
-                if self.prints_infix(args[0], &infix) {
-                    format!("({target})[{idx}]")
-                } else {
-                    format!("{target}[{idx}]")
-                }
+                push_parens_if(out, self.prints_infix(args[0], &infix), args[0]);
+                out.push(Text("["));
+                push_joined(out, &args[1..], ", ", &[]);
+                out.push(Text("]"));
             }
             HeadId::RANGE if kwargs.is_empty() && args.len() == 2 => {
                 let needs_range_parens = |v: Value| -> bool {
@@ -4512,45 +4500,32 @@ impl DagArena {
                             )
                     )
                 };
-                let l_raw = self.lookup_formatted(args[0], expr_memo, list_memo);
-                let r_raw = self.lookup_formatted(args[1], expr_memo, list_memo);
-                let l_s = if needs_range_parens(args[0]) {
-                    format!("({l_raw})")
-                } else {
-                    l_raw
-                };
-                let r_s = if needs_range_parens(args[1]) {
-                    format!("({r_raw})")
-                } else {
-                    r_raw
-                };
-                format!("{l_s}..{r_s}")
+                push_parens_if(out, needs_range_parens(args[0]), args[0]);
+                out.push(Text(".."));
+                push_parens_if(out, needs_range_parens(args[1]), args[1]);
             }
-            HeadId::END if kwargs.is_empty() && args.is_empty() => "end".to_string(),
-            HeadId::PI if kwargs.is_empty() && args.is_empty() => "pi".to_string(),
+            HeadId::END if kwargs.is_empty() && args.is_empty() => out.push(Text("end")),
+            HeadId::PI if kwargs.is_empty() && args.is_empty() => out.push(Text("pi")),
             HeadId::PIECEWISE if kwargs.is_empty() && args.len().is_multiple_of(2) => {
-                let mut arms = Vec::with_capacity(args.len() / 2);
-                for &[c, v] in args.as_chunks::<2>().0 {
-                    arms.push(format!(
-                        "{} => {}",
-                        self.lookup_formatted(c, expr_memo, list_memo),
-                        self.lookup_formatted(v, expr_memo, list_memo)
-                    ));
+                out.push(Text("piecewise(["));
+                for (i, &[cond, val]) in args.as_chunks::<2>().0.iter().enumerate() {
+                    if i > 0 {
+                        out.push(Text(", "));
+                    }
+                    out.extend([Val(cond), Text(" => "), Val(val)]);
                 }
-                format!("piecewise([{}])", arms.join(", "))
+                out.push(Text("])"));
             }
             head => {
-                let name = self.head_name(head);
-                let mut rendered: Vec<String> = Vec::with_capacity(args.len() + kwargs.len());
-                for &a in args {
-                    rendered.push(self.lookup_formatted(a, expr_memo, list_memo));
+                out.extend([Text(self.head_name(head)), Text("(")]);
+                push_joined(out, args, ", ", &[]);
+                for (i, &(key, val)) in kwargs.iter().enumerate() {
+                    if i > 0 || !args.is_empty() {
+                        out.push(Text(", "));
+                    }
+                    out.extend([Text(self.resolve_key(key)), Text(": "), Val(val)]);
                 }
-                for &(kid, kv) in kwargs {
-                    let kname = self.resolve_key(kid);
-                    let vstr = self.lookup_formatted(kv, expr_memo, list_memo);
-                    rendered.push(format!("{kname}: {vstr}"));
-                }
-                format!("{name}({})", rendered.join(", "))
+                out.push(Text(")"));
             }
         }
     }

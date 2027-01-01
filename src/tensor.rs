@@ -4797,12 +4797,12 @@ impl DagArena {
     }
 
     /// `to_str(x)`: identity on `Value::Str`, `format_value` on all other values.
-    pub fn value_to_str(&mut self, val: Value) -> Value {
+    pub fn value_to_str(&mut self, val: Value) -> Result<Value, EvalError> {
         if matches!(val, Value::Str(_)) {
-            val
+            Ok(val)
         } else {
-            let formatted = self.format_value(val);
-            self.intern_str(&formatted)
+            let formatted = self.try_format_value(val)?;
+            Ok(self.intern_str(&formatted))
         }
     }
 

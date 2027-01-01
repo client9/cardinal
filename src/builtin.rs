@@ -1656,7 +1656,7 @@ pub(crate) fn call_builtin_impl(
         BuiltinId::TO_STR => {
             reject_all_kwargs(arena, kw_args)?;
             check_pos_arity(fname, pos_args, 1, Some(1))?;
-            Ok(arena.value_to_str(pos_args[0]))
+            arena.value_to_str(pos_args[0])
         }
         BuiltinId::CHARS => {
             reject_all_kwargs(arena, kw_args)?;

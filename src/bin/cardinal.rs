@@ -182,7 +182,13 @@ fn execute_source_inner(source_name: &str, source: &str) -> u8 {
     match evaluator.eval_resolved_module(&mut arena, &compiled.resolved) {
         Ok(out) => {
             if let Some(val) = out.last_value {
-                return print_line(&arena.format_value(val));
+                return match arena.try_format_value(val) {
+                    Ok(text) => print_line(&text),
+                    Err(err) => {
+                        report!("cardinal: error: result is too large to print: {err}");
+                        EXIT_RUNTIME_ERR
+                    }
+                };
             }
             EXIT_OK
         }

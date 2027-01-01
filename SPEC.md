@@ -168,7 +168,7 @@ lhs | rhs
 
 ### 4.3 List & Matrix Generators (Strictly Eager, Closure-Based)
 No generator uses non-standard evaluation; all iteration variables are bound via standard `=>` rules/closures or HOAS (fresh `Sym` injection):
-* **Ranges & Grids:** `a..b`, `range(start, stop, step: 1)` (supporting `Int`, `Rational`, and `Float` steps), `linspace(a, b, n)`, `logspace(a, b, n)`. Generated, padded or joined results are limited to 100,000,000 elements (`EvalError::SizeLimitExceeded`).
+* **Ranges & Grids:** `a..b`, `range(start, stop, step: 1)` (supporting `Int`, `Rational`, and `Float` steps), `linspace(a, b, n)`, `logspace(a, b, n)`. Generated, padded or joined results are limited to 100,000,000 elements, and printed values and `to_str` results to 100,000,000 bytes (`EvalError::SizeLimitExceeded`).
 * **Functional Tabulation (`tabulate`):**
   * 1D: `tabulate(n, i => expr)` $\rightarrow$ pre-allocates length `n`, optimistically filling unboxed `DenseInt` or `DenseFloat` and promoting on the fly to `Generic` if needed.
   * N-D: `tabulate([m, n], (i, j) => expr)` $\rightarrow$ pre-allocates a flat `m * n` buffer in a single pass, packing into `TensorInt`, `TensorFloat`, or `TensorGeneric`.
