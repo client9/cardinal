@@ -3347,21 +3347,29 @@ impl DagArena {
                 return Ok(self.make_list(Vec::new()));
             }
             let raw_steps = ((b - a) / s).floor();
-            let mut count = (raw_steps as usize) + 1;
-            while count > 0 {
-                let last = a + ((count - 1) as f64) * s;
-                if (s > 0.0 && last > b && (last - b) > 1e-12 * s.abs())
-                    || (s < 0.0 && last < b && (b - last) > 1e-12 * s.abs())
-                {
-                    count -= 1;
-                } else {
-                    break;
-                }
+            // Beyond 2^53 steps the indices themselves are no longer exact (and would not fit in memory).
+            if raw_steps >= 9_007_199_254_740_992.0 {
+                return Err(EvalError::IntegerOverflow);
             }
-            let mut out = Vec::with_capacity(count);
-            for k in 0..count {
+            // `(0.3 - 0.0) / 0.1` is just below 3, so also try one step more. The endpoint counts as
+            // reached if it is overshot only by rounding error, and is then emitted as exactly `stop`.
+            let tol = (1e-12 * s.abs())
+                .max(4.0 * f64::EPSILON * a.abs().max(b.abs()))
+                .min(0.25 * s.abs());
+            let overshoot = |k: usize| (a + (k as f64) * s - b) * s.signum();
+            let mut last_k = raw_steps as usize + 1;
+            while last_k > 0 && overshoot(last_k) > tol {
+                last_k -= 1;
+            }
+            let mut out = Vec::with_capacity(last_k + 1);
+            for k in 0..last_k {
                 out.push(a + (k as f64) * s);
             }
+            out.push(if overshoot(last_k) > 0.0 {
+                b
+            } else {
+                a + (last_k as f64) * s
+            });
             return Ok(self.alloc_dense_float(SliceBuf::new(out)));
         }
 
@@ -3379,6 +3387,7 @@ impl DagArena {
         if (s_pos && init_ord == Ordering::Greater) || (!s_pos && init_ord == Ordering::Less) {
             return Ok(self.make_list(Vec::new()));
         }
+        let tol = self.range_rounding_tolerance(start, stop, step)?;
         let mut acc = ElementsAcc::with_capacity(16);
         let mut k: i64 = 0;
         loop {
@@ -3386,12 +3395,57 @@ impl DagArena {
             let cur = self.add_numbers(start, offset)?;
             let ord = self.numeric_cmp(cur, stop).unwrap();
             if (s_pos && ord == Ordering::Greater) || (!s_pos && ord == Ordering::Less) {
+                // Overshot `stop`: still the endpoint if only rounding error carried us past it.
+                if let Some(tol) = tol {
+                    let neg_stop = self.mul_numbers(Value::Int(-1), stop)?;
+                    let diff = self.add_numbers(cur, neg_stop)?;
+                    let sign = Value::Int(if s_pos { 1 } else { -1 });
+                    let overshoot = self.mul_numbers(sign, diff)?;
+                    if self.numeric_cmp(overshoot, tol) != Some(Ordering::Greater) {
+                        acc.push(stop);
+                    }
+                }
                 break;
             }
             acc.push(cur);
             k = k.checked_add(1).ok_or(EvalError::IntegerOverflow)?;
         }
         Ok(acc.finish_1d(self))
+    }
+
+    /// How far a `range` element may pass `stop` through rounding alone: a few ulps of the larger bound
+    /// at the working precision, capped at a quarter step. `None` if all operands are exact.
+    fn range_rounding_tolerance(
+        &mut self,
+        start: Value,
+        stop: Value,
+        step: Value,
+    ) -> Result<Option<Value>, EvalError> {
+        let prec = [start, stop, step]
+            .into_iter()
+            .filter_map(|v| match v {
+                Value::BigFloat(id) => Some(self.bigfloat_val(id).prec()),
+                Value::Float(_) => Some(53),
+                _ => None,
+            })
+            .min();
+        let Some(prec) = prec else {
+            return Ok(None);
+        };
+        let (abs_start, abs_stop, abs_step) = (self.abs(start)?, self.abs(stop)?, self.abs(step)?);
+        let bound = match self.numeric_cmp(abs_start, abs_stop) {
+            Some(Ordering::Greater) => abs_start,
+            _ => abs_stop,
+        };
+        let ulp_exp = i64::try_from(prec).map_err(|_| EvalError::IntegerOverflow)? - 3;
+        let ulps = self.pow(Value::Int(2), Value::Int(-ulp_exp))?;
+        let tol = self.mul_numbers(bound, ulps)?;
+        let quarter = self.rational(1, 4)?;
+        let cap = self.mul_numbers(abs_step, quarter)?;
+        Ok(Some(match self.numeric_cmp(tol, cap) {
+            Some(Ordering::Greater) => cap,
+            _ => tol,
+        }))
     }
 
     /// Convenience unboxed integer range `start..=stop` by `step`.

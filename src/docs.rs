@@ -1164,8 +1164,9 @@ pub fn builtin_doc(bid: BuiltinId) -> DocEntry {
                 "range(start, stop, step: 1)",
             ],
             summary: "Generates an eager 1-based inclusive sequence from `start` through `stop` by `step`.",
-            details: "Supports `Int`, `BigInt`, `Rational`, `Float`, and `BigFloat` bounds/steps (producing unboxed `DenseInt` / `DenseFloat` when applicable). Inside `seq[...]`, a direct `range(a, b, step: k)` lowers to a strided slice without materializing an index vector. Raises `DomainError` when `step == 0`.",
+            details: "Supports `Int`, `BigInt`, `Rational`, `Float`, and `BigFloat` bounds/steps (producing unboxed `DenseInt` / `DenseFloat` when applicable). Inside `seq[...]`, a direct `range(a, b, step: k)` lowers to a strided slice without materializing an index vector. With inexact operands, `stop` is included (as exactly `stop`) when it is reached up to rounding error. Raises `DomainError` when `step == 0`.",
             examples: &[
+                ("range(0.0, 0.3, step: 0.1)", "[0.0, 0.1, 0.2, 0.3]"),
                 ("[range(1, 10, step: 3), range(5, 1, step: -2), range(0, 1, step: 1/4)]", "[[1, 4, 7, 10], [5, 3, 1], [0, 1/4, 1/2, 3/4, 1]]"),
             ],
             see_also: &["..", "linspace", "logspace", "tabulate"],

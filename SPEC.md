@@ -153,7 +153,7 @@ lhs | rhs
 * **Inclusive Range Operator (`a..b`):**
   * **1-Based Inclusive Bounds:** `1..5` evaluates to `[1, 2, 3, 4, 5]`; if `a > b`, `a..b` evaluates to `[]`.
   * **Precedence:** Non-associative binary operator binding **looser than `+` and `-`** and tighter than comparisons (`==`, `<`, etc.), so `(i+1)..(n-1)` / `i + 1 .. n - 1` and `xs[2..end-1]` parse cleanly without extra parentheses.
-  * **Non-Unit / Rational / Float Steps:** Chained `a..b..c` is not valid syntax; non-unit, negative, rational, or floating-point steps use `range(start, stop, step: s)`.
+  * **Non-Unit / Rational / Float Steps:** Chained `a..b..c` is not valid syntax; non-unit, negative, rational, or floating-point steps use `range(start, stop, step: s)`. With inexact operands, `stop` is included (as exactly `stop`) when it is reached up to rounding error, so `range(0.0, 0.3, step: 0.1)` has 4 elements.
   * **Pattern Disambiguation:** Prefix `..` / `..ident` in pattern position (`[first, ..rest] => rest`, `a + ..rest => rest`) is lexically/syntactically distinct from binary `a..b` in expression and index positions.
 * **Contextual `end` Keyword in `target[...]`:**
   * Inside `target[idx_1, idx_2, ...]`, `end` resolves to the 1-based length of `target` along the corresponding axis (`len(xs)` for 1D `List` or `Str`; `shape(M)[k]` for axis `k` of `M[...]`, e.g., `xs[end]`, `s[2..end-1]`, `M[2, 1..end]`).
@@ -190,7 +190,7 @@ No generator uses non-standard evaluation; all iteration variables are bound via
 | **4. Inexact Float** | Unified floating-point concept with bit-precision $p \ge 2$: `Float(Float64)` ($p = 53$ unboxed fast path) & `BigFloat(BigFloatId)` (`malachite::Float` at precision $p$) | Float literals, `bf(...)`, `eval_f64(...)`, `eval_bf(...)` | Contagious over exact tiers (`Exact` $\circ$ `Float(p)` $\rightarrow$ precision $p$); mixed precisions combine without error at $p_{\text{out}} = \min(p_1, p_2)$ under MPFR Nearest-Even rounding. |
 
 * **Source Literal Precision:**
-  * Decimal float literals with $\le 17$ significant digits construct hardware `Value::Float(Float64)` ($p = 53$).
+  * Decimal float literals with $\le 17$ significant digits construct hardware `Value::Float(Float64)` ($p = 53$). Nonzero literals outside the normal `Float64` range (`1e400`, `1e-400`) become `BigFloat(53)` rather than `inf` or `0.0`.
   * Decimal float literals with $> 17$ significant digits parse directly from source text into `Value::BigFloat` with $p = \lceil d \cdot \log_2(10) \rceil$ bits (never truncated through `f64`).
 * **Model A Per-Value Precision Tracking (`MPFR` Nearest-Even + $\min(p_1, p_2)$):**
   * `Float(f64)` ($p = 53$) and `BigFloat(p)` represent one unified floating-point domain; combining any two floats of precisions $p_1, p_2$ succeeds without error at target precision $p_{\text{out}} = \min(p_1, p_2)$:

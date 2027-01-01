@@ -573,7 +573,13 @@ pub fn parse_decimal_bigfloat(raw: &str, prec: u64) -> Result<BigFloatVal, EvalE
         let (exp_fl, _) = Float::from_signed_prec(adj_exp, 64);
         let (scale_fl, _) = ten_fl.pow_prec(exp_fl, work_prec);
         let (mut prod, _) = mant_fl.mul_prec(scale_fl, prec);
-        if neg && prod != 0u32 {
+        // The mantissa is nonzero and finite, so `0` or `inf` here means the exponent does not fit.
+        if prod == 0u32 || !prod.is_finite() {
+            return Err(EvalError::DomainError(
+                "decimal float exponent is out of range",
+            ));
+        }
+        if neg {
             prod = -prod;
         }
         Ok(BigFloatVal::new(prod, prec))
@@ -1199,6 +1205,26 @@ pub fn atan2_inexact_bf(y: NumRef<'_>, x: NumRef<'_>) -> Result<InexactOwned, Ev
     Ok(finish_binary_bf(res, p, has_f64))
 }
 
+/// Geometric mean of positive finite `x`, `y` that cannot overflow or underflow in `x * y`.
+fn geometric_mean_f64(x: f64, y: f64) -> f64 {
+    let product = x * y;
+    if product.is_normal() {
+        product.sqrt()
+    } else {
+        x.sqrt() * y.sqrt()
+    }
+}
+
+/// Arithmetic mean of positive finite `x`, `y` that cannot overflow in `x + y`.
+fn arithmetic_mean_f64(x: f64, y: f64) -> f64 {
+    let sum = x + y;
+    if sum.is_finite() {
+        0.5 * sum
+    } else {
+        0.5 * x + 0.5 * y
+    }
+}
+
 /// Arithmetic-geometric mean `agm(x, y)` for real inputs (`x >= 0, y >= 0`).
 pub fn agm_f64(x: f64, y: f64) -> Result<f64, EvalError> {
     if x.is_nan() || y.is_nan() || x < 0.0 || y < 0.0 {
@@ -1212,14 +1238,17 @@ pub fn agm_f64(x: f64, y: f64) -> Result<f64, EvalError> {
     if !x.is_finite() || !y.is_finite() {
         return Ok(f64::INFINITY);
     }
-    let mut a = 0.5 * (x + y);
-    let mut g = (x * y).sqrt();
+    if x == y {
+        return Ok(x);
+    }
+    let mut a = arithmetic_mean_f64(x, y);
+    let mut g = geometric_mean_f64(x, y);
     for _ in 0..64 {
-        let next_a = 0.5 * (a + g);
+        let next_a = arithmetic_mean_f64(a, g);
         if (next_a - a).abs() <= f64::EPSILON * next_a.abs() {
             return Ok(next_a);
         }
-        g = (a * g).sqrt();
+        g = geometric_mean_f64(a, g);
         a = next_a;
     }
     Ok(a)

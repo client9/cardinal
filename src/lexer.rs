@@ -372,7 +372,12 @@ impl<'a> Lexer<'a> {
                 })?;
             if sig_digits <= 17 {
                 if let Ok(val) = clean.parse::<f64>() {
-                    if val.is_finite() && (val == 0.0 || val.is_normal()) {
+                    // `1e-400` parses to `0.0` too: only an all-zero mantissa is really zero.
+                    let mantissa_is_zero = !clean
+                        .bytes()
+                        .take_while(|b| !matches!(b, b'e' | b'E'))
+                        .any(|b| matches!(b, b'1'..=b'9'));
+                    if val.is_normal() || mantissa_is_zero {
                         return Ok(TokenKind::Float(if val == 0.0 { 0.0 } else { val }));
                     }
                 }
