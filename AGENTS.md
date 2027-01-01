@@ -14,7 +14,7 @@ Use `/tmp/cardinal-target` so Cargo lockfiles work cleanly inside the default sa
 cargo test --target-dir /tmp/cardinal-target
 cargo clippy --target-dir /tmp/cardinal-target --all-targets -- -D warnings
 ```
-Keep `[dependencies]` in `Cargo.toml` empty (zero external crates) through Stages 1–4; Stage 5 adds `malachite` (isolated inside `src/bignum.rs`) and a zero-CLI-dep `src/bin/cardinal.rs` one-shot runner.
+Prefer not using external libraries unless they truly add unique value. `malachite` (arbitrary-precision arithmetic, isolated inside `src/bignum.rs`) is currently the only dependency.
 
 ## Project Status
 - **Stage 1, Stage 2 & Stage 2.5 (v0.4 Runtime Foundations): COMPLETE**
