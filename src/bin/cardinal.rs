@@ -12,7 +12,7 @@
 
 use std::env;
 use std::fs;
-use std::io::{self, IsTerminal, Read};
+use std::io::{self, IsTerminal, Read, Write};
 use std::process::ExitCode;
 
 use cardinal_core::{
@@ -22,6 +22,29 @@ use cardinal_core::{
 const EXIT_OK: u8 = 0;
 const EXIT_RUNTIME_ERR: u8 = 1;
 const EXIT_COMPILE_OR_CLI_ERR: u8 = 2;
+
+/// `eprintln!` that ignores write failures: if `stderr` is closed there is nowhere left to report to.
+macro_rules! report {
+    ($($arg:tt)*) => {{
+        let _ = writeln!(io::stderr(), $($arg)*);
+    }};
+}
+
+/// Writes `text` and a newline to `stdout`, returning the exit code.
+///
+/// A reader that stops early (`cardinal ... | head`) is normal and counts as success, whereas
+/// `println!` would panic.
+fn print_line(text: &str) -> u8 {
+    let mut stdout = io::stdout().lock();
+    match writeln!(stdout, "{text}").and_then(|()| stdout.flush()) {
+        Ok(()) => EXIT_OK,
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => EXIT_OK,
+        Err(err) => {
+            report!("cardinal: error: failed to write output: {err}");
+            EXIT_RUNTIME_ERR
+        }
+    }
+}
 
 enum CliAction {
     Help,
@@ -127,7 +150,7 @@ fn execute_source_inner(source_name: &str, source: &str) -> u8 {
     let compiled = match compile_module(source) {
         Ok(out) => out,
         Err(compile_err) => {
-            eprintln!(
+            report!(
                 "{}",
                 format_diagnostic(
                     source_name,
@@ -142,7 +165,7 @@ fn execute_source_inner(source_name: &str, source: &str) -> u8 {
     };
 
     for warning in &compiled.warnings {
-        eprintln!(
+        report!(
             "{}",
             format_diagnostic(
                 source_name,
@@ -159,19 +182,19 @@ fn execute_source_inner(source_name: &str, source: &str) -> u8 {
     match evaluator.eval_resolved_module(&mut arena, &compiled.resolved) {
         Ok(out) => {
             if let Some(val) = out.last_value {
-                println!("{}", arena.format_value(val));
+                return print_line(&arena.format_value(val));
             }
             EXIT_OK
         }
         Err(RuntimeError::Compile(ce)) => {
-            eprintln!(
+            report!(
                 "{}",
                 format_diagnostic(source_name, source, Some(ce.span()), "error", &ce)
             );
             EXIT_COMPILE_OR_CLI_ERR
         }
         Err(rt_err) => {
-            eprintln!(
+            report!(
                 "{}",
                 format_diagnostic(
                     source_name,
@@ -193,27 +216,22 @@ fn main() -> ExitCode {
     let action = match parsed {
         Ok(act) => act,
         Err(msg) => {
-            eprintln!("cardinal: error: {msg}\n\n{}", usage_text());
+            report!("cardinal: error: {msg}\n\n{}", usage_text());
             return ExitCode::from(EXIT_COMPILE_OR_CLI_ERR);
         }
     };
 
     match action {
         CliAction::Help => {
-            println!("{}", usage_text());
-            ExitCode::from(EXIT_OK)
+            ExitCode::from(print_line(usage_text()))
         }
         CliAction::Version => {
-            println!("cardinal {}", env!("CARGO_PKG_VERSION"));
-            ExitCode::from(EXIT_OK)
+            ExitCode::from(print_line(concat!("cardinal ", env!("CARGO_PKG_VERSION"))))
         }
         CliAction::Doc(topic) => match format_cli_doc(topic.as_deref()) {
-            Ok(text) => {
-                println!("{text}");
-                ExitCode::from(EXIT_OK)
-            }
+            Ok(text) => ExitCode::from(print_line(&text)),
             Err(err) => {
-                eprintln!("cardinal: error: {err}");
+                report!("cardinal: error: {err}");
                 ExitCode::from(EXIT_COMPILE_OR_CLI_ERR)
             }
         },
@@ -221,7 +239,7 @@ fn main() -> ExitCode {
         CliAction::Stdin => {
             let mut buf = String::new();
             if let Err(err) = io::stdin().read_to_string(&mut buf) {
-                eprintln!("cardinal: error: failed to read `<stdin>`: {err}");
+                report!("cardinal: error: failed to read `<stdin>`: {err}");
                 return ExitCode::from(EXIT_COMPILE_OR_CLI_ERR);
             }
             ExitCode::from(execute_source("<stdin>", &buf))
@@ -229,7 +247,7 @@ fn main() -> ExitCode {
         CliAction::File(path) => match fs::read_to_string(&path) {
             Ok(source) => ExitCode::from(execute_source(&path, &source)),
             Err(err) => {
-                eprintln!("cardinal: error: failed to read `{path}`: {err}");
+                report!("cardinal: error: failed to read `{path}`: {err}");
                 ExitCode::from(EXIT_COMPILE_OR_CLI_ERR)
             }
         },

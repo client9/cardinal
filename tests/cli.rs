@@ -201,3 +201,33 @@ fn cli_runaway_recursion_and_nesting_exit_cleanly() {
     assert_eq!(too_deep.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&too_deep.stderr).contains("nested too deeply"));
 }
+
+#[test]
+fn cli_exits_quietly_when_the_output_pipe_closes_early() {
+    for args in [&["-e", "1..200000"][..], &["--doc"], &["--help"]] {
+        let mut child = Command::new(cardinal_bin())
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Close the read end without reading, as `| head` does once it has enough.
+        drop(child.stdout.take());
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{args:?}");
+        assert!(
+            out.stderr.is_empty(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // A closed `stderr` must not turn an ordinary error into a panic either.
+    let mut child = Command::new(cardinal_bin())
+        .args(["-e", "1/0"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stderr.take());
+    assert_eq!(child.wait().unwrap().code(), Some(1));
+}
