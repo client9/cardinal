@@ -584,7 +584,7 @@ sqrt(x)
 
 **Principal square root (`x^(1/2)`).**
 
-Lowers to canonical `Pow(x, 1/2)`: simplifies exact rational/integer perfect squares (`sqrt(9/16) -> 3/4`), evaluates positive floats, raises `DomainError` on negative concrete floats, and matches in patterns (`sqrt(u) => ...`).
+Lowers to canonical `Pow(x, 1/2)`: simplifies exact rational/integer perfect squares (`sqrt(9/16) -> 3/4`, also as `(9/16)^(1/2)`), evaluates positive floats, raises `DomainError` on negative concrete floats, and matches in patterns (`sqrt(u) => ...`).
 
 **Examples:**
 
@@ -2074,7 +2074,7 @@ Eq(lhs, rhs)
 
 **Symbolic equality relation constructor.**
 
-Folds to concrete `Bool` when both arguments are concrete numbers (by mathematical value, so `Eq(0, 0.0) -> true` whereas concrete `0 == 0.0` is `false`) or identical canonical values; otherwise interns a canonically ordered `Eq(a, b)` node for `piecewise` or equation solving.
+Folds to concrete `Bool` when both arguments are concrete numbers (by mathematical value, so `Eq(0, 0.0) -> true` whereas concrete `0 == 0.0` is `false`) or identical canonical values, and compares lists element by element; otherwise interns a canonically ordered `Eq(a, b)` node for `piecewise` or equation solving.
 
 **Examples:**
 

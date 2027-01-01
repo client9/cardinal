@@ -2905,12 +2905,7 @@ impl DagArena {
                             let next_d = rem_depth.map(|d| d - rank);
                             tb.for_each_logical(|&v| match v {
                                 Value::List(clid) => {
-                                    if next_d == Some(0) {
-                                        *exact_len += 1;
-                                        kind.record(FlatKind::Mixed);
-                                    } else {
-                                        pass1_measure(arena, clid, next_d, exact_len, kind);
-                                    }
+                                    pass1_measure(arena, clid, next_d, exact_len, kind);
                                 }
                                 Value::Int(_) => {
                                     *exact_len += 1;
@@ -2994,7 +2989,7 @@ impl DagArena {
                             });
                         }
                         ListBuffer::Generic(sb) => {
-                            let next_d = rem_depth.map(|d| d - 1);
+                            let next_d = rem_depth.map(|d| d.saturating_sub(1));
                             for &v in sb.as_slice() {
                                 match v {
                                     Value::Int(n) => out.push(n),
@@ -3036,7 +3031,7 @@ impl DagArena {
                             });
                         }
                         ListBuffer::Generic(sb) => {
-                            let next_d = rem_depth.map(|d| d - 1);
+                            let next_d = rem_depth.map(|d| d.saturating_sub(1));
                             for &v in sb.as_slice() {
                                 match v {
                                     Value::Float(fl) => out.push(fl.get()),
@@ -3062,8 +3057,9 @@ impl DagArena {
                     if arena.lists[lid.0 as usize].buffer.is_tensor() {
                         let rank = arena.lists[lid.0 as usize].buffer.rank();
                         match rem_depth {
+                            // `lid`'s own brackets are already being removed, so its rows are the items.
                             Some(0) => {
-                                out.push(Value::List(lid));
+                                out.extend(arena.list_children_values(lid));
                                 return Ok(());
                             }
                             Some(d) if d < rank => {
@@ -3091,11 +3087,7 @@ impl DagArena {
                                 }
                                 for s in scalars {
                                     if let Value::List(clid) = s {
-                                        if next_d == Some(0) {
-                                            out.push(s);
-                                        } else {
-                                            fill_values(arena, clid, next_d, out)?;
-                                        }
+                                        fill_values(arena, clid, next_d, out)?;
                                     } else {
                                         out.push(s);
                                     }

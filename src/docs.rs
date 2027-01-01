@@ -451,7 +451,7 @@ pub fn builtin_doc(bid: BuiltinId) -> DocEntry {
             category: DocCategory::Rewriting,
             signatures: &["Eq(lhs, rhs)"],
             summary: "Symbolic equality relation constructor.",
-            details: "Folds to concrete `Bool` when both arguments are concrete numbers (by mathematical value, so `Eq(0, 0.0) -> true` whereas concrete `0 == 0.0` is `false`) or identical canonical values; otherwise interns a canonically ordered `Eq(a, b)` node for `piecewise` or equation solving.",
+            details: "Folds to concrete `Bool` when both arguments are concrete numbers (by mathematical value, so `Eq(0, 0.0) -> true` whereas concrete `0 == 0.0` is `false`) or identical canonical values, and compares lists element by element; otherwise interns a canonically ordered `Eq(a, b)` node for `piecewise` or equation solving.",
             examples: &[
                 ("sym x\n[Eq(2, 4/2), Eq(x, x), Eq(x^2, 1)]", "[true, true, Eq(1, x^2)]"),
             ],
@@ -717,7 +717,7 @@ pub fn builtin_doc(bid: BuiltinId) -> DocEntry {
             category: DocCategory::Math,
             signatures: &["sqrt(x)"],
             summary: "Principal square root (`x^(1/2)`).",
-            details: "Lowers to canonical `Pow(x, 1/2)`: simplifies exact rational/integer perfect squares (`sqrt(9/16) -> 3/4`), evaluates positive floats, raises `DomainError` on negative concrete floats, and matches in patterns (`sqrt(u) => ...`).",
+            details: "Lowers to canonical `Pow(x, 1/2)`: simplifies exact rational/integer perfect squares (`sqrt(9/16) -> 3/4`, also as `(9/16)^(1/2)`), evaluates positive floats, raises `DomainError` on negative concrete floats, and matches in patterns (`sqrt(u) => ...`).",
             examples: &[
                 ("[sqrt(9/16), sqrt(2)^2, eval_bf(sqrt(2), digits: 20)]", "[3/4, 2, 1.4142135623730950488]"),
             ],

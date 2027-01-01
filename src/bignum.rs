@@ -10,7 +10,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use malachite::base::num::arithmetic::traits::{
-    Abs, CheckedRoot, CheckedSqrt, Gcd, Parity, Pow, UnsignedAbs,
+    Abs, CheckedRoot, Gcd, Parity, Pow, UnsignedAbs,
 };
 use malachite::base::num::basic::traits::{Infinity, NaN, NegativeInfinity, One, Zero};
 use malachite::base::num::conversion::string::options::ToSciOptions;
@@ -809,24 +809,28 @@ pub fn pow_exact_int_exp(base: NumRef<'_>, exp: NumRef<'_>) -> Result<ExactOwned
     Ok(ExactOwned::from_rational(signed_rat))
 }
 
-/// Returns `Some(ExactOwned)` iff `x >= 0` is a perfect square in `Q`.
-pub fn try_exact_sqrt(x: NumRef<'_>) -> Option<ExactOwned> {
-    match x {
-        NumRef::Int(n) if n >= 0 => {
-            let root = Natural::from(n as u64).checked_sqrt()?;
-            Some(ExactOwned::from_integer(Integer::from(root)))
-        }
-        NumRef::BigInt(bi) if !bi.is_negative() => {
-            let root = bi.0.unsigned_abs_ref().checked_sqrt()?;
-            Some(ExactOwned::from_integer(Integer::from(root)))
-        }
-        NumRef::Rat(r) if !r.is_negative() => {
-            let rn = r.0.numerator_ref().checked_sqrt()?;
-            let rd = r.0.denominator_ref().checked_sqrt()?;
-            Some(ExactOwned::from_rational(Rational::from_naturals(rn, rd)))
-        }
-        _ => None,
+/// Evaluates `base^(p/q)` iff `base > 0` has an exact `q`-th root in `Q` (`4^(1/2) -> 2`, `8^(-2/3) -> 1/4`).
+///
+/// Negative bases are left alone, because their principal roots are not real.
+pub fn try_exact_rational_pow(base: NumRef<'_>, exp: &BigRatVal) -> Option<ExactOwned> {
+    let base = exact_to_rational(base);
+    if base <= 0u32 {
+        return None;
     }
+    let (num, den) = (base.numerator_ref(), base.denominator_ref());
+    let degree = u64::try_from(exp.0.denominator_ref()).ok()?;
+    if degree >= num.significant_bits().max(den.significant_bits()) {
+        return None; // The root would lie strictly between 1 and 2 (or 1/2 and 1).
+    }
+    let root = BigRatVal(Rational::from_naturals(
+        num.checked_root(degree)?,
+        den.checked_root(degree)?,
+    ));
+    let power = BigIntVal(Integer::from_sign_and_abs(
+        !exp.is_negative(),
+        exp.0.numerator_ref().clone(),
+    ));
+    pow_exact_int_exp(NumRef::Rat(&root), NumRef::BigInt(&power)).ok()
 }
 
 /// Returns `Some(ExactOwned)` iff `x` is a perfect real cube in `Q` (supporting negative cubes like `-8 -> -2`).
@@ -891,7 +895,7 @@ fn operand_to_malachite_float(n: NumRef<'_>, target_prec: u64) -> Float {
 }
 
 /// Resolves `(target_prec, has_f64)` for a binary floating-point operation where at least one
-/// operand is `BigFloat` (`p_out = min(p1, p2)`, `Exact` = infinity).
+/// operand is inexact (`p_out = min(p1, p2)`, `Exact` = infinity).
 fn binary_bf_target_prec(a: NumRef<'_>, b: NumRef<'_>) -> (u64, bool) {
     let mut prec: Option<u64> = None;
     let mut has_f64 = false;
@@ -907,7 +911,7 @@ fn binary_bf_target_prec(a: NumRef<'_>, b: NumRef<'_>) -> (u64, bool) {
             NumRef::Int(_) | NumRef::BigInt(_) | NumRef::Rat(_) => {}
         }
     }
-    (prec.expect("at least one BigFloat operand"), has_f64)
+    (prec.expect("at least one inexact operand"), has_f64)
 }
 
 fn finish_binary_bf(raw: Float, target_prec: u64, has_f64: bool) -> InexactOwned {

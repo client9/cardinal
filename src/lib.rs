@@ -2143,6 +2143,25 @@ impl DagArena {
 
     // --- Core Numeric Arithmetic Helpers (`SPEC.md` §4.4) ---
 
+    /// True if an operation on numbers `a` and `b` must run in `BigFloat` arithmetic rather than `f64`.
+    ///
+    /// Besides `BigFloat` operands, this covers a `Float` combined with an exact number outside the normal
+    /// `f64` range: converting `10^400` or `10^(-400)` to `f64` would turn it into `inf` or `0.0`.
+    fn needs_bigfloat_op(&self, a: Value, b: Value) -> bool {
+        let outside_f64 = |v: Value| match v {
+            Value::BigInt(_) | Value::Rational(_) => {
+                !self.as_f64_lossy(v).is_some_and(f64::is_normal)
+            }
+            _ => false,
+        };
+        match (a.is_exact_number(), b.is_exact_number()) {
+            (true, true) => false,
+            (true, false) => matches!(b, Value::BigFloat(_)) || outside_f64(a),
+            (false, true) => matches!(a, Value::BigFloat(_)) || outside_f64(b),
+            (false, false) => matches!(a, Value::BigFloat(_)) || matches!(b, Value::BigFloat(_)),
+        }
+    }
+
     pub fn add_numbers(&mut self, a: Value, b: Value) -> Result<Value, EvalError> {
         if let (Value::Int(x), Value::Int(y)) = (a, b) {
             if let Some(s) = x.checked_add(y) {
@@ -2157,7 +2176,7 @@ impl DagArena {
             let ex = bignum::add_exact(self.num_ref(a).unwrap(), self.num_ref(b).unwrap());
             return Ok(self.intern_exact(ex));
         }
-        if matches!(a, Value::BigFloat(_)) || matches!(b, Value::BigFloat(_)) {
+        if self.needs_bigfloat_op(a, b) {
             let ix = bignum::add_inexact_bf(self.num_ref(a).unwrap(), self.num_ref(b).unwrap());
             return Ok(self.intern_inexact(ix));
         }
@@ -2193,7 +2212,7 @@ impl DagArena {
             let ex = bignum::mul_exact(self.num_ref(a).unwrap(), self.num_ref(b).unwrap());
             return Ok(self.intern_exact(ex));
         }
-        if matches!(a, Value::BigFloat(_)) || matches!(b, Value::BigFloat(_)) {
+        if self.needs_bigfloat_op(a, b) {
             let ix = bignum::mul_inexact_bf(self.num_ref(a).unwrap(), self.num_ref(b).unwrap());
             return Ok(self.intern_inexact(ix));
         }
@@ -2236,7 +2255,7 @@ impl DagArena {
                 let ex = bignum::div_exact(self.num_ref(a).unwrap(), self.num_ref(b).unwrap())?;
                 return Ok(self.intern_exact(ex));
             }
-            if matches!(a, Value::BigFloat(_)) || matches!(b, Value::BigFloat(_)) {
+            if self.needs_bigfloat_op(a, b) {
                 let ix =
                     bignum::div_inexact_bf(self.num_ref(a).unwrap(), self.num_ref(b).unwrap())?;
                 return Ok(self.intern_inexact(ix));
@@ -2550,7 +2569,13 @@ impl DagArena {
                 )?;
                 return Ok(self.intern_exact(ex));
             }
-            if matches!(base, Value::BigFloat(_)) || matches!(exp, Value::BigFloat(_)) {
+            if let (true, Value::Rational(rid)) = (base.is_exact_number(), exp) {
+                let root = bignum::try_exact_rational_pow(self.num_ref(base).unwrap(), self.rat_val(rid));
+                if let Some(ex) = root {
+                    return Ok(self.intern_exact(ex));
+                }
+            }
+            if self.needs_bigfloat_op(base, exp) {
                 let ix = bignum::pow_inexact_bf(
                     self.num_ref(base).unwrap(),
                     self.num_ref(exp).unwrap(),
@@ -2576,9 +2601,10 @@ impl DagArena {
                 let inner_x = inner_args[0];
                 let inner_a = inner_args[1];
                 let b_is_exact_int = exp.is_exact_integer();
-                let x_is_positive = self.is_known_positive(inner_x);
+                // `inner_x^inner_a` is then a positive real, whose principal power has no branch cut.
+                let inner_is_positive = self.is_known_positive(inner_x) && self.is_known_real(inner_a);
 
-                if b_is_exact_int || x_is_positive {
+                if b_is_exact_int || inner_is_positive {
                     let new_exp = self.mul(inner_a, exp)?;
                     return self.pow(inner_x, new_exp);
                 }
@@ -2887,66 +2913,85 @@ impl DagArena {
 
     // --- Symbolic Relations, Concrete Comparisons & Math Intrinsics ---
 
-    pub fn eq_rel(&mut self, lhs: Value, rhs: Value) -> Result<Value, EvalError> {
-        if lhs.is_number() && rhs.is_number() {
-            return match self.numeric_cmp(lhs, rhs) {
-                Some(ord) => Ok(Value::Bool(ord == Ordering::Equal)),
-                None => Err(EvalError::DomainError("comparison with NaN is undefined")),
-            };
-        }
-        if self.logical_eq(lhs, rhs) {
-            return Ok(Value::Bool(true));
-        }
-        if let (Value::Bool(a), Value::Bool(b)) = (lhs, rhs) {
-            return Ok(Value::Bool(a == b));
-        }
-        if let (Value::Str(a), Value::Str(b)) = (lhs, rhs) {
-            return Ok(Value::Bool(a == b));
-        }
-        if let (Value::List(la), Value::List(lb)) = (lhs, rhs) {
-            if self.list_buffer(la).len() != self.list_buffer(lb).len()
-                || (self.value_bloom(lhs) == 0 && self.value_bloom(rhs) == 0)
-            {
-                return Ok(Value::Bool(false));
+    /// Decides whether `a` and `b` are mathematically equal, or returns `None` if that is unknown.
+    ///
+    /// Numbers compare by value and lists element by element. Distinct symbols and expressions are
+    /// undecided even without free symbols: `sqrt(2)*sqrt(3)` and `sqrt(6)` differ only in form.
+    fn decide_eq(&self, a: Value, b: Value) -> Result<Option<bool>, EvalError> {
+        let mut undecided = false;
+        let mut seen = HashSet::new();
+        let mut stack = vec![(LogicalVal::Val(a), LogicalVal::Val(b))];
+        while let Some((la, lb)) = stack.pop() {
+            if !self.is_new_pair(&mut seen, la, lb) {
+                continue;
+            }
+            if let (LogicalVal::Val(va), LogicalVal::Val(vb)) = (la, lb) {
+                if va.is_number() && vb.is_number() {
+                    match self.numeric_cmp(va, vb) {
+                        Some(Ordering::Equal) => continue,
+                        Some(_) => return Ok(Some(false)),
+                        None => return Err(EvalError::DomainError("comparison with NaN is undefined")),
+                    }
+                }
+                if va == vb {
+                    continue;
+                }
+                let is_symbolic = |v: Value| matches!(v, Value::Sym(_) | Value::Expr(_));
+                if is_symbolic(va) || is_symbolic(vb) {
+                    undecided |= !self.logical_eq(va, vb);
+                    continue;
+                }
+                let (Value::List(ida), Value::List(idb)) = (va, vb) else {
+                    return Ok(Some(false));
+                };
+                if let (ListBuffer::DenseInt(sa), ListBuffer::DenseInt(sb)) =
+                    (self.list_buffer(ida), self.list_buffer(idb))
+                {
+                    if sa.as_slice() != sb.as_slice() {
+                        return Ok(Some(false));
+                    }
+                    continue;
+                }
+            } else if [la, lb].iter().any(|lv| matches!(lv, LogicalVal::Val(v) if !matches!(v, Value::List(_)))) {
+                // A matrix row against an atom: only a symbol or expression could stand for a list.
+                if [la, lb].iter().any(|lv| matches!(lv, LogicalVal::Val(Value::Sym(_) | Value::Expr(_)))) {
+                    undecided = true;
+                    continue;
+                }
+                return Ok(Some(false));
+            }
+            let len = self.logical_list_len(la);
+            if len != self.logical_list_len(lb) {
+                return Ok(Some(false));
+            }
+            for i in (0..len).rev() {
+                stack.push((self.logical_list_child(la, i), self.logical_list_child(lb, i)));
             }
         }
-        let (a, b) = if self.total_cmp(lhs, rhs) == Ordering::Greater {
-            (rhs, lhs)
-        } else {
-            (lhs, rhs)
-        };
-        self.intern_raw(HeadId::EQ, vec![a, b]).map(Value::Expr)
+        Ok(if undecided { None } else { Some(true) })
+    }
+
+    pub fn eq_rel(&mut self, lhs: Value, rhs: Value) -> Result<Value, EvalError> {
+        match self.decide_eq(lhs, rhs)? {
+            Some(equal) => Ok(Value::Bool(equal)),
+            None => self.intern_symmetric_rel(HeadId::EQ, lhs, rhs),
+        }
     }
 
     pub fn ne_rel(&mut self, lhs: Value, rhs: Value) -> Result<Value, EvalError> {
-        if lhs.is_number() && rhs.is_number() {
-            return match self.numeric_cmp(lhs, rhs) {
-                Some(ord) => Ok(Value::Bool(ord != Ordering::Equal)),
-                None => Err(EvalError::DomainError("comparison with NaN is undefined")),
-            };
+        match self.decide_eq(lhs, rhs)? {
+            Some(equal) => Ok(Value::Bool(!equal)),
+            None => self.intern_symmetric_rel(HeadId::NE, lhs, rhs),
         }
-        if self.logical_eq(lhs, rhs) {
-            return Ok(Value::Bool(false));
-        }
-        if let (Value::Bool(a), Value::Bool(b)) = (lhs, rhs) {
-            return Ok(Value::Bool(a != b));
-        }
-        if let (Value::Str(a), Value::Str(b)) = (lhs, rhs) {
-            return Ok(Value::Bool(a != b));
-        }
-        if let (Value::List(la), Value::List(lb)) = (lhs, rhs) {
-            if self.list_buffer(la).len() != self.list_buffer(lb).len()
-                || (self.value_bloom(lhs) == 0 && self.value_bloom(rhs) == 0)
-            {
-                return Ok(Value::Bool(true));
-            }
-        }
+    }
+
+    fn intern_symmetric_rel(&mut self, head: HeadId, lhs: Value, rhs: Value) -> Result<Value, EvalError> {
         let (a, b) = if self.total_cmp(lhs, rhs) == Ordering::Greater {
             (rhs, lhs)
         } else {
             (lhs, rhs)
         };
-        self.intern_raw(HeadId::NE, vec![a, b]).map(Value::Expr)
+        self.intern_raw(head, vec![a, b]).map(Value::Expr)
     }
 
     fn ordered_rel(
@@ -3094,7 +3139,7 @@ impl DagArena {
             return Ok(Value::Int(0));
         }
         if y.is_number() && x.is_number() {
-            if matches!(y, Value::BigFloat(_)) || matches!(x, Value::BigFloat(_)) {
+            if self.needs_bigfloat_op(y, x) {
                 let ix =
                     bignum::atan2_inexact_bf(self.num_ref(y).unwrap(), self.num_ref(x).unwrap())?;
                 return Ok(self.intern_inexact(ix));
@@ -3238,11 +3283,6 @@ impl DagArena {
                 let bf = bignum::UnaryElemOp::Sqrt.eval_bf(self.bigfloat_val(id), p)?;
                 return Ok(self.intern_bigfloat(bf));
             }
-            _ if x.is_exact_number() => {
-                if let Some(ex) = bignum::try_exact_sqrt(self.num_ref(x).unwrap()) {
-                    return Ok(self.intern_exact(ex));
-                }
-            }
             _ => {}
         }
         let half = self.rational(1, 2)?;
@@ -3268,7 +3308,7 @@ impl DagArena {
             ));
         }
         if x.is_number() && y.is_number() {
-            if matches!(x, Value::BigFloat(_)) || matches!(y, Value::BigFloat(_)) {
+            if self.needs_bigfloat_op(x, y) {
                 let ix =
                     bignum::agm_inexact_bf(self.num_ref(x).unwrap(), self.num_ref(y).unwrap())?;
                 return Ok(self.intern_inexact(ix));
@@ -3394,7 +3434,7 @@ impl DagArena {
                 )?;
                 return Ok(self.intern_exact(ex));
             }
-            if matches!(x, Value::BigFloat(_)) || matches!(y, Value::BigFloat(_)) {
+            if self.needs_bigfloat_op(x, y) {
                 let ix = bignum::mod_rem_inexact_bf(
                     kind,
                     self.num_ref(x).unwrap(),

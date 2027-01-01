@@ -197,7 +197,7 @@ No generator uses non-standard evaluation; all iteration variables are bound via
     * `BigFloat(100) + BigFloat(200)` $\rightarrow$ `BigFloat(100)` (rounded once to $100$ bits).
     * `Float(f64) + BigFloat(200)` $\rightarrow$ $p_{\text{out}} = \min(53, 200) = 53$ (`Float(f64)` when within normal IEEE-754 exponent range, or `BigFloat(53)` on extended exponents).
     * `Float(f64) + BigFloat(24)` $\rightarrow$ `BigFloat(24)`.
-  * Exact operands (`Int`, `BigInt`, `Rational`) have infinite precision ($\min(\infty, p) = p$) and convert at precision $p$ without degrading `BigFloat(p)`.
+  * Exact operands (`Int`, `BigInt`, `Rational`) have infinite precision ($\min(\infty, p) = p$) and convert at precision $p$ without degrading `BigFloat(p)`. An exact operand outside the normal `Float64` range keeps its value (`1.0 / 10^(-400)` $\rightarrow$ `BigFloat(53)`, not `inf`).
   * Formatting a `BigFloat(p)` emits $\lfloor p \cdot \log_{10}(2) \rfloor$ significant decimal digits.
 * **Arbitrary-Precision Constructors, Evaluators & Predicates:**
   * `bf(val, bits: 256)` or `bf(val, digits: 50)`: constructs a `BigFloat` at precision $p$ (where `digits: d` maps to $\lceil d \cdot \log_2(10) \rceil$ bits; `bits:` and `digits:` are mutually exclusive kwargs, defaulting to `bits: 256`) from any real number or decimal `Str` (`bf("0.1", digits: 50)`).
@@ -233,7 +233,7 @@ Runs automatically inside `DagArena` node construction in $O(k \log k)$ time:
 2. **Total Term Ordering (`DagArena::total_cmp`):** `Numbers` (by exact mathematical dyadic value; on equal mathematical values, strict tie-break `Exact < Float(f64) < BigFloat(ascending prec)`; `Float(NaN) < BigFloat(NaN)` last) `<` `Bool` `<` `Str` (lexicographically) `<` `Symbols` (by `SymId`) `<` `Expressions` (by `HeadId`, positional arity, keyword arity, sorted `KeyId`s, lexicographic `args`, then `kwargs` values) `<` `Lists` (lexicographically by logical elements, independent of backing `SliceBuf`/`StridedBuf` layout) `<` `Rules` (by `RuleId`) `<` `Builtins` (by `BuiltinId`).
 3. **`Add([...])`:** Flatten nested `Add`; sum numeric constants (drop exact `0`, retain `0.0`); group `(coeff, base)` terms, sort by `base`, sum coefficients of equal bases (omit if exact `0`, reflattening if unit-coefficient unwrapping exposes `Add`); unwrap `Add([]) -> 0` and `Add([x]) -> x`.
 4. **`Mul([...])`:** Flatten nested `Mul`; multiply numeric constants (return exact `0` immediately if any factor is exact `0`; drop exact `1`); group `(base, exp)` factors, sort by `base`, sum exponents via `Add(e1, e2)` (omit if exact `0`, unwrap `Pow(b, 1) -> b`, reflattening if unwrapping exposes `Mul`); unwrap `Mul([]) -> 1` and `Mul([x]) -> x`.
-5. **`Pow(base, exp)`:** Fold concrete numbers; `Pow(x, 0) -> 1`; `Pow(x, 1) -> x`; `Pow(1, x) -> 1`; fold `Pow(Pow(x, a), b) -> Pow(x, Mul(a, b))` **iff** `b` is an exact integer OR `x` is known `Positive` (branch-cut safety: `(x^2)^(1/2)` does not collapse to `x` for general real/complex `x`).
+5. **`Pow(base, exp)`:** Fold concrete numbers; `Pow(x, 0) -> 1`; `Pow(x, 1) -> x`; `Pow(1, x) -> 1`; fold `Pow(Pow(x, a), b) -> Pow(x, Mul(a, b))` **iff** `b` is an exact integer OR (`x` is known `Positive` AND `a` is known real); fold a positive exact base with an exact rational root (`4^(1/2) -> 2`, `8^(2/3) -> 4`) (branch-cut safety: `(x^2)^(1/2)` does not collapse to `x` for general real/complex `x`).
 
 ---
 
@@ -245,7 +245,7 @@ Runs automatically inside `DagArena` node construction in $O(k \log k)$ time:
   * `<`, `<=`, `>`, `>=` require concrete real numbers; symbolic inputs raise `EvalError::SymbolicConditionInConcreteBranch` / `TypeError`.
   * `if cond { a } else { b }`, `&&`, `||`, `!` require concrete `Bool`.
 * **Symbolic Relations (`Eq`, `Ne`, `Lt`, `Le`, `Gt`, `Ge`) & `piecewise`:**
-  * Explicit 2-arity constructors (e.g., `Eq(x^2 + 1, 0)`), folding to concrete `Bool` when both arguments are concrete numbers (`Eq` also folds identical canonical values to `true`).
+  * Explicit 2-arity constructors (e.g., `Eq(x^2 + 1, 0)`), folding to concrete `Bool` when both arguments are concrete numbers. `Eq` and `Ne` also fold identical canonical values and distinct concrete values (`Bool`, `Str`, lists), comparing lists element by element; they stay symbolic while any deciding element is a symbol or an unevaluated expression (`Eq([sqrt(2)*sqrt(3)], [sqrt(6)])`).
   * `piecewise` takes a standard list of `guard => value` rules:
     ```text
     let abs_x = piecewise([

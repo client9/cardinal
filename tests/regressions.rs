@@ -662,3 +662,115 @@ fn printing_places_separators_and_parentheses() {
         assert_eq!(run(&format!("sym f, x, y; {src}")), expected, "{src}");
     }
 }
+
+// --- Symbolic equality of lists ---
+
+#[test]
+fn eq_and_ne_on_lists_only_decide_what_is_certain() {
+    let cases = [
+        ("Eq([sqrt(2)*sqrt(3)], [sqrt(6)])", "Eq([2^(1/2)*3^(1/2)], [6^(1/2)])"),
+        ("Ne([sqrt(2)*sqrt(3)], [sqrt(6)])", "Ne([2^(1/2)*3^(1/2)], [6^(1/2)])"),
+        ("Eq([1, sqrt(2)], [2, sqrt(3)])", "false"),
+        ("Ne([sqrt(2), 1], [sqrt(3), 2])", "true"),
+        ("Eq([x, 1], [x, 1])", "true"),
+        ("Eq([x, 1], [y, 1])", "Eq([x, 1], [y, 1])"),
+        ("Eq([1, 2], [1.0, 2.0])", "true"),
+        ("Eq([[1, 2], [3, 4]], [[1, 2], [3, 5]])", "false"),
+        ("Eq([[1, 2], [3, 4]], [x, [3, 4]])", "Eq([x, [3, 4]], [[1, 2], [3, 4]])"),
+        ("Eq([[1, 2], [3, 4]], [1, 2])", "false"),
+        ("Eq([1, 2], [1, 2, 3])", "false"),
+        ("Eq([1, \"a\"], [1, \"b\"])", "false"),
+        ("Eq([1], [\"a\"])", "false"),
+    ];
+    for (src, expected) in cases {
+        assert_eq!(run(&format!("sym x, y; {src}")), expected, "{src}");
+    }
+}
+
+// --- Exact rational powers ---
+
+#[test]
+fn exact_roots_fold_however_the_power_is_built() {
+    let cases = [
+        ("subst(sqrt(x), ^x => 4)", "2"),
+        ("subst(sqrt(x), ^x => 4) == 2", "true"),
+        ("4^(1/2) == sqrt(4)", "true"),
+        ("4^(-1/2)", "1/2"),
+        ("8^(2/3)", "4"),
+        ("(4/9)^(3/2)", "8/27"),
+        ("(10^40)^(1/2) == 10^20", "true"),
+        ("sqrt(0)", "0"),
+        ("2^(1/2)", "2^(1/2)"),
+        ("(4/3)^(1/2)", "(4/3)^(1/2)"),
+        ("3^(1/10^30)", "3^(1/1000000000000000000000000000000)"),
+        // Principal roots of negative numbers are not real.
+        ("(-4)^(1/2)", "(-4)^(1/2)"),
+        ("(-8)^(1/3)", "(-8)^(1/3)"),
+        // A root whose power would be too large to compute stays symbolic.
+        ("4^(10^12 + 1/2) == 4^(10^12 + 1/2)", "true"),
+    ];
+    for (src, expected) in cases {
+        assert_eq!(run(&format!("sym x; {src}")), expected, "{src}");
+    }
+}
+
+#[test]
+fn nested_powers_fold_only_without_a_branch_cut() {
+    let cases = [
+        ("(p^a)^(1/2)", "(p^a)^(1/2)"),
+        ("(p^a)^2", "p^(2*a)"),
+        ("(p^r)^(1/2)", "p^(1/2*r)"),
+        ("(p^2)^(1/2)", "p"),
+        ("(r^2)^(1/2)", "(r^2)^(1/2)"),
+        ("(p^(10*(-1)^(1/2)))^(1/2)", "(p^(10*(-1)^(1/2)))^(1/2)"),
+    ];
+    for (src, expected) in cases {
+        let src = format!("sym p: Positive, r: Real, a; {src}");
+        assert_eq!(run(&src), expected, "{src}");
+    }
+}
+
+// --- Exact numbers outside the f64 range combined with floats ---
+
+#[test]
+fn exact_numbers_outside_the_float_range_keep_their_value() {
+    let exact = [
+        ("0.0 * 10^400", "0.0"),
+        ("1.0 / 10^(-400)", "1.0e400"),
+        ("10^400 * 1.0", "1.0e400"),
+        ("10^400 + 0.5", "1.0e400"),
+        ("10^(-400) * 1.0 == 0.0", "false"),
+        ("mod(5.0, 10^400)", "5.0"),
+        ("atan2(10^400, -1.0) == atan2(1.0, 0.0)", "true"),
+        ("agm(10^400, 1.0) > 10^300", "true"),
+        // In range, results are still plain `f64`s.
+        ("10^300 * 0.5 == 5e299", "true"),
+        ("1/3 * 3.0", "1.0"),
+    ];
+    for (src, expected) in exact {
+        assert_eq!(run(src), expected, "{src}");
+    }
+    // `1e200` is not exactly `10^200`, so allow for rounding.
+    for src in ["10^400 / 1e200", "(10^400)^0.5"] {
+        assert_eq!(run(&format!("abs({src} / 10^200 - 1) < 1e-15")), "true", "{src}");
+    }
+}
+
+// --- Flattening to a limited depth ---
+
+#[test]
+fn flatten_depth_does_not_depend_on_matrix_packing() {
+    let cases = [
+        ("flatten([[[1, 2], [3, 4]], [5]], depth: 1)", "[[1, 2], [3, 4], 5]"),
+        ("flatten([[[1, 2], [3]], [5]], depth: 1)", "[[1, 2], [3], 5]"),
+        ("flatten([[[1], [2, 3]], [[4], [5]]], depth: 1)", "[[1], [2, 3], [4], [5]]"),
+        ("flatten([[[1, 2], [3, 4]], [5]], depth: 2)", "[1, 2, 3, 4, 5]"),
+        ("flatten([[[[1, 2], [3, 4]]], [5]], depth: 1)", "[[[1, 2], [3, 4]], 5]"),
+        ("flatten([[[[1, 2], [3, 4]]], [5]], depth: 2)", "[[1, 2], [3, 4], 5]"),
+        ("flatten([[[\"a\", x], [1, 2]], [0.5]], depth: 1)", "[[\"a\", x], [1, 2], 0.5]"),
+        ("flatten([take([1, [2]], 1), [3]], depth: 1)", "[1, 3]"),
+    ];
+    for (src, expected) in cases {
+        assert_eq!(run(&format!("sym x; {src}")), expected, "{src}");
+    }
+}
