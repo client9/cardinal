@@ -1168,6 +1168,71 @@ impl DagArena {
         self.list_gather_indices(id, &indices)
     }
 
+    /// 1-based character access `s[i]` returning a length-1 `Str` (`SPEC.md` §4.1 & §4.2).
+    pub fn str_get_1based(&mut self, id: crate::StrId, index: i64) -> Result<Value, EvalError> {
+        let len = self.str_char_len(id);
+        if index < 1 || (index as usize) > len {
+            return Err(EvalError::OneBasedIndexOutOfBounds { index, len });
+        }
+        Ok(self.intern_str_char_slice(id, (index as usize) - 1, 1))
+    }
+
+    /// Zero-copy `O(1)` 1-based inclusive character slice `s[start..end]` (`SPEC.md` §4.2):
+    /// Returns `""` when `start > end`, and bounds-checks `1 <= start <= end <= len` otherwise.
+    pub fn str_slice_1based_zero_copy(
+        &mut self,
+        id: crate::StrId,
+        start: i64,
+        end: i64,
+    ) -> Result<Value, EvalError> {
+        let len = self.str_char_len(id);
+        let (s0, count) = resolve_1based_unit_range(start, end, len)?;
+        Ok(self.intern_str_char_slice(id, s0, count))
+    }
+
+    /// Gather slice `s[[i_1, i_2, ...]]` picking 1-based Unicode scalar values (`SPEC.md` §4.2).
+    pub fn str_gather_1based(
+        &mut self,
+        id: crate::StrId,
+        idx_list: ListId,
+    ) -> Result<Value, EvalError> {
+        let indices = self.extract_1d_index_vec(idx_list)?;
+        self.str_gather_indices(id, &indices)
+    }
+
+    fn str_gather_indices(
+        &mut self,
+        id: crate::StrId,
+        indices: &[i64],
+    ) -> Result<Value, EvalError> {
+        let len = self.str_char_len(id);
+        for &idx in indices {
+            if idx < 1 || (idx as usize) > len {
+                return Err(EvalError::OneBasedIndexOutOfBounds { index: idx, len });
+            }
+        }
+        if indices.is_empty() {
+            return Ok(self.intern_str(""));
+        }
+        if self.strings[id.0 as usize].is_ascii() {
+            let bytes = self.strings[id.0 as usize].as_str().as_bytes();
+            let mut out = Vec::with_capacity(indices.len());
+            for &i in indices {
+                out.push(bytes[(i as usize) - 1]);
+            }
+            let s = std::str::from_utf8(&out).expect("ASCII bytes are valid UTF-8");
+            Ok(self.intern_str(s))
+        } else {
+            let mut out = String::with_capacity(indices.len() * 2);
+            for &i in indices {
+                let idx0 = (i as usize) - 1;
+                let (b0, b1) = self.strings[id.0 as usize].char_byte_range_0based(idx0, idx0 + 1);
+                out.push_str(&self.strings[id.0 as usize].as_str()[b0..b1]);
+            }
+            Ok(self.intern_str(&out))
+        }
+    }
+
     pub(crate) fn extract_1d_index_vec(&self, idx_list: ListId) -> Result<Vec<i64>, EvalError> {
         match self.list_buffer(idx_list) {
             ListBuffer::DenseInt(sb) => Ok(sb.as_slice().to_vec()),
@@ -1251,6 +1316,11 @@ impl DagArena {
         }
         if indices.len() == 1 {
             return self.index(target, indices[0]);
+        }
+        if matches!(target, Value::Str(_)) {
+            return Err(EvalError::TypeError(
+                "cannot index 1D `Str` with multiple axes",
+            ));
         }
 
         // Validate index types upfront and detect whether any index is symbolic (`Sym` / `Expr`).
@@ -1380,8 +1450,32 @@ impl DagArena {
         if specs.is_empty() {
             return Ok(target);
         }
+        if let Value::Str(sid) = target {
+            if specs.len() > 1 {
+                return Err(EvalError::TypeError(
+                    "cannot index 1D `Str` with multiple axes",
+                ));
+            }
+            return match &specs[0] {
+                IndexSpec::Index(idx) => self.str_get_1based(sid, *idx),
+                IndexSpec::All => Ok(target),
+                IndexSpec::Range { start, end } => {
+                    self.str_slice_1based_zero_copy(sid, *start, *end)
+                }
+                IndexSpec::SteppedRange { start, end, step } => {
+                    let len = self.str_char_len(sid);
+                    let (s0, count) = resolve_1based_stepped_range(*start, *end, *step, len)?;
+                    let mut indices = Vec::with_capacity(count);
+                    for k in 0..count {
+                        indices.push(((s0 as i64) + 1) + (k as i64) * (*step));
+                    }
+                    self.str_gather_indices(sid, &indices)
+                }
+                IndexSpec::Gather(indices) => self.str_gather_indices(sid, indices),
+            };
+        }
         let Value::List(lid) = target else {
-            return Err(EvalError::TypeError("slice_nd requires a List target"));
+            return Err(EvalError::TypeError("slice_nd requires a List or Str target"));
         };
 
         // `O(1)` strided view path on packed `Tensor*` when no `Gather` spec is used and `specs.len() <= rank`:
@@ -1637,8 +1731,16 @@ impl DagArena {
         }
 
         // Lift symbolic target or symbolic index/range bounds to `Expr(Index(target, ...))`:
+        if matches!(target, Value::Str(_)) && args.len() > 1 {
+            return Err(EvalError::TypeError(
+                "cannot index 1D `Str` with multiple axes",
+            ));
+        }
         if matches!(target, Value::Sym(_) | Value::Expr(_)) || any_symbolic_arg {
-            if !matches!(target, Value::Sym(_) | Value::Expr(_) | Value::List(_)) {
+            if !matches!(
+                target,
+                Value::Sym(_) | Value::Expr(_) | Value::List(_) | Value::Str(_)
+            ) {
                 return Err(EvalError::TypeError("value is not indexable"));
             }
             let mut raw_args = Vec::with_capacity(1 + args.len());
@@ -1657,6 +1759,7 @@ impl DagArena {
                             Value::List(lid) if ax < self.lists[lid.0 as usize].buffer.rank() => {
                                 Value::Int(self.lists[lid.0 as usize].buffer.shape()[ax] as i64)
                             }
+                            Value::Str(sid) if ax == 0 => Value::Int(self.str_char_len(sid) as i64),
                             _ => self.end_sentinel(),
                         };
                         self.intern_raw(HeadId::RANGE, vec![Value::Int(1), end_v])
@@ -1666,6 +1769,31 @@ impl DagArena {
                 raw_args.push(lowered);
             }
             return self.intern_raw(HeadId::INDEX, raw_args).map(Value::Expr);
+        }
+
+        if let Value::Str(sid) = target {
+            return match args[0] {
+                IndexArg::Scalar(v) => self.index(target, v),
+                IndexArg::Range { start, stop } => {
+                    let a = validate_int_or_sym_bound(self, start)?.unwrap();
+                    let b = validate_int_or_sym_bound(self, stop)?.unwrap();
+                    self.str_slice_1based_zero_copy(sid, a, b)
+                }
+                IndexArg::All => Ok(target),
+                IndexArg::SteppedRange { start, stop, step } => {
+                    let a = validate_int_or_sym_bound(self, start)?.unwrap();
+                    let b = validate_int_or_sym_bound(self, stop)?.unwrap();
+                    let s = validate_int_or_sym_bound(self, step)?.unwrap();
+                    self.slice_nd(
+                        target,
+                        &[IndexSpec::SteppedRange {
+                            start: a,
+                            end: b,
+                            step: s,
+                        }],
+                    )
+                }
+            };
         }
 
         let Value::List(lid) = target else {
@@ -1824,13 +1952,23 @@ impl DagArena {
                     Ok(self.make_list(out_rows))
                 }
             }
+            Value::Str(sid) => {
+                if rem_arity > 1 {
+                    return Err(EvalError::TypeError(
+                        "cannot index 1D `Str` with multiple axes",
+                    ));
+                }
+                let end_val = Value::Int(self.str_char_len(sid) as i64);
+                let arg0 = eval_axis(self, base_axis, end_val)?;
+                self.index_args(target, std::slice::from_ref(&arg0))
+            }
             _ => Err(EvalError::TypeError("value is not indexable")),
         }
     }
 
     // --- Functional Structural Updates (`part`, `set_part`, `update_part`) & AST Inspection ---
 
-    /// Uniform 1-based structural traversal across `List`, packed `Tensor*`, and `Expr` (`SPEC.md` §4.2).
+    /// Uniform 1-based structural traversal across `List`, packed `Tensor*`, `Str`, and `Expr` (`SPEC.md` §4.2).
     pub fn part(&mut self, val: Value, path: &[i64]) -> Result<Value, EvalError> {
         let mut cur = val;
         let mut idx = 0usize;
@@ -1838,6 +1976,15 @@ impl DagArena {
             match cur {
                 Value::Expr(eid) => {
                     cur = self.expr_arg_1based(eid, path[idx])?;
+                    idx += 1;
+                }
+                Value::Str(sid) => {
+                    if idx + 1 < path.len() {
+                        return Err(EvalError::TypeError(
+                            "cannot traverse deeper than character level inside `Str`",
+                        ));
+                    }
+                    cur = self.str_get_1based(sid, path[idx])?;
                     idx += 1;
                 }
                 Value::List(lid) => {
@@ -1926,6 +2073,43 @@ impl DagArena {
                 self.app_with_kwargs(head, new_args, orig_kwargs)
             }
             Value::List(lid) => self.set_part_list(lid, path, new_val),
+            Value::Str(sid) => {
+                if path.len() > 1 {
+                    return Err(EvalError::TypeError(
+                        "cannot set_part deeper than character level inside `Str`",
+                    ));
+                }
+                let idx1 = path[0];
+                let len = self.str_char_len(sid);
+                if idx1 < 1 || (idx1 as usize) > len {
+                    return Err(EvalError::OneBasedIndexOutOfBounds { index: idx1, len });
+                }
+                let Value::Str(rep_sid) = new_val else {
+                    return Err(EvalError::TypeError(
+                        "`set_part` replacement inside `Str` must be a single-character `Str`",
+                    ));
+                };
+                if self.str_char_len(rep_sid) != 1 {
+                    return Err(EvalError::DomainError(
+                        "`set_part` replacement inside `Str` must have length 1",
+                    ));
+                }
+                let pos0 = (idx1 as usize) - 1;
+                let (b0, b1) =
+                    self.strings[sid.0 as usize].char_byte_range_0based(pos0, pos0 + 1);
+                let same = &self.strings[sid.0 as usize].as_str()[b0..b1]
+                    == self.strings[rep_sid.0 as usize].as_str();
+                if same {
+                    return Ok(target);
+                }
+                let orig_s = self.strings[sid.0 as usize].as_str().to_string();
+                let rep_s = self.strings[rep_sid.0 as usize].as_str().to_string();
+                let mut rebuilt = String::with_capacity(orig_s.len() - (b1 - b0) + rep_s.len());
+                rebuilt.push_str(&orig_s[..b0]);
+                rebuilt.push_str(&rep_s);
+                rebuilt.push_str(&orig_s[b1..]);
+                Ok(self.intern_str(&rebuilt))
+            }
             _ => Err(EvalError::TypeError(
                 "cannot set_part inside an atomic value",
             )),
@@ -3010,9 +3194,9 @@ impl DagArena {
         Ok(memo[&root_id])
     }
 
-    /// `chunk(xs, size, step)` (`SPEC.md` §4.3):
-    /// - Zero-copy `StridedBuf` view when partitioning/windowing uniform chunks over 1D buffers!
-    /// - Zero-copy `SliceBuf` sub-views when `step.is_none()` leaves a shorter trailing chunk.
+    /// `chunk(xs_or_str, size, step)` (`SPEC.md` §4.3):
+    /// - Zero-copy `StridedBuf` view when partitioning/windowing uniform chunks over 1D numeric/generic buffers!
+    /// - Zero-copy `SliceBuf` / `StrEntry` sub-views on remainder chunks and `Str` inputs!
     pub fn chunk(
         &mut self,
         val: Value,
@@ -3022,8 +3206,36 @@ impl DagArena {
         if size == 0 || step == Some(0) {
             return Err(EvalError::DomainError("`chunk` size and step must be >= 1"));
         }
+        if let Value::Str(sid) = val {
+            let len = self.str_char_len(sid);
+            if len == 0 {
+                return Ok(self.make_list(Vec::new()));
+            }
+            let st = step.unwrap_or(size);
+            if step.is_some() {
+                if len < size {
+                    return Ok(self.make_list(Vec::new()));
+                }
+                let num_windows = (len - size) / st + 1;
+                let mut windows = Vec::with_capacity(num_windows);
+                let mut pos0 = 0usize;
+                for _ in 0..num_windows {
+                    windows.push(self.intern_str_char_slice(sid, pos0, size));
+                    pos0 += st;
+                }
+                return Ok(self.make_list(windows));
+            }
+            let mut chunks = Vec::with_capacity(len.div_ceil(size));
+            let mut pos0 = 0usize;
+            while pos0 < len {
+                let win = size.min(len - pos0);
+                chunks.push(self.intern_str_char_slice(sid, pos0, win));
+                pos0 += size;
+            }
+            return Ok(self.make_list(chunks));
+        }
         let Value::List(lid) = val else {
-            return Err(EvalError::TypeError("`chunk` requires a `List`"));
+            return Err(EvalError::TypeError("`chunk` requires a `List` or `Str`"));
         };
         let len = self.lists[lid.0 as usize].buffer.len();
         if len == 0 {
@@ -3659,47 +3871,76 @@ impl DagArena {
         )
     }
 
-    /// `zip(lists)` (`SPEC.md` §4.3): zips `lists` up to minimum length (auto-packing rectangular tuples!).
+    /// `zip(seqs)` (`SPEC.md` §4.3): zips 1D `List`s and/or `Str`s up to minimum length (auto-packing rectangular tuples!).
     pub fn zip(&mut self, lists: &[Value]) -> Result<Value, EvalError> {
         if lists.is_empty() {
             return Ok(self.make_list(Vec::new()));
         }
-        let mut lids = Vec::with_capacity(lists.len());
         let mut min_len = usize::MAX;
         for &lv in lists {
-            let Value::List(lid) = lv else {
-                return Err(EvalError::TypeError("`zip` arguments must all be `List`s"));
+            let l = match lv {
+                Value::List(lid) => self.lists[lid.0 as usize].buffer.len(),
+                Value::Str(sid) => self.str_char_len(sid),
+                _ => {
+                    return Err(EvalError::TypeError(
+                        "`zip` arguments must all be `List`s or `Str`s",
+                    ))
+                }
             };
-            min_len = min_len.min(self.lists[lid.0 as usize].buffer.len());
-            lids.push(lid);
+            min_len = min_len.min(l);
         }
         if min_len == 0 {
             return Ok(self.make_list(Vec::new()));
         }
-        let k = lids.len();
+        let seqs = lists.to_vec();
+        let k = seqs.len();
         self.tabulate(&[min_len, k], |arena, coords| {
             let row0 = (coords[0] as usize) - 1;
             let col0 = (coords[1] as usize) - 1;
-            Ok(arena.list_elem_0based(lids[col0], row0))
+            match seqs[col0] {
+                Value::List(lid) => Ok(arena.list_elem_0based(lid, row0)),
+                Value::Str(sid) => Ok(arena.intern_str_char_slice(sid, row0, 1)),
+                _ => unreachable!(),
+            }
         })
     }
 
-    /// `zip_with(a, b, f)` (`SPEC.md` §4.3): combines `a` and `b` elementwise in a single pre-allocated pass.
+    /// `zip_with(a, b, f)` (`SPEC.md` §4.3): combines two `List`/`Str` sequences elementwise in a single pre-allocated pass.
     pub fn zip_with<F>(&mut self, a: Value, b: Value, mut f: F) -> Result<Value, EvalError>
     where
         F: FnMut(&mut DagArena, Value, Value) -> Result<Value, EvalError>,
     {
-        let (Value::List(la), Value::List(lb)) = (a, b) else {
-            return Err(EvalError::TypeError("`zip_with` expects two `List`s"));
+        let len_a = match a {
+            Value::List(la) => self.lists[la.0 as usize].buffer.len(),
+            Value::Str(sa) => self.str_char_len(sa),
+            _ => {
+                return Err(EvalError::TypeError(
+                    "`zip_with` expects `List` or `Str` sequences",
+                ))
+            }
         };
-        let n = self.lists[la.0 as usize]
-            .buffer
-            .len()
-            .min(self.lists[lb.0 as usize].buffer.len());
+        let len_b = match b {
+            Value::List(lb) => self.lists[lb.0 as usize].buffer.len(),
+            Value::Str(sb) => self.str_char_len(sb),
+            _ => {
+                return Err(EvalError::TypeError(
+                    "`zip_with` expects `List` or `Str` sequences",
+                ))
+            }
+        };
+        let n = len_a.min(len_b);
         let mut acc = ElementsAcc::with_capacity(n);
         for i in 0..n {
-            let va = self.list_elem_0based(la, i);
-            let vb = self.list_elem_0based(lb, i);
+            let va = match a {
+                Value::List(la) => self.list_elem_0based(la, i),
+                Value::Str(sa) => self.intern_str_char_slice(sa, i, 1),
+                _ => unreachable!(),
+            };
+            let vb = match b {
+                Value::List(lb) => self.list_elem_0based(lb, i),
+                Value::Str(sb) => self.intern_str_char_slice(sb, i, 1),
+                _ => unreachable!(),
+            };
             acc.push(f(self, va, vb)?);
         }
         Ok(acc.finish_1d(self))
@@ -3749,21 +3990,32 @@ impl DagArena {
         })
     }
 
-    /// `map(list, f)` (`SPEC.md` §4.3, Architecture §6.3): maps `f` across top-level elements/rows.
+    /// `map(seq, f)` (`SPEC.md` §4.3): maps `f` across top-level `List` elements/rows or `Str` characters, returning a `List`.
     pub fn map<F>(&mut self, list: Value, mut f: F) -> Result<Value, EvalError>
     where
         F: FnMut(&mut DagArena, Value) -> Result<Value, EvalError>,
     {
-        let Value::List(lid) = list else {
-            return Err(EvalError::TypeError("`map` requires a `List`"));
-        };
-        let n = self.lists[lid.0 as usize].buffer.len();
-        let mut acc = ElementsAcc::with_capacity(n);
-        for i in 0..n {
-            let elem = self.list_elem_0based(lid, i);
-            acc.push(f(self, elem)?);
+        match list {
+            Value::List(lid) => {
+                let n = self.lists[lid.0 as usize].buffer.len();
+                let mut acc = ElementsAcc::with_capacity(n);
+                for i in 0..n {
+                    let elem = self.list_elem_0based(lid, i);
+                    acc.push(f(self, elem)?);
+                }
+                Ok(acc.finish_1d(self))
+            }
+            Value::Str(sid) => {
+                let n = self.str_char_len(sid);
+                let mut acc = ElementsAcc::with_capacity(n);
+                for i in 0..n {
+                    let ch = self.intern_str_char_slice(sid, i, 1);
+                    acc.push(f(self, ch)?);
+                }
+                Ok(acc.finish_1d(self))
+            }
+            _ => Err(EvalError::TypeError("`map` requires a `List` or `Str`")),
         }
-        Ok(acc.finish_1d(self))
     }
 
     pub fn map_callable(&mut self, list: Value, callable: Value) -> Result<Value, EvalError> {
@@ -3874,23 +4126,39 @@ impl DagArena {
         })
     }
 
-    /// `filter(list, pred)` (`SPEC.md` §4.3).
+    /// `filter(seq, pred)` (`SPEC.md` §4.3): filters `List -> List` or `Str -> Str`.
     pub fn filter<P>(&mut self, list: Value, mut pred: P) -> Result<Value, EvalError>
     where
         P: FnMut(&mut DagArena, Value) -> Result<bool, EvalError>,
     {
-        let Value::List(lid) = list else {
-            return Err(EvalError::TypeError("`filter` requires a `List`"));
-        };
-        let n = self.lists[lid.0 as usize].buffer.len();
-        let mut acc = ElementsAcc::with_capacity(n);
-        for i in 0..n {
-            let elem = self.list_elem_0based(lid, i);
-            if pred(self, elem)? {
-                acc.push(elem);
+        match list {
+            Value::List(lid) => {
+                let n = self.lists[lid.0 as usize].buffer.len();
+                let mut acc = ElementsAcc::with_capacity(n);
+                for i in 0..n {
+                    let elem = self.list_elem_0based(lid, i);
+                    if pred(self, elem)? {
+                        acc.push(elem);
+                    }
+                }
+                Ok(acc.finish_1d(self))
             }
+            Value::Str(sid) => {
+                let n = self.str_char_len(sid);
+                let mut kept = String::with_capacity(self.strings[sid.0 as usize].key.byte_len);
+                for i in 0..n {
+                    let ch_val = self.intern_str_char_slice(sid, i, 1);
+                    if pred(self, ch_val)? {
+                        let Value::Str(csid) = ch_val else {
+                            unreachable!()
+                        };
+                        kept.push_str(self.resolve_str(csid));
+                    }
+                }
+                Ok(self.intern_str(&kept))
+            }
+            _ => Err(EvalError::TypeError("`filter` requires a `List` or `Str`")),
         }
-        Ok(acc.finish_1d(self))
     }
 
     pub fn filter_callable(&mut self, list: Value, callable: Value) -> Result<Value, EvalError> {
@@ -3905,20 +4173,30 @@ impl DagArena {
         })
     }
 
-    /// `fold(list, init, f)` (`SPEC.md` §4.3).
+    /// `fold(seq, init, f)` (`SPEC.md` §4.3): left fold over `List` or `Str`.
     pub fn fold<F>(&mut self, list: Value, mut acc: Value, mut f: F) -> Result<Value, EvalError>
     where
         F: FnMut(&mut DagArena, Value, Value) -> Result<Value, EvalError>,
     {
-        let Value::List(lid) = list else {
-            return Err(EvalError::TypeError("`fold` requires a `List`"));
-        };
-        let n = self.lists[lid.0 as usize].buffer.len();
-        for i in 0..n {
-            let elem = self.list_elem_0based(lid, i);
-            acc = f(self, acc, elem)?;
+        match list {
+            Value::List(lid) => {
+                let n = self.lists[lid.0 as usize].buffer.len();
+                for i in 0..n {
+                    let elem = self.list_elem_0based(lid, i);
+                    acc = f(self, acc, elem)?;
+                }
+                Ok(acc)
+            }
+            Value::Str(sid) => {
+                let n = self.str_char_len(sid);
+                for i in 0..n {
+                    let elem = self.intern_str_char_slice(sid, i, 1);
+                    acc = f(self, acc, elem)?;
+                }
+                Ok(acc)
+            }
+            _ => Err(EvalError::TypeError("`fold` requires a `List` or `Str`")),
         }
-        Ok(acc)
     }
 
     pub fn fold_callable(
@@ -3932,22 +4210,34 @@ impl DagArena {
         })
     }
 
-    /// `scan(list, init, f)` (`SPEC.md` §4.3): prefix scan returning `[acc_1, acc_2, ..., acc_n]`.
+    /// `scan(seq, init, f)` (`SPEC.md` §4.3): prefix scan over `List` or `Str` returning `[acc_1, acc_2, ..., acc_n]`.
     pub fn scan<F>(&mut self, list: Value, mut state: Value, mut f: F) -> Result<Value, EvalError>
     where
         F: FnMut(&mut DagArena, Value, Value) -> Result<Value, EvalError>,
     {
-        let Value::List(lid) = list else {
-            return Err(EvalError::TypeError("`scan` requires a `List`"));
-        };
-        let n = self.lists[lid.0 as usize].buffer.len();
-        let mut out = ElementsAcc::with_capacity(n);
-        for i in 0..n {
-            let elem = self.list_elem_0based(lid, i);
-            state = f(self, state, elem)?;
-            out.push(state);
+        match list {
+            Value::List(lid) => {
+                let n = self.lists[lid.0 as usize].buffer.len();
+                let mut out = ElementsAcc::with_capacity(n);
+                for i in 0..n {
+                    let elem = self.list_elem_0based(lid, i);
+                    state = f(self, state, elem)?;
+                    out.push(state);
+                }
+                Ok(out.finish_1d(self))
+            }
+            Value::Str(sid) => {
+                let n = self.str_char_len(sid);
+                let mut out = ElementsAcc::with_capacity(n);
+                for i in 0..n {
+                    let elem = self.intern_str_char_slice(sid, i, 1);
+                    state = f(self, state, elem)?;
+                    out.push(state);
+                }
+                Ok(out.finish_1d(self))
+            }
+            _ => Err(EvalError::TypeError("`scan` requires a `List` or `Str`")),
         }
-        Ok(out.finish_1d(self))
     }
 
     pub fn scan_callable(
@@ -3959,6 +4249,583 @@ impl DagArena {
         self.scan(list, init, |arena, state, elem| {
             arena.call_callable(callable, &[state, elem], &[])
         })
+    }
+
+    // --- Unified `List` & `Str` Sequence Operations & Same-Head `join` (`SPEC.md` §4.3) ---
+
+    /// `first(seq)` -> `seq[1]` on `List` or `Str`.
+    pub fn seq_first(&mut self, seq: Value) -> Result<Value, EvalError> {
+        match seq {
+            Value::List(lid) => self.list_get_1based(lid, 1),
+            Value::Str(sid) => self.str_get_1based(sid, 1),
+            _ => Err(EvalError::TypeError("`first` requires a `List` or `Str`")),
+        }
+    }
+
+    /// `last(seq)` -> `seq[end]` on `List` or `Str`.
+    pub fn seq_last(&mut self, seq: Value) -> Result<Value, EvalError> {
+        match seq {
+            Value::List(lid) => {
+                let len = self.lists[lid.0 as usize].buffer.len();
+                if len == 0 {
+                    return Err(EvalError::OneBasedIndexOutOfBounds { index: 1, len: 0 });
+                }
+                self.list_get_1based(lid, len as i64)
+            }
+            Value::Str(sid) => {
+                let len = self.str_char_len(sid);
+                if len == 0 {
+                    return Err(EvalError::OneBasedIndexOutOfBounds { index: 1, len: 0 });
+                }
+                self.str_get_1based(sid, len as i64)
+            }
+            _ => Err(EvalError::TypeError("`last` requires a `List` or `Str`")),
+        }
+    }
+
+    /// `rest(seq)` -> zero-copy `seq[2..end]` on non-empty `List` or `Str`.
+    pub fn seq_rest(&mut self, seq: Value) -> Result<Value, EvalError> {
+        match seq {
+            Value::List(lid) => {
+                let len = self.lists[lid.0 as usize].buffer.len();
+                if len == 0 {
+                    return Err(EvalError::OneBasedIndexOutOfBounds { index: 1, len: 0 });
+                }
+                self.list_slice_1based_zero_copy(lid, 2, len as i64)
+            }
+            Value::Str(sid) => {
+                let len = self.str_char_len(sid);
+                if len == 0 {
+                    return Err(EvalError::OneBasedIndexOutOfBounds { index: 1, len: 0 });
+                }
+                self.str_slice_1based_zero_copy(sid, 2, len as i64)
+            }
+            _ => Err(EvalError::TypeError("`rest` requires a `List` or `Str`")),
+        }
+    }
+
+    /// `take(seq, n)`: zero-copy prefix (`n >= 0`) or suffix (`n < 0`) of length `|n|` on `List` or `Str`.
+    pub fn seq_take(&mut self, seq: Value, n: i64) -> Result<Value, EvalError> {
+        let k = usize::try_from(n.unsigned_abs()).map_err(|_| EvalError::IntegerOverflow)?;
+        match seq {
+            Value::List(lid) => {
+                let len = self.lists[lid.0 as usize].buffer.len();
+                if k > len {
+                    return Err(EvalError::OneBasedIndexOutOfBounds { index: n, len });
+                }
+                if n >= 0 {
+                    self.list_slice_1based_zero_copy(lid, 1, k as i64)
+                } else {
+                    self.list_slice_1based_zero_copy(lid, ((len - k) + 1) as i64, len as i64)
+                }
+            }
+            Value::Str(sid) => {
+                let len = self.str_char_len(sid);
+                if k > len {
+                    return Err(EvalError::OneBasedIndexOutOfBounds { index: n, len });
+                }
+                let start0 = if n >= 0 { 0 } else { len - k };
+                Ok(self.intern_str_char_slice(sid, start0, k))
+            }
+            _ => Err(EvalError::TypeError("`take` requires a `List` or `Str`")),
+        }
+    }
+
+    /// `drop(seq, n)`: zero-copy slice dropping first `n` (`n >= 0`) or last `|n|` (`n < 0`) items on `List` or `Str`.
+    pub fn seq_drop(&mut self, seq: Value, n: i64) -> Result<Value, EvalError> {
+        let k = usize::try_from(n.unsigned_abs()).map_err(|_| EvalError::IntegerOverflow)?;
+        match seq {
+            Value::List(lid) => {
+                let len = self.lists[lid.0 as usize].buffer.len();
+                if k > len {
+                    return Err(EvalError::OneBasedIndexOutOfBounds { index: n, len });
+                }
+                if n >= 0 {
+                    self.list_slice_1based_zero_copy(lid, (k + 1) as i64, len as i64)
+                } else {
+                    self.list_slice_1based_zero_copy(lid, 1, (len - k) as i64)
+                }
+            }
+            Value::Str(sid) => {
+                let len = self.str_char_len(sid);
+                if k > len {
+                    return Err(EvalError::OneBasedIndexOutOfBounds { index: n, len });
+                }
+                let start0 = if n >= 0 { k } else { 0 };
+                Ok(self.intern_str_char_slice(sid, start0, len - k))
+            }
+            _ => Err(EvalError::TypeError("`drop` requires a `List` or `Str`")),
+        }
+    }
+
+    /// `reverse(seq)`: reverses top-level `List` elements (zero-copy negative-stride view on `Tensor*`) or `Str` characters.
+    pub fn seq_reverse(&mut self, seq: Value) -> Result<Value, EvalError> {
+        match seq {
+            Value::List(lid) => {
+                let len = self.lists[lid.0 as usize].buffer.len();
+                if len <= 1 {
+                    return Ok(seq);
+                }
+                self.slice_nd(
+                    seq,
+                    &[IndexSpec::SteppedRange {
+                        start: len as i64,
+                        end: 1,
+                        step: -1,
+                    }],
+                )
+            }
+            Value::Str(sid) => {
+                if self.str_char_len(sid) <= 1 {
+                    return Ok(seq);
+                }
+                if self.strings[sid.0 as usize].is_ascii() {
+                    let mut bytes = self.strings[sid.0 as usize].as_str().as_bytes().to_vec();
+                    bytes.reverse();
+                    let s = std::str::from_utf8(&bytes).expect("ASCII bytes are valid UTF-8");
+                    Ok(self.intern_str(s))
+                } else {
+                    let rev: String = self.strings[sid.0 as usize].as_str().chars().rev().collect();
+                    Ok(self.intern_str(&rev))
+                }
+            }
+            _ => Err(EvalError::TypeError("`reverse` requires a `List` or `Str`")),
+        }
+    }
+
+    /// Same-head `join` (`SPEC.md` §4.3 — strictly no automatic string coercion):
+    /// Joins `items` sharing the exact same head (`Str`, `List`, or `Expr(h)`), optionally interspersing `sep` of that same head.
+    pub fn seq_join(
+        &mut self,
+        items: &[Value],
+        sep_opt: Option<Value>,
+    ) -> Result<Value, EvalError> {
+        #[derive(Copy, Clone, Eq, PartialEq)]
+        enum JoinKind {
+            Str,
+            List,
+            Expr(HeadId),
+        }
+
+        let classify = |arena: &DagArena, v: Value| -> Result<JoinKind, EvalError> {
+            match v {
+                Value::Str(_) => Ok(JoinKind::Str),
+                Value::List(_) => Ok(JoinKind::List),
+                Value::Expr(eid) => {
+                    if !arena.kwargs_of(eid).is_empty() {
+                        return Err(EvalError::DomainError(
+                            "`join` on `Expr` nodes requires positional-only expressions",
+                        ));
+                    }
+                    Ok(JoinKind::Expr(arena.node(eid).head))
+                }
+                _ => Err(EvalError::TypeError(
+                    "`join` expects `Str`, `List`, or `Expr` items with the same head (no automatic coercion; use `map(_, to_str)` first)",
+                )),
+            }
+        };
+
+        let Some(anchor) = items.first().copied().or(sep_opt) else {
+            return Err(EvalError::DomainError(
+                "`join` on an empty list requires `sep` to disambiguate output type (e.g. `sep: \"\"` or `sep: []`)",
+            ));
+        };
+        let target_kind = classify(self, anchor)?;
+        for &it in items {
+            if classify(self, it)? != target_kind {
+                return Err(EvalError::TypeError(
+                    "all items passed to `join` must share the exact same head/type",
+                ));
+            }
+        }
+        if let Some(sep) = sep_opt {
+            if classify(self, sep)? != target_kind {
+                return Err(EvalError::TypeError(
+                    "`join` `sep` must have the exact same head/type as the joined items",
+                ));
+            }
+        }
+
+        match target_kind {
+            JoinKind::Str => {
+                if items.is_empty() {
+                    return Ok(self.intern_str(""));
+                }
+                if items.len() == 1 {
+                    return Ok(items[0]);
+                }
+                let sep_sid_opt = sep_opt.map(|v| match v {
+                    Value::Str(s) => s,
+                    _ => unreachable!(),
+                });
+                let sep_b_len = sep_sid_opt
+                    .map(|s| self.strings[s.0 as usize].key.byte_len)
+                    .unwrap_or(0);
+                let mut total_bytes = sep_b_len.saturating_mul(items.len() - 1);
+                for &it in items {
+                    let Value::Str(sid) = it else { unreachable!() };
+                    total_bytes = total_bytes
+                        .checked_add(self.strings[sid.0 as usize].key.byte_len)
+                        .ok_or(EvalError::IntegerOverflow)?;
+                }
+                let mut buf = String::with_capacity(total_bytes);
+                for (i, &it) in items.iter().enumerate() {
+                    if i > 0 {
+                        if let Some(ssid) = sep_sid_opt {
+                            buf.push_str(self.strings[ssid.0 as usize].as_str());
+                        }
+                    }
+                    let Value::Str(sid) = it else { unreachable!() };
+                    buf.push_str(self.strings[sid.0 as usize].as_str());
+                }
+                Ok(self.intern_str(&buf))
+            }
+            JoinKind::List => {
+                if items.is_empty() {
+                    return Ok(self.make_list(Vec::new()));
+                }
+                if items.len() == 1 {
+                    return Ok(items[0]);
+                }
+                let sep_lid_opt = sep_opt.map(|v| match v {
+                    Value::List(l) => l,
+                    _ => unreachable!(),
+                });
+                let sep_elems = sep_lid_opt
+                    .map(|l| self.list_children_values(l))
+                    .unwrap_or_default();
+                let mut total_len = sep_elems.len().saturating_mul(items.len() - 1);
+                for &it in items {
+                    let Value::List(lid) = it else { unreachable!() };
+                    total_len = total_len
+                        .checked_add(self.lists[lid.0 as usize].buffer.len())
+                        .ok_or(EvalError::IntegerOverflow)?;
+                }
+                let mut acc = ElementsAcc::with_capacity(total_len);
+                for (i, &it) in items.iter().enumerate() {
+                    if i > 0 {
+                        for &se in &sep_elems {
+                            acc.push(se);
+                        }
+                    }
+                    let Value::List(lid) = it else { unreachable!() };
+                    let n = self.lists[lid.0 as usize].buffer.len();
+                    for j in 0..n {
+                        acc.push(self.list_elem_0based(lid, j));
+                    }
+                }
+                Ok(acc.finish_1d(self))
+            }
+            JoinKind::Expr(head) => {
+                if items.is_empty() {
+                    return self.app(head, Vec::new());
+                }
+                let sep_args: Vec<Value> = sep_opt
+                    .map(|v| match v {
+                        Value::Expr(eid) => self.args_of(eid).to_vec(),
+                        _ => unreachable!(),
+                    })
+                    .unwrap_or_default();
+                let mut joined_args = Vec::new();
+                for (i, &it) in items.iter().enumerate() {
+                    if i > 0 && !sep_args.is_empty() {
+                        joined_args.extend_from_slice(&sep_args);
+                    }
+                    let Value::Expr(eid) = it else { unreachable!() };
+                    joined_args.extend_from_slice(self.args_of(eid));
+                }
+                self.app(head, joined_args)
+            }
+        }
+    }
+
+    /// `pad_left` / `pad_right` across `Str` (default `pad: " "`) and `List` (explicit `pad` element).
+    pub fn seq_pad(
+        &mut self,
+        seq: Value,
+        width: usize,
+        pad_opt: Option<Value>,
+        left: bool,
+    ) -> Result<Value, EvalError> {
+        match seq {
+            Value::Str(sid) => {
+                let pad_char_str = match pad_opt {
+                    None => " ".to_string(),
+                    Some(Value::Str(psid)) => {
+                        if self.str_char_len(psid) != 1 {
+                            return Err(EvalError::DomainError(
+                                "string `pad` must be a single-character `Str`",
+                            ));
+                        }
+                        self.resolve_str(psid).to_string()
+                    }
+                    Some(_) => {
+                        return Err(EvalError::TypeError("string `pad` must be a `Str`"));
+                    }
+                };
+                let cur_len = self.str_char_len(sid);
+                if cur_len >= width {
+                    return Ok(seq);
+                }
+                let diff = width - cur_len;
+                let orig_b_len = self.strings[sid.0 as usize].key.byte_len;
+                let total_b = diff
+                    .checked_mul(pad_char_str.len())
+                    .and_then(|p| p.checked_add(orig_b_len))
+                    .ok_or(EvalError::IntegerOverflow)?;
+                let mut out = String::with_capacity(total_b);
+                if left {
+                    for _ in 0..diff {
+                        out.push_str(&pad_char_str);
+                    }
+                    out.push_str(self.strings[sid.0 as usize].as_str());
+                } else {
+                    out.push_str(self.strings[sid.0 as usize].as_str());
+                    for _ in 0..diff {
+                        out.push_str(&pad_char_str);
+                    }
+                }
+                Ok(self.intern_str(&out))
+            }
+            Value::List(lid) => {
+                let Some(pad_elem) = pad_opt else {
+                    return Err(EvalError::DomainError(
+                        "`pad_left` / `pad_right` on a `List` requires a `pad` element",
+                    ));
+                };
+                let cur_len = self.lists[lid.0 as usize].buffer.len();
+                if cur_len >= width {
+                    return Ok(seq);
+                }
+                let diff = width - cur_len;
+                let mut acc = ElementsAcc::with_capacity(width);
+                if left {
+                    for _ in 0..diff {
+                        acc.push(pad_elem);
+                    }
+                    for i in 0..cur_len {
+                        acc.push(self.list_elem_0based(lid, i));
+                    }
+                } else {
+                    for i in 0..cur_len {
+                        acc.push(self.list_elem_0based(lid, i));
+                    }
+                    for _ in 0..diff {
+                        acc.push(pad_elem);
+                    }
+                }
+                Ok(acc.finish_1d(self))
+            }
+            _ => Err(EvalError::TypeError(
+                "`pad_left` / `pad_right` requires a `List` or `Str`",
+            )),
+        }
+    }
+
+    /// `split(seq, sep?)`: splits `Str` (zero-copy `Arc<str>` windows; whitespace when `sep` omitted)
+    /// or `List` (zero-copy `SliceBuf` windows at elements `== sep`).
+    pub fn seq_split(
+        &mut self,
+        seq: Value,
+        sep_opt: Option<Value>,
+    ) -> Result<Value, EvalError> {
+        match seq {
+            Value::Str(sid) => match sep_opt {
+                None => {
+                    let ranges: Vec<(usize, usize)> = {
+                        let full = self.strings[sid.0 as usize].as_str();
+                        let base = full.as_ptr() as usize;
+                        full.split_whitespace()
+                            .map(|part| {
+                                let off = (part.as_ptr() as usize) - base;
+                                (off, off + part.len())
+                            })
+                            .collect()
+                    };
+                    let mut out = Vec::with_capacity(ranges.len());
+                    for (b0, b1) in ranges {
+                        out.push(self.intern_str_byte_slice(sid, b0, b1));
+                    }
+                    Ok(self.make_list(out))
+                }
+                Some(Value::Str(sep_sid)) => {
+                    if self.str_char_len(sep_sid) == 0 {
+                        return Err(EvalError::DomainError(
+                            "`split` separator string must be non-empty (use `chars(s)` to split into characters)",
+                        ));
+                    }
+                    let ranges: Vec<(usize, usize)> = {
+                        let full = self.strings[sid.0 as usize].as_str();
+                        let sep = self.strings[sep_sid.0 as usize].as_str();
+                        let sep_len = sep.len();
+                        let mut v = Vec::new();
+                        let mut last = 0usize;
+                        for (idx, _) in full.match_indices(sep) {
+                            v.push((last, idx));
+                            last = idx + sep_len;
+                        }
+                        v.push((last, full.len()));
+                        v
+                    };
+                    let mut out = Vec::with_capacity(ranges.len());
+                    for (b0, b1) in ranges {
+                        out.push(self.intern_str_byte_slice(sid, b0, b1));
+                    }
+                    Ok(self.make_list(out))
+                }
+                Some(_) => Err(EvalError::TypeError(
+                    "`split` separator on `Str` must be a `Str`",
+                )),
+            },
+            Value::List(lid) => {
+                let Some(delim) = sep_opt else {
+                    return Err(EvalError::ArityMismatch {
+                        callable: "split".to_string(),
+                        expected_min: 2,
+                        expected_max: Some(2),
+                        found: 1,
+                    });
+                };
+                let len = self.lists[lid.0 as usize].buffer.len();
+                let mut parts = Vec::new();
+                let mut seg_start_1based = 1i64;
+                for idx0 in 0..len {
+                    let elem = self.list_elem_0based(lid, idx0);
+                    if self.logical_eq(elem, delim) {
+                        let seg_end_1based = idx0 as i64;
+                        parts.push(self.list_slice_1based_zero_copy(
+                            lid,
+                            seg_start_1based,
+                            seg_end_1based,
+                        )?);
+                        seg_start_1based = (idx0 as i64) + 2;
+                    }
+                }
+                parts.push(self.list_slice_1based_zero_copy(
+                    lid,
+                    seg_start_1based,
+                    len as i64,
+                )?);
+                Ok(self.make_list(parts))
+            }
+            _ => Err(EvalError::TypeError("`split` requires a `List` or `Str`")),
+        }
+    }
+
+    /// `to_str(x)`: identity on `Value::Str`, `format_value` on all other values.
+    pub fn value_to_str(&mut self, val: Value) -> Value {
+        if matches!(val, Value::Str(_)) {
+            val
+        } else {
+            let formatted = self.format_value(val);
+            self.intern_str(&formatted)
+        }
+    }
+
+    /// `chars(s)`: splits `Str` into a `List` of length-1 `Str`s.
+    pub fn str_chars(&mut self, val: Value) -> Result<Value, EvalError> {
+        let Value::Str(sid) = val else {
+            return Err(EvalError::TypeError("`chars` requires a `Str`"));
+        };
+        let n = self.str_char_len(sid);
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            out.push(self.intern_str_char_slice(sid, i, 1));
+        }
+        Ok(self.make_list(out))
+    }
+
+    /// `bytes(s)`: extracts UTF-8 bytes (`0..=255`) of `Str` into a `DenseInt` list.
+    pub fn str_bytes(&mut self, val: Value) -> Result<Value, EvalError> {
+        let Value::Str(sid) = val else {
+            return Err(EvalError::TypeError("`bytes` requires a `Str`"));
+        };
+        let bytes: Vec<i64> = self.strings[sid.0 as usize]
+            .as_str()
+            .bytes()
+            .map(i64::from)
+            .collect();
+        if bytes.is_empty() {
+            Ok(self.make_list(Vec::new()))
+        } else {
+            Ok(self.alloc_dense_int(SliceBuf::new(bytes)))
+        }
+    }
+
+    /// `from_bytes(xs)`: validates UTF-8 bytes (`0..=255`) from a 1D integer list into `Str`.
+    pub fn str_from_bytes(&mut self, val: Value) -> Result<Value, EvalError> {
+        let Value::List(lid) = val else {
+            return Err(EvalError::TypeError(
+                "`from_bytes` requires a 1D integer `List`",
+            ));
+        };
+        if self.lists[lid.0 as usize].buffer.is_tensor() {
+            return Err(EvalError::TypeError(
+                "`from_bytes` requires a 1D integer `List`",
+            ));
+        }
+        let n = self.lists[lid.0 as usize].buffer.len();
+        let mut raw = Vec::with_capacity(n);
+        match &self.lists[lid.0 as usize].buffer {
+            ListBuffer::DenseInt(sb) => {
+                for &b in sb.as_slice() {
+                    let u = u8::try_from(b).map_err(|_| {
+                        EvalError::DomainError("`from_bytes` byte values must be in `0..=255`")
+                    })?;
+                    raw.push(u);
+                }
+            }
+            ListBuffer::Generic(sb) => {
+                for &v in sb.as_slice() {
+                    match v {
+                        Value::Int(b) => {
+                            let u = u8::try_from(b).map_err(|_| {
+                                EvalError::DomainError(
+                                    "`from_bytes` byte values must be in `0..=255`",
+                                )
+                            })?;
+                            raw.push(u);
+                        }
+                        Value::BigInt(_) => {
+                            return Err(EvalError::DomainError(
+                                "`from_bytes` byte values must be in `0..=255`",
+                            ));
+                        }
+                        _ => {
+                            return Err(EvalError::TypeError(
+                                "`from_bytes` list elements must be exact integers",
+                            ));
+                        }
+                    }
+                }
+            }
+            _ => {
+                return Err(EvalError::TypeError(
+                    "`from_bytes` list elements must be exact integers",
+                ));
+            }
+        }
+        let valid = std::str::from_utf8(&raw)
+            .map_err(|_| EvalError::DomainError("`from_bytes` byte sequence is not valid UTF-8"))?;
+        Ok(self.intern_str(valid))
+    }
+
+    /// `trim(s)`: zero-copy substring slice removing leading and trailing Unicode whitespace.
+    pub fn str_trim(&mut self, val: Value) -> Result<Value, EvalError> {
+        let Value::Str(sid) = val else {
+            return Err(EvalError::TypeError("`trim` requires a `Str`"));
+        };
+        let (b0, b1) = {
+            let full = self.strings[sid.0 as usize].as_str();
+            let trimmed = full.trim();
+            if trimmed.is_empty() {
+                (0, 0)
+            } else {
+                let off = (trimmed.as_ptr() as usize) - (full.as_ptr() as usize);
+                (off, off + trimmed.len())
+            }
+        };
+        Ok(self.intern_str_byte_slice(sid, b0, b1))
     }
 
     /// `collect(expr_or_list, rule)` (`SPEC.md` §4.3, Architecture §6.3):

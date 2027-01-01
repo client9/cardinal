@@ -977,6 +977,8 @@ impl Evaluator {
                                     }
                                     BuiltinId::IS_FLOAT => return Guard::IsFloat(name.clone()),
                                     BuiltinId::IS_SYM => return Guard::IsSym(name.clone()),
+                                    BuiltinId::IS_STR => return Guard::IsStr(name.clone()),
+                                    BuiltinId::IS_LIST => return Guard::IsList(name.clone()),
                                     BuiltinId::IS_POSITIVE => {
                                         return Guard::IsPositive(name.clone())
                                     }
@@ -1888,5 +1890,305 @@ mod tests {
             eval_module(&mut arena, "rem(5.0, 0.0)").unwrap_err(),
             RuntimeError::Eval(EvalError::DivisionByZero)
         ));
+    }
+
+    #[test]
+    fn stage5_unified_string_and_list_sequences_and_same_head_join() {
+        let mut arena = DagArena::new();
+        let src = r#"
+            // 1. Unicode scalar (`char`) indexing, `\u{...}` escapes, and UTF-8 byte roundtrips:
+            let greek = "α + β = \u{03C0}"
+            let len_greek = len(greek)
+            let g1 = greek[1]
+            let g_last = greek[end]
+            let g_mid = greek[5..end]
+            let g_empty = greek[4..2]
+            let g_rev = greek[range(end, 1, step: -1)]
+            let g_gather = greek[[9, 1, 5]]
+            let pi_bytes = bytes("\u{03C0}")
+            let pi_from_bytes = from_bytes(pi_bytes)
+
+            // 2. Zero-copy `Arc<str>` substring sharing across `s[a..b]`, `take`, `drop`, `rest`, `split`, `trim`:
+            let big_ascii = "  0123456789abcdefghijklmnopqrstuvwxyz  "
+            let trimmed_ascii = trim(big_ascii)
+            let middle_ascii = trimmed_ascii[11..20]
+            let dropped_ascii = drop(trimmed_ascii, 10) | take(_, 10)
+            let csv = "alpha,beta,gamma"
+            let csv_parts = split(csv, ",")
+
+            // 3. Unified 1D sequence operations across `List` and `Str`:
+            let seq_ops = s => [
+                first(s),
+                last(s),
+                rest(s),
+                take(s, 3),
+                take(s, -2),
+                drop(s, 2),
+                drop(s, -2),
+                reverse(s),
+                chunk(s, 2),
+            ]
+            let str_ops = seq_ops("abcde")
+            let list_ops = seq_ops([10, 20, 30, 40, 50])
+            let mat_rev = reverse([[1, 2], [3, 4], [5, 6]])
+
+            // Ragged multi-axis indexing & per-row `end` slicing over lists of strings:
+            let words = ["alpha", "beta"]
+            let w_char = words[2, 3]
+            let w_slices = words[1..2, 2..end-1]
+
+            // Symbolic lifting & `part` / `set_part` / `update_part` on `Str`:
+            sym i
+            let sym_idx = "hello"[i]
+            let resolved_idx = subst(sym_idx, ^i => 2)
+            let updated_word = set_part("hello", 1, "H") | update_part(_, 5, c => "!")
+            let updated_words = set_part(words, [2, 1], "B")
+
+            // Combinators (`map`, `filter`, `fold`, `scan`, `zip`, `zip_with`, `pad_left`, `pad_right`, `split`):
+            let filtered_str = filter("a1b2c3", c => c != "2" && c != "b")
+            let folded_str = fold("abc", "[", (acc, c) => join(acc, c)) | join(_, "]")
+            let scanned_str = scan("abc", "", (acc, c) => join(acc, c))
+            let zipped = zip("ab", [1, 2, 3])
+            let zipped_w = zip_with("ab", "12", (a, b) => join(a, b))
+            let padded_s = [pad_left("891", 5, pad: "0"), pad_right("hi", 4, pad: ".")]
+            let padded_l = [pad_left([8, 9, 1], 5, pad: 0), pad_right([1, 2], 4, pad: 9)]
+            let ws_split = split("  one\ttwo\nthree  ")
+            let list_split = split([1, 0, 2, 3, 0, 4], 0)
+            let ch_roundtrip = chars("αβγ") | join
+
+            // Hoisted `is_str` & `is_list` guards:
+            let classify = [
+                x => "string" where is_str(x),
+                x => "list"   where is_list(x),
+                _ => "other",
+            ]
+            let classes = [classify("hi"), classify([1, 2]), classify(42)]
+
+            // 4. Same-head `join` (`Str`, `List`, `Expr`) with strict no-coercion:
+            sym f, x, y, a, b, c, d
+            let j_str_list = join(["0", "8", "9"], sep: "-")
+            let j_str_var = join("ab", "cd", "ef")
+            let j_list_list = join([[1, 2], [3, 4]], sep: [0])
+            let j_list_var = join([1, 2], [3, 4], [5])
+            let j_expr_var = join(f(a, b), f(c, d))
+            let j_expr_list = join([x + 1, y + 2])
+            let j_empty_s = join([], sep: "")
+            let j_empty_l = join([], sep: [])
+
+            // 5. Many-Digits C04 & C10 competition pipelines preserving leading zeros:
+            let many_digits = (val, k) =>
+                real_digits(val, k + 10, at: -1)
+                | first
+                | drop(_, -10)
+                | map(_, to_str)
+                | join
+            let c04_10 = eval_bf(exp(pi * sqrt(2011)), digits: 90) | many_digits(_, 10)
+            let c10_10 = eval_bf(cbrt(7 + 2^(1/5) - 5 * 8^(1/5)) + 4^(1/5) - 2^(1/5), digits: 50)
+                | many_digits(_, 10)
+        "#;
+
+        let out = eval_module(&mut arena, src).expect("unified string/sequence module evaluates");
+
+        // 1. Unicode scalar values (`char`):
+        assert_eq!(out.bindings["len_greek"], Value::Int(9));
+        assert_eq!(out.bindings["g1"], arena.intern_str("α"));
+        assert_eq!(out.bindings["g_last"], arena.intern_str("π"));
+        assert_eq!(out.bindings["g_mid"], arena.intern_str("β = π"));
+        assert_eq!(out.bindings["g_empty"], arena.intern_str(""));
+        assert_eq!(out.bindings["g_rev"], arena.intern_str("π = β + α"));
+        assert_eq!(out.bindings["g_gather"], arena.intern_str("παβ"));
+        assert_eq!(arena.format_value(out.bindings["pi_bytes"]), "[207, 128]");
+        assert_eq!(out.bindings["pi_from_bytes"], arena.intern_str("π"));
+
+        // 2. Zero-copy `Arc<str>` backing buffer sharing:
+        let Value::Str(big_sid) = out.bindings["big_ascii"] else {
+            panic!("expected Str");
+        };
+        let Value::Str(trim_sid) = out.bindings["trimmed_ascii"] else {
+            panic!("expected Str");
+        };
+        let Value::Str(mid_sid) = out.bindings["middle_ascii"] else {
+            panic!("expected Str");
+        };
+        let Value::Str(drop_sid) = out.bindings["dropped_ascii"] else {
+            panic!("expected Str");
+        };
+        assert_eq!(mid_sid, drop_sid); // Canonical StrId interning!
+        assert_eq!(arena.resolve_str(mid_sid), "abcdefghij");
+        assert_eq!(
+            arena.str_backing_ptr(big_sid),
+            arena.str_backing_ptr(trim_sid),
+            "trim must share parent Arc<str> buffer"
+        );
+        assert_eq!(
+            arena.str_backing_ptr(big_sid),
+            arena.str_backing_ptr(mid_sid),
+            "substring slice must share parent Arc<str> buffer"
+        );
+        let Value::Str(csv_sid) = out.bindings["csv"] else {
+            panic!("expected Str");
+        };
+        let Value::List(csv_parts_lid) = out.bindings["csv_parts"] else {
+            panic!("expected List");
+        };
+        let parts = arena.list_children_values(csv_parts_lid);
+        assert_eq!(parts.len(), 3);
+        for p in parts {
+            let Value::Str(psid) = p else {
+                panic!("expected Str part");
+            };
+            assert_eq!(
+                arena.str_backing_ptr(csv_sid),
+                arena.str_backing_ptr(psid),
+                "split parts must share parent Arc<str> buffer"
+            );
+        }
+
+        // 3. Unified `List` & `Str` sequence ops:
+        assert_eq!(
+            arena.format_value(out.bindings["str_ops"]),
+            "[\"a\", \"e\", \"bcde\", \"abc\", \"de\", \"cde\", \"abc\", \"edcba\", [\"ab\", \"cd\", \"e\"]]"
+        );
+        assert_eq!(
+            arena.format_value(out.bindings["list_ops"]),
+            "[10, 50, [20, 30, 40, 50], [10, 20, 30], [40, 50], [30, 40, 50], [10, 20, 30], [50, 40, 30, 20, 10], [[10, 20], [30, 40], [50]]]"
+        );
+        assert_eq!(
+            arena.format_value(out.bindings["mat_rev"]),
+            "[[5, 6], [3, 4], [1, 2]]"
+        );
+        assert_eq!(out.bindings["w_char"], arena.intern_str("t"));
+        assert_eq!(
+            arena.format_value(out.bindings["w_slices"]),
+            "[\"lph\", \"et\"]"
+        );
+        assert_eq!(out.bindings["resolved_idx"], arena.intern_str("e"));
+        assert_eq!(out.bindings["updated_word"], arena.intern_str("Hell!"));
+        assert_eq!(
+            arena.format_value(out.bindings["updated_words"]),
+            "[\"alpha\", \"Beta\"]"
+        );
+        assert_eq!(out.bindings["filtered_str"], arena.intern_str("a1c3"));
+        assert_eq!(out.bindings["folded_str"], arena.intern_str("[abc]"));
+        assert_eq!(
+            arena.format_value(out.bindings["scanned_str"]),
+            "[\"a\", \"ab\", \"abc\"]"
+        );
+        assert_eq!(
+            arena.format_value(out.bindings["zipped"]),
+            "[[\"a\", 1], [\"b\", 2]]"
+        );
+        assert_eq!(
+            arena.format_value(out.bindings["zipped_w"]),
+            "[\"a1\", \"b2\"]"
+        );
+        assert_eq!(
+            arena.format_value(out.bindings["padded_s"]),
+            "[\"00891\", \"hi..\"]"
+        );
+        assert_eq!(
+            arena.format_value(out.bindings["padded_l"]),
+            "[[0, 0, 8, 9, 1], [1, 2, 9, 9]]"
+        );
+        assert_eq!(
+            arena.format_value(out.bindings["ws_split"]),
+            "[\"one\", \"two\", \"three\"]"
+        );
+        assert_eq!(
+            arena.format_value(out.bindings["list_split"]),
+            "[[1], [2, 3], [4]]"
+        );
+        assert_eq!(out.bindings["ch_roundtrip"], arena.intern_str("αβγ"));
+        assert_eq!(
+            arena.format_value(out.bindings["classes"]),
+            "[\"string\", \"list\", \"other\"]"
+        );
+
+        // 4. Same-head `join` & C04/C10 digit strings:
+        assert_eq!(out.bindings["j_str_list"], arena.intern_str("0-8-9"));
+        assert_eq!(out.bindings["j_str_var"], arena.intern_str("abcdef"));
+        assert_eq!(
+            arena.format_value(out.bindings["j_list_list"]),
+            "[1, 2, 0, 3, 4]"
+        );
+        assert_eq!(
+            arena.format_value(out.bindings["j_list_var"]),
+            "[1, 2, 3, 4, 5]"
+        );
+        assert_eq!(
+            arena.format_value(out.bindings["j_expr_var"]),
+            "f(a, b, c, d)"
+        );
+        assert_eq!(
+            arena.format_value(out.bindings["j_expr_list"]),
+            "3 + x + y"
+        );
+        assert_eq!(out.bindings["j_empty_s"], arena.intern_str(""));
+        assert_eq!(arena.format_value(out.bindings["j_empty_l"]), "[]");
+        assert_eq!(out.bindings["c04_10"], arena.intern_str("0891129268"));
+        assert_eq!(out.bindings["c10_10"], arena.intern_str("0000000000"));
+
+        // 5. Strict error checks (no auto-coercion on `join`, strict bounds on `take`/`drop`/`first`/`rest`, invalid UTF-8/escapes):
+        for bad_type in [
+            "join([1, 2, 3])",
+            "join(\"a\", 1)",
+            "join([1], \"a\")",
+            "join(\"a\", \"b\", sep: [1])",
+            "{ sym f, g, x; join(f(x), g(x)) }",
+            "\"abc\"[1, 2]",
+        ] {
+            assert!(
+                matches!(
+                    eval_module(&mut arena, bad_type).unwrap_err(),
+                    RuntimeError::Eval(EvalError::TypeError(_))
+                ),
+                "expected TypeError for `{bad_type}`"
+            );
+        }
+        for bad_oob in [
+            "first(\"\")",
+            "last(\"\")",
+            "rest(\"\")",
+            "rest([])",
+            "take(\"abc\", 4)",
+            "take(\"abc\", -4)",
+            "drop([1, 2], 3)",
+            "drop([1, 2], -3)",
+        ] {
+            assert!(
+                matches!(
+                    eval_module(&mut arena, bad_oob).unwrap_err(),
+                    RuntimeError::Eval(EvalError::OneBasedIndexOutOfBounds { .. })
+                ),
+                "expected OneBasedIndexOutOfBounds for `{bad_oob}`"
+            );
+        }
+        for bad_domain in [
+            "join([])",
+            "from_bytes([256])",
+            "from_bytes([-1])",
+            "from_bytes([255, 255])",
+            "set_part(\"abc\", 2, \"xy\")",
+            "pad_left(\"a\", 3, pad: \"00\")",
+        ] {
+            assert!(
+                matches!(
+                    eval_module(&mut arena, bad_domain).unwrap_err(),
+                    RuntimeError::Eval(EvalError::DomainError(_))
+                ),
+                "expected DomainError for `{bad_domain}`"
+            );
+        }
+        for bad_lex in ["\"\\u{D800}\"", "\"\\u{}\"", "\"\\u{110000}\"", "\"\\u1234\""] {
+            assert!(
+                matches!(
+                    eval_module(&mut arena, bad_lex).unwrap_err(),
+                    RuntimeError::Compile(crate::CompileError::Lex(
+                        crate::LexError::InvalidUnicodeEscape { .. }
+                    ))
+                ),
+                "expected InvalidUnicodeEscape for `{bad_lex}`"
+            );
+        }
     }
 }

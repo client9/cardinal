@@ -265,6 +265,8 @@ pub(crate) enum CompiledGuard {
     IsFloat(Slot),
     IsRational(Slot),
     IsSym(Slot),
+    IsStr(Slot),
+    IsList(Slot),
     IsPositive(Slot),
     IsReal(Slot),
     Cmp {
@@ -289,6 +291,8 @@ impl CompiledGuard {
                 | Self::IsFloat(_)
                 | Self::IsRational(_)
                 | Self::IsSym(_)
+                | Self::IsStr(_)
+                | Self::IsList(_)
         )
     }
 
@@ -308,6 +312,8 @@ impl CompiledGuard {
             | Self::IsFloat(s)
             | Self::IsRational(s)
             | Self::IsSym(s)
+            | Self::IsStr(s)
+            | Self::IsList(s)
             | Self::IsPositive(s)
             | Self::IsReal(s) => Some(1u32 << (*s as u32)),
             Self::Cmp { lhs, rhs, .. } => {
@@ -365,6 +371,8 @@ impl CompiledGuard {
             Self::IsFloat(s) => Ok(slots[*s as usize].unwrap().is_inexact_float()),
             Self::IsRational(s) => Ok(slots[*s as usize].unwrap().is_exact_number()),
             Self::IsSym(s) => Ok(matches!(slots[*s as usize].unwrap(), Value::Sym(_))),
+            Self::IsStr(s) => Ok(matches!(slots[*s as usize].unwrap(), Value::Str(_))),
+            Self::IsList(s) => Ok(matches!(slots[*s as usize].unwrap(), Value::List(_))),
             Self::IsPositive(s) => Ok(arena.is_known_positive(slots[*s as usize].unwrap())),
             Self::IsReal(s) => Ok(arena.is_known_real(slots[*s as usize].unwrap())),
             Self::Cmp { op, lhs, rhs } => {
@@ -1085,6 +1093,8 @@ impl<'a> RuleCompiler<'a> {
             Guard::IsFloat(v) => Ok(CompiledGuard::IsFloat(self.lookup_guard_slot(v)?)),
             Guard::IsRational(v) => Ok(CompiledGuard::IsRational(self.lookup_guard_slot(v)?)),
             Guard::IsSym(v) => Ok(CompiledGuard::IsSym(self.lookup_guard_slot(v)?)),
+            Guard::IsStr(v) => Ok(CompiledGuard::IsStr(self.lookup_guard_slot(v)?)),
+            Guard::IsList(v) => Ok(CompiledGuard::IsList(self.lookup_guard_slot(v)?)),
             Guard::IsPositive(v) => Ok(CompiledGuard::IsPositive(self.lookup_guard_slot(v)?)),
             Guard::IsReal(v) => Ok(CompiledGuard::IsReal(self.lookup_guard_slot(v)?)),
             Guard::Cmp { op, lhs, rhs } => Ok(CompiledGuard::Cmp {

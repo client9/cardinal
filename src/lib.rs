@@ -638,6 +638,93 @@ impl NodeView for CompoundView {
 // 6. DagArena: Interning, Total Term Ordering, Canonical kwargs & Rules
 // ============================================================================
 
+/// Zero-copy UTF-8 substring key sharing an `Arc<str>` buffer (`SPEC.md` §4.1).
+#[derive(Clone, Debug)]
+pub(crate) struct StrKey {
+    pub(crate) data: Arc<str>,
+    pub(crate) byte_offset: usize,
+    pub(crate) byte_len: usize,
+}
+
+impl StrKey {
+    #[inline]
+    pub(crate) fn as_str(&self) -> &str {
+        &self.data[self.byte_offset..self.byte_offset + self.byte_len]
+    }
+}
+
+impl PartialEq for StrKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for StrKey {}
+
+impl Hash for StrKey {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
+
+impl std::borrow::Borrow<str> for StrKey {
+    #[inline]
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
+/// Arena-interned UTF-8 string entry with `O(1)` ASCII indexing and lazy `O(1)` Unicode scalar (`char`) offsets.
+pub(crate) struct StrEntry {
+    pub(crate) key: StrKey,
+    pub(crate) char_len: usize,
+    /// Relative byte offsets `0..=char_len` for non-ASCII strings (`OnceLock` is untouched for pure ASCII).
+    char_offsets: OnceLock<Box<[usize]>>,
+}
+
+impl StrEntry {
+    #[inline]
+    pub(crate) fn as_str(&self) -> &str {
+        self.key.as_str()
+    }
+
+    #[inline]
+    pub(crate) fn is_ascii(&self) -> bool {
+        self.key.byte_len == self.char_len
+    }
+
+    /// Maps 0-based inclusive-exclusive `char` bounds `[start_char0..end_char0_excl]` (`<= char_len`)
+    /// to relative byte offsets `(rel_b0, rel_b1)` within `self.as_str()` in `O(1)` (amortized for UTF-8).
+    pub(crate) fn char_byte_range_0based(
+        &self,
+        start_char0: usize,
+        end_char0_excl: usize,
+    ) -> (usize, usize) {
+        debug_assert!(start_char0 <= end_char0_excl && end_char0_excl <= self.char_len);
+        if self.is_ascii() {
+            return (start_char0, end_char0_excl);
+        }
+        if start_char0 == end_char0_excl {
+            return (0, 0);
+        }
+        if start_char0 == 0 && end_char0_excl == self.char_len {
+            return (0, self.key.byte_len);
+        }
+        let offsets = self.char_offsets.get_or_init(|| {
+            let s = self.as_str();
+            let mut v = Vec::with_capacity(self.char_len + 1);
+            for (b_idx, _) in s.char_indices() {
+                v.push(b_idx);
+            }
+            v.push(s.len());
+            v.into_boxed_slice()
+        });
+        (offsets[start_char0], offsets[end_char0_excl])
+    }
+}
+
 pub struct DagArena {
     nodes: Vec<ExprNode>,
     args_pool: Vec<Value>,
@@ -646,8 +733,8 @@ pub struct DagArena {
     syms: Vec<SymMeta>,
     pub(crate) lists: Vec<ListEntry>,
     list_intern: HashMap<Vec<Value>, ListId>,
-    strings: Vec<String>,
-    str_intern: HashMap<String, StrId>,
+    pub(crate) strings: Vec<StrEntry>,
+    str_intern: HashMap<StrKey, StrId>,
     keys: Vec<String>,
     key_intern: HashMap<String, KeyId>,
     user_heads: HashMap<String, HeadId>,
@@ -967,15 +1054,128 @@ impl DagArena {
         if let Some(&id) = self.str_intern.get(s) {
             return Value::Str(id);
         }
+        let char_len = if s.is_ascii() {
+            s.len()
+        } else {
+            s.chars().count()
+        };
+        let data: Arc<str> = Arc::from(s);
+        let key = StrKey {
+            data,
+            byte_offset: 0,
+            byte_len: s.len(),
+        };
         let id = StrId(self.strings.len() as u32);
-        let owned = s.to_string();
-        self.strings.push(owned.clone());
-        self.str_intern.insert(owned, id);
+        self.strings.push(StrEntry {
+            key: key.clone(),
+            char_len,
+            char_offsets: OnceLock::new(),
+        });
+        self.str_intern.insert(key, id);
         Value::Str(id)
     }
 
+    #[inline]
     pub fn resolve_str(&self, id: StrId) -> &str {
-        &self.strings[id.0 as usize]
+        self.strings[id.0 as usize].as_str()
+    }
+
+    /// Returns the number of Unicode scalar values (`char`) in `id` in `O(1)`.
+    #[inline]
+    pub fn str_char_len(&self, id: StrId) -> usize {
+        self.strings[id.0 as usize].char_len
+    }
+
+    /// Returns the raw backing `Arc<str>` allocation pointer for `id` (used to verify zero-copy substring sharing).
+    #[inline]
+    pub fn str_backing_ptr(&self, id: StrId) -> *const u8 {
+        self.strings[id.0 as usize].key.data.as_ptr()
+    }
+
+    /// Interns a zero-copy character-range substring `[start_char0 .. start_char0 + count_chars]`
+    /// sharing `id`'s backing `Arc<str>` without copying bytes.
+    pub(crate) fn intern_str_char_slice(
+        &mut self,
+        id: StrId,
+        start_char0: usize,
+        count_chars: usize,
+    ) -> Value {
+        if count_chars == 0 {
+            return self.intern_str("");
+        }
+        if start_char0 == 0 && count_chars == self.strings[id.0 as usize].char_len {
+            return Value::Str(id);
+        }
+        let (rel_b0, rel_b1) = self.strings[id.0 as usize]
+            .char_byte_range_0based(start_char0, start_char0 + count_chars);
+        let abs_b0 = self.strings[id.0 as usize].key.byte_offset + rel_b0;
+        let sub_b_len = rel_b1 - rel_b0;
+        if let Some(&existing) =
+            self.str_intern
+                .get(&self.strings[id.0 as usize].key.data[abs_b0..abs_b0 + sub_b_len])
+        {
+            return Value::Str(existing);
+        }
+        let data = Arc::clone(&self.strings[id.0 as usize].key.data);
+        let key = StrKey {
+            data,
+            byte_offset: abs_b0,
+            byte_len: sub_b_len,
+        };
+        let new_id = StrId(self.strings.len() as u32);
+        self.strings.push(StrEntry {
+            key: key.clone(),
+            char_len: count_chars,
+            char_offsets: OnceLock::new(),
+        });
+        self.str_intern.insert(key, new_id);
+        Value::Str(new_id)
+    }
+
+    /// Interns a zero-copy relative UTF-8 byte-range substring `[rel_b0..rel_b1]` sharing `id`'s `Arc<str>`.
+    pub(crate) fn intern_str_byte_slice(
+        &mut self,
+        id: StrId,
+        rel_b0: usize,
+        rel_b1: usize,
+    ) -> Value {
+        if rel_b0 == rel_b1 {
+            return self.intern_str("");
+        }
+        let full_b_len = self.strings[id.0 as usize].key.byte_len;
+        if rel_b0 == 0 && rel_b1 == full_b_len {
+            return Value::Str(id);
+        }
+        let abs_b0 = self.strings[id.0 as usize].key.byte_offset + rel_b0;
+        let sub_b_len = rel_b1 - rel_b0;
+        if let Some(&existing) =
+            self.str_intern
+                .get(&self.strings[id.0 as usize].key.data[abs_b0..abs_b0 + sub_b_len])
+        {
+            return Value::Str(existing);
+        }
+        let is_ascii = self.strings[id.0 as usize].is_ascii();
+        let sub_char_len = if is_ascii {
+            sub_b_len
+        } else {
+            self.strings[id.0 as usize].key.data[abs_b0..abs_b0 + sub_b_len]
+                .chars()
+                .count()
+        };
+        let data = Arc::clone(&self.strings[id.0 as usize].key.data);
+        let key = StrKey {
+            data,
+            byte_offset: abs_b0,
+            byte_len: sub_b_len,
+        };
+        let new_id = StrId(self.strings.len() as u32);
+        self.strings.push(StrEntry {
+            key: key.clone(),
+            char_len: sub_char_len,
+            char_offsets: OnceLock::new(),
+        });
+        self.str_intern.insert(key, new_id);
+        Value::Str(new_id)
     }
 
     /// Interns or looks up a keyword argument identifier (`KeyId`).
@@ -1470,8 +1670,8 @@ impl DagArena {
     }
 
     /// Unified 1-based indexing `target[index]` (`SPEC.md` §4.2):
-    /// - Concrete `List`/`Tensor*` + concrete `Int` -> returns 1-based element or zero-copy row view.
-    /// - Concrete `List`/`Tensor*` + 1D integer `List` -> gather slice `xs[[3, 1, 3]]`.
+    /// - Concrete `List`/`Tensor*`/`Str` + concrete `Int` -> returns 1-based element, length-1 `Str`, or zero-copy row view.
+    /// - Concrete `List`/`Tensor*`/`Str` + 1D integer `List` -> gather slice `xs[[3, 1, 3]]` / `s[[3, 1, 3]]`.
     /// - Symbolic `target` or symbolic `index` -> lifts cleanly to `Expr(Index(target, index))`.
     pub fn index(&mut self, target: Value, idx: Value) -> Result<Value, EvalError> {
         match (target, idx) {
@@ -1479,6 +1679,20 @@ impl DagArena {
             (Value::List(lid), Value::List(idx_lid)) => self.list_gather_1based(lid, idx_lid),
             (Value::List(lid), Value::BigInt(bid)) => {
                 let len = self.lists[lid.0 as usize].buffer.len();
+                let clamped = if self.bigint_val(bid).is_negative() {
+                    i64::MIN
+                } else {
+                    i64::MAX
+                };
+                Err(EvalError::OneBasedIndexOutOfBounds {
+                    index: clamped,
+                    len,
+                })
+            }
+            (Value::Str(sid), Value::Int(i)) => self.str_get_1based(sid, i),
+            (Value::Str(sid), Value::List(idx_lid)) => self.str_gather_1based(sid, idx_lid),
+            (Value::Str(sid), Value::BigInt(bid)) => {
+                let len = self.str_char_len(sid);
                 let clamped = if self.bigint_val(bid).is_negative() {
                     i64::MIN
                 } else {
@@ -1503,7 +1717,7 @@ impl DagArena {
                 "index must be an integer, integer gather list, or symbolic expression",
             )),
             (
-                Value::Sym(_) | Value::Expr(_) | Value::List(_),
+                Value::Sym(_) | Value::Expr(_) | Value::List(_) | Value::Str(_),
                 Value::Sym(_) | Value::Expr(_) | Value::Int(_) | Value::BigInt(_),
             ) => self.intern_raw(HeadId::INDEX, vec![target, idx]).map(Value::Expr),
             _ => Err(EvalError::TypeError("value is not indexable")),

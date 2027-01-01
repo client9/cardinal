@@ -175,6 +175,7 @@ pub enum LexError {
     UnexpectedChar { ch: char, span: Span },
     UnterminatedString { span: Span },
     InvalidEscape { ch: char, span: Span },
+    InvalidUnicodeEscape { span: Span },
     UnterminatedBlockComment { span: Span },
     InvalidNumber { raw: String, span: Span },
 }
@@ -185,6 +186,7 @@ impl LexError {
             Self::UnexpectedChar { span, .. }
             | Self::UnterminatedString { span }
             | Self::InvalidEscape { span, .. }
+            | Self::InvalidUnicodeEscape { span }
             | Self::UnterminatedBlockComment { span }
             | Self::InvalidNumber { span, .. } => *span,
         }
@@ -197,7 +199,10 @@ impl fmt::Display for LexError {
             Self::UnexpectedChar { ch, .. } => write!(f, "unexpected character `{ch}`"),
             Self::UnterminatedString { .. } => write!(f, "unterminated string literal"),
             Self::InvalidEscape { ch, .. } => {
-                write!(f, "invalid string escape `\\{ch}` (expected `\\\"`, `\\\\`, `\\n`, `\\r`, `\\t`, or `\\0`)")
+                write!(f, "invalid string escape `\\{ch}` (expected `\\\"`, `\\\\`, `\\n`, `\\r`, `\\t`, `\\0`, or `\\u{{HEX}}`)")
+            }
+            Self::InvalidUnicodeEscape { .. } => {
+                write!(f, "invalid Unicode string escape (expected `\\u{{HEX}}` with 1..=6 hex digits denoting a valid Unicode scalar value)")
             }
             Self::UnterminatedBlockComment { .. } => write!(f, "unterminated `/* ... */` block comment"),
             Self::InvalidNumber { raw, .. } => write!(f, "invalid numeric literal `{raw}`"),
@@ -427,6 +432,52 @@ impl<'a> Lexer<'a> {
                         'r' => out.push('\r'),
                         't' => out.push('\t'),
                         '0' => out.push('\0'),
+                        'u' => {
+                            if self.peek_byte() != Some(b'{') {
+                                return Err(LexError::InvalidUnicodeEscape {
+                                    span: Span::new(esc_start, self.pos),
+                                });
+                            }
+                            self.pos += 1; // '{'
+                            let hex_start = self.pos;
+                            while let Some(b) = self.peek_byte() {
+                                if b == b'}' {
+                                    break;
+                                }
+                                if b.is_ascii_hexdigit() {
+                                    self.pos += 1;
+                                } else {
+                                    // Advance over the bad char for accurate error span
+                                    if let Some(bad_c) = self.peek_char() {
+                                        self.pos += bad_c.len_utf8();
+                                    }
+                                    return Err(LexError::InvalidUnicodeEscape {
+                                        span: Span::new(esc_start, self.pos),
+                                    });
+                                }
+                            }
+                            if self.peek_byte() != Some(b'}') {
+                                return Err(LexError::InvalidUnicodeEscape {
+                                    span: Span::new(esc_start, self.pos),
+                                });
+                            }
+                            let hex_slice = &self.src[hex_start..self.pos];
+                            self.pos += 1; // '}'
+                            if hex_slice.is_empty() || hex_slice.len() > 6 {
+                                return Err(LexError::InvalidUnicodeEscape {
+                                    span: Span::new(esc_start, self.pos),
+                                });
+                            }
+                            let Some(scalar) = u32::from_str_radix(hex_slice, 16)
+                                .ok()
+                                .and_then(char::from_u32)
+                            else {
+                                return Err(LexError::InvalidUnicodeEscape {
+                                    span: Span::new(esc_start, self.pos),
+                                });
+                            };
+                            out.push(scalar);
+                        }
                         other => {
                             return Err(LexError::InvalidEscape {
                                 ch: other,

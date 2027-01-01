@@ -661,6 +661,8 @@ pub enum Guard {
     IsFloat(String),
     IsRational(String),
     IsSym(String),
+    IsStr(String),
+    IsList(String),
     IsPositive(String),
     IsReal(String),
     Cmp {
@@ -697,6 +699,8 @@ impl fmt::Debug for Guard {
             Self::IsFloat(v) => f.debug_tuple("IsFloat").field(v).finish(),
             Self::IsRational(v) => f.debug_tuple("IsRational").field(v).finish(),
             Self::IsSym(v) => f.debug_tuple("IsSym").field(v).finish(),
+            Self::IsStr(v) => f.debug_tuple("IsStr").field(v).finish(),
+            Self::IsList(v) => f.debug_tuple("IsList").field(v).finish(),
             Self::IsPositive(v) => f.debug_tuple("IsPositive").field(v).finish(),
             Self::IsReal(v) => f.debug_tuple("IsReal").field(v).finish(),
             Self::Cmp { op, lhs, rhs } => f
@@ -748,6 +752,14 @@ impl Guard {
 
     pub fn is_sym(var: impl Into<String>) -> Self {
         Self::IsSym(var.into())
+    }
+
+    pub fn is_str(var: impl Into<String>) -> Self {
+        Self::IsStr(var.into())
+    }
+
+    pub fn is_list(var: impl Into<String>) -> Self {
+        Self::IsList(var.into())
     }
 
     /// `is_positive(x)` (`SPEC.md` §2.6): checks positive number or `Domain::Positive` symbol/power.

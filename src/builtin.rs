@@ -133,6 +133,25 @@ impl BuiltinId {
     pub const REAL_DIGITS: Self = Self(132);
     pub const FROM_DIGITS: Self = Self(133);
 
+    // --- Unified `List` & `Str` Sequence Builtins & String Bridge ---
+    pub const FIRST: Self = Self(140);
+    pub const LAST: Self = Self(141);
+    pub const REST: Self = Self(142);
+    pub const TAKE: Self = Self(143);
+    pub const DROP: Self = Self(144);
+    pub const REVERSE: Self = Self(145);
+    pub const JOIN: Self = Self(146);
+    pub const PAD_LEFT: Self = Self(147);
+    pub const PAD_RIGHT: Self = Self(148);
+    pub const SPLIT: Self = Self(149);
+    pub const TO_STR: Self = Self(150);
+    pub const CHARS: Self = Self(151);
+    pub const BYTES: Self = Self(152);
+    pub const FROM_BYTES: Self = Self(153);
+    pub const TRIM: Self = Self(154);
+    pub const IS_STR: Self = Self(155);
+    pub const IS_LIST: Self = Self(156);
+
     /// All standard library builtins registered in Cardinal's default lexical prelude.
     pub const ALL: &'static [Self] = &[
         Self::ADD,
@@ -235,6 +254,23 @@ impl BuiltinId {
         Self::REM,
         Self::REAL_DIGITS,
         Self::FROM_DIGITS,
+        Self::FIRST,
+        Self::LAST,
+        Self::REST,
+        Self::TAKE,
+        Self::DROP,
+        Self::REVERSE,
+        Self::JOIN,
+        Self::PAD_LEFT,
+        Self::PAD_RIGHT,
+        Self::SPLIT,
+        Self::TO_STR,
+        Self::CHARS,
+        Self::BYTES,
+        Self::FROM_BYTES,
+        Self::TRIM,
+        Self::IS_STR,
+        Self::IS_LIST,
     ];
 
     /// Canonical surface identifier of this builtin.
@@ -340,6 +376,23 @@ impl BuiltinId {
             Self::REM => "rem",
             Self::REAL_DIGITS => "real_digits",
             Self::FROM_DIGITS => "from_digits",
+            Self::FIRST => "first",
+            Self::LAST => "last",
+            Self::REST => "rest",
+            Self::TAKE => "take",
+            Self::DROP => "drop",
+            Self::REVERSE => "reverse",
+            Self::JOIN => "join",
+            Self::PAD_LEFT => "pad_left",
+            Self::PAD_RIGHT => "pad_right",
+            Self::SPLIT => "split",
+            Self::TO_STR => "to_str",
+            Self::CHARS => "chars",
+            Self::BYTES => "bytes",
+            Self::FROM_BYTES => "from_bytes",
+            Self::TRIM => "trim",
+            Self::IS_STR => "is_str",
+            Self::IS_LIST => "is_list",
             _ => "<builtin>",
         }
     }
@@ -447,6 +500,23 @@ impl BuiltinId {
             "rem" => Some(Self::REM),
             "real_digits" => Some(Self::REAL_DIGITS),
             "from_digits" => Some(Self::FROM_DIGITS),
+            "first" => Some(Self::FIRST),
+            "last" => Some(Self::LAST),
+            "rest" => Some(Self::REST),
+            "take" => Some(Self::TAKE),
+            "drop" => Some(Self::DROP),
+            "reverse" => Some(Self::REVERSE),
+            "join" => Some(Self::JOIN),
+            "pad_left" => Some(Self::PAD_LEFT),
+            "pad_right" => Some(Self::PAD_RIGHT),
+            "split" => Some(Self::SPLIT),
+            "to_str" => Some(Self::TO_STR),
+            "chars" => Some(Self::CHARS),
+            "bytes" => Some(Self::BYTES),
+            "from_bytes" => Some(Self::FROM_BYTES),
+            "trim" => Some(Self::TRIM),
+            "is_str" => Some(Self::IS_STR),
+            "is_list" => Some(Self::IS_LIST),
             _ => None,
         }
     }
@@ -1184,7 +1254,8 @@ pub(crate) fn call_builtin_impl(
             check_pos_arity(fname, pos_args, 1, Some(1))?;
             match pos_args[0] {
                 Value::List(lid) => Ok(Value::Int(arena.list_buffer(lid).len() as i64)),
-                _ => Err(EvalError::TypeError("`len` requires a `List`")),
+                Value::Str(sid) => Ok(Value::Int(arena.str_char_len(sid) as i64)),
+                _ => Err(EvalError::TypeError("`len` requires a `List` or `Str`")),
             }
         }
         BuiltinId::SHAPE => {
@@ -1487,6 +1558,124 @@ pub(crate) fn call_builtin_impl(
             reject_all_kwargs(arena, kw_args)?;
             check_pos_arity(fname, pos_args, 1, Some(1))?;
             Ok(Value::Bool(matches!(pos_args[0], Value::Sym(_))))
+        }
+        BuiltinId::IS_STR => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            Ok(Value::Bool(matches!(pos_args[0], Value::Str(_))))
+        }
+        BuiltinId::IS_LIST => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            Ok(Value::Bool(matches!(pos_args[0], Value::List(_))))
+        }
+        BuiltinId::FIRST => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            arena.seq_first(pos_args[0])
+        }
+        BuiltinId::LAST => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            arena.seq_last(pos_args[0])
+        }
+        BuiltinId::REST => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            arena.seq_rest(pos_args[0])
+        }
+        BuiltinId::TAKE | BuiltinId::DROP => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 2, Some(2))?;
+            let n = match pos_args[1] {
+                Value::Int(i) => i,
+                Value::BigInt(bid) => {
+                    if arena.bigint_val(bid).is_negative() {
+                        i64::MIN
+                    } else {
+                        i64::MAX
+                    }
+                }
+                _ => {
+                    return Err(EvalError::TypeError(if bid == BuiltinId::TAKE {
+                        "`take` count `n` must be an exact integer"
+                    } else {
+                        "`drop` count `n` must be an exact integer"
+                    }));
+                }
+            };
+            if bid == BuiltinId::TAKE {
+                arena.seq_take(pos_args[0], n)
+            } else {
+                arena.seq_drop(pos_args[0], n)
+            }
+        }
+        BuiltinId::REVERSE => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            arena.seq_reverse(pos_args[0])
+        }
+        BuiltinId::JOIN => {
+            check_pos_arity(fname, pos_args, 1, None)?;
+            let mut sep_opt: Option<Value> = None;
+            for &(k, v) in kw_args {
+                match arena.resolve_key(k) {
+                    "sep" => sep_opt = Some(v),
+                    other => {
+                        return Err(EvalError::UnknownKeywordArg {
+                            key: other.to_string(),
+                        });
+                    }
+                }
+            }
+            if pos_args.len() == 1 {
+                let Value::List(lid) = pos_args[0] else {
+                    return Err(EvalError::TypeError(
+                        "unary `join(xs)` expects a `List` of same-head items (or pass 2+ items `join(a, b, ...)`)",
+                    ));
+                };
+                let items = arena.list_children_values(lid);
+                arena.seq_join(&items, sep_opt)
+            } else {
+                arena.seq_join(pos_args, sep_opt)
+            }
+        }
+        BuiltinId::PAD_LEFT | BuiltinId::PAD_RIGHT => {
+            let pad_val = extract_single_opt_arg(arena, fname, pos_args, kw_args, 2, "pad")?;
+            let width = expect_nonneg_usize(
+                pos_args[1],
+                "`pad_left` / `pad_right` `width` must be a non-negative integer",
+            )?;
+            arena.seq_pad(pos_args[0], width, pad_val, bid == BuiltinId::PAD_LEFT)
+        }
+        BuiltinId::SPLIT => {
+            let sep_val = extract_single_opt_arg(arena, fname, pos_args, kw_args, 1, "sep")?;
+            arena.seq_split(pos_args[0], sep_val)
+        }
+        BuiltinId::TO_STR => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            Ok(arena.value_to_str(pos_args[0]))
+        }
+        BuiltinId::CHARS => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            arena.str_chars(pos_args[0])
+        }
+        BuiltinId::BYTES => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            arena.str_bytes(pos_args[0])
+        }
+        BuiltinId::FROM_BYTES => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            arena.str_from_bytes(pos_args[0])
+        }
+        BuiltinId::TRIM => {
+            reject_all_kwargs(arena, kw_args)?;
+            check_pos_arity(fname, pos_args, 1, Some(1))?;
+            arena.str_trim(pos_args[0])
         }
         BuiltinId::IS_POSITIVE => {
             reject_all_kwargs(arena, kw_args)?;
