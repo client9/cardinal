@@ -24,6 +24,7 @@ use crate::ast::{
 use crate::lexer::Span;
 use crate::parser::{parse_expr, parse_module};
 use crate::pattern::{Slot, MAX_SLOTS};
+use crate::stack::{stack_exhausted, with_large_stack};
 use crate::{BigFloatVal, BigIntVal, BigRatVal, BuiltinId, Domain, HeadId};
 
 // ============================================================================
@@ -313,14 +314,18 @@ pub enum ResolvedPatKind {
 
 /// Parses and resolves a Cardinal source module (`Lexer -> Pratt Parser -> Scope/Pin/`_` Resolver`).
 pub fn compile_module(source: &str) -> Result<ResolveOutput<ResolvedModule>, CompileError> {
-    let ast = parse_module(source)?;
-    resolve_module(&ast)
+    with_large_stack(|| {
+        let ast = parse_module(source)?;
+        resolve_module(&ast)
+    })
 }
 
 /// Parses and resolves a single standalone Cardinal expression.
 pub fn compile_expr(source: &str) -> Result<ResolveOutput<ResolvedExpr>, CompileError> {
-    let ast = parse_expr(source)?;
-    resolve_expr(&ast)
+    with_large_stack(|| {
+        let ast = parse_expr(source)?;
+        resolve_expr(&ast)
+    })
 }
 
 /// Resolves a parsed `Module` AST under the standard Cardinal v0.4 prelude.
@@ -593,6 +598,9 @@ impl Resolver {
 
     fn resolve_expr_inner(&mut self, expr: &Expr) -> Result<ResolvedExpr, CompileError> {
         let span = expr.span;
+        if stack_exhausted() {
+            return Err(CompileError::NestingTooDeep { span });
+        }
         match &expr.kind {
             ExprKind::Int(n) => Ok(ResolvedExpr::new(ResolvedExprKind::Int(*n), span)),
             ExprKind::BigInt(bi) => {

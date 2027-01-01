@@ -16,7 +16,7 @@ use std::io::{self, IsTerminal, Read};
 use std::process::ExitCode;
 
 use cardinal_core::{
-    compile_module, format_cli_doc, format_diagnostic, DagArena, Evaluator, RuntimeError,
+    compile_module, format_cli_doc, format_diagnostic, with_large_stack, DagArena, Evaluator, RuntimeError,
 };
 
 const EXIT_OK: u8 = 0;
@@ -118,7 +118,12 @@ where
     }
 }
 
+/// Compiles, evaluates and prints `source` on a large stack, so deep recursion reports an error.
 fn execute_source(source_name: &str, source: &str) -> u8 {
+    with_large_stack(|| execute_source_inner(source_name, source))
+}
+
+fn execute_source_inner(source_name: &str, source: &str) -> u8 {
     let compiled = match compile_module(source) {
         Ok(out) => out,
         Err(compile_err) => {

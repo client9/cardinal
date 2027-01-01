@@ -30,6 +30,7 @@ pub mod parser;
 pub mod pattern;
 pub mod resolve;
 pub mod rewrite;
+pub mod stack;
 pub mod tensor;
 
 pub use ast::{format_diagnostic, CompileError, CompileWarning};
@@ -57,6 +58,7 @@ pub use rewrite::{
     subst, CycleStep, RewriteBudget, RewriteConfig, RewriteError, RewriteReport, RewriteStrategy,
     RuleProfileStats, TraceEvent, TraceFilter,
 };
+pub use stack::{with_large_stack, MAX_CALL_DEPTH, MAX_NESTING_DEPTH};
 pub use tensor::{IndexArg, IndexSpec, ListBuffer, SliceBuf, StridedBuf};
 
 use std::cmp::Ordering;
@@ -231,6 +233,10 @@ pub enum EvalError {
     StepLimitExceeded {
         max_steps: usize,
     },
+    /// User calls nested too deeply (`MAX_CALL_DEPTH`), or the evaluation stack is nearly used up.
+    RecursionLimitExceeded {
+        depth: usize,
+    },
     RewriteFailed(Box<RewriteError>),
 }
 
@@ -307,6 +313,9 @@ impl fmt::Display for EvalError {
             }
             Self::StepLimitExceeded { max_steps } => {
                 write!(f, "iteration step limit exceeded ({max_steps} steps)")
+            }
+            Self::RecursionLimitExceeded { depth } => {
+                write!(f, "recursion limit exceeded (call depth {depth})")
             }
             Self::RewriteFailed(err) => write!(f, "{err}"),
         }
@@ -752,6 +761,8 @@ pub struct DagArena {
     rat_intern: HashMap<BigRatVal, RatId>,
     big_floats: Vec<BigFloatVal>,
     bigfloat_intern: HashMap<BigFloatVal, BigFloatId>,
+    /// Current nesting of user `Rule` / ruleset calls (see `MAX_CALL_DEPTH`).
+    call_depth: usize,
 }
 
 impl Default for DagArena {
@@ -825,6 +836,7 @@ impl DagArena {
             rat_intern: HashMap::new(),
             big_floats: Vec::new(),
             bigfloat_intern: HashMap::new(),
+            call_depth: 0,
         }
     }
 
@@ -1341,7 +1353,30 @@ impl DagArena {
         pos_args: &[Value],
         kw_args: &[(KeyId, Value)],
     ) -> Result<Value, EvalError> {
-        matcher::call_callable_impl(self, callable, pos_args, kw_args)
+        if matches!(callable, Value::Builtin(_)) {
+            return matcher::call_callable_impl(self, callable, pos_args, kw_args);
+        }
+        if self.call_depth >= MAX_CALL_DEPTH {
+            return Err(EvalError::RecursionLimitExceeded {
+                depth: self.call_depth,
+            });
+        }
+        self.check_stack()?;
+        self.call_depth += 1;
+        let res = matcher::call_callable_impl(self, callable, pos_args, kw_args);
+        self.call_depth -= 1;
+        res
+    }
+
+    /// Errors once recursive evaluation has nearly used up the stack set up by `with_large_stack`.
+    #[inline]
+    pub(crate) fn check_stack(&self) -> Result<(), EvalError> {
+        if stack::stack_exhausted() {
+            return Err(EvalError::RecursionLimitExceeded {
+                depth: self.call_depth,
+            });
+        }
+        Ok(())
     }
 
     /// Unified bounded rewrite entry point (`SPEC.md` §7, Architecture §5.4).

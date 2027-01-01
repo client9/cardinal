@@ -331,6 +331,9 @@ pub enum CompileError {
     DivisionByZeroInPattern {
         span: Span,
     },
+    NestingTooDeep {
+        span: Span,
+    },
     ChainedRangeNotAllowed {
         span: Span,
     },
@@ -417,6 +420,7 @@ impl CompileError {
             Self::UnexpectedToken { span, .. }
             | Self::IntegerLiteralOverflow { span }
             | Self::DivisionByZeroInPattern { span }
+            | Self::NestingTooDeep { span }
             | Self::ChainedRangeNotAllowed { span }
             | Self::ChainedComparisonNotAllowed { span }
             | Self::PositionalArgAfterKeyword { span }
@@ -464,6 +468,9 @@ impl fmt::Display for CompileError {
             } => write!(f, "expected {expected}, found {found}"),
             Self::IntegerLiteralOverflow { .. } => {
                 write!(f, "integer literal exceeds 64-bit signed integer range")
+            }
+            Self::NestingTooDeep { .. } => {
+                write!(f, "expression is nested too deeply")
             }
             Self::DivisionByZeroInPattern { .. } => {
                 write!(f, "division by zero in pattern literal")

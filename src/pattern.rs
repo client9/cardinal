@@ -5,7 +5,7 @@ use std::fmt;
 use std::ops::{Add, Div, Mul, Neg, Not, Sub};
 use std::sync::Arc;
 
-use crate::{DagArena, EvalError, FnSlotId, HeadId, KeyId, Value};
+use crate::{BuiltinId, DagArena, EvalError, FnSlotId, HeadId, KeyId, Value};
 
 /// Register slot index for pattern wildcard bindings (`0..MAX_SLOTS`).
 pub type Slot = u8;
@@ -581,7 +581,8 @@ impl Div for Rhs {
     type Output = Rhs;
 
     fn div(self, rhs: Rhs) -> Self::Output {
-        Rhs::mul(vec![self, Rhs::pow(rhs, Rhs::int(-1))])
+        // Real division, not `self * rhs^(-1)`: the latter rounds twice on inexact operands.
+        Rhs::call(Rhs::Lit(Value::Builtin(BuiltinId::DIV)), vec![self, rhs])
     }
 }
 

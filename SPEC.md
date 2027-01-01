@@ -91,6 +91,8 @@ Inside the LHS of `=>` (`Pat`):
   2. **1-slot guards:** hoisted directly onto that slot's `Bind` instruction and AC multiset candidate checks to prune AC backtracking immediately.
   3. **Multi-slot guards:** bitmask-triggered as soon as their required slot mask is bound.
 
+  Hoisting never changes the meaning of `a && b`: if `a` is false, an error raised while evaluating `b` is discarded and the clause simply does not match. A guard error is reported only when the pattern matches and every earlier conjunct passes.
+
 ---
 
 ## 3. Pipes (`|`), Placeholder Partial Application (`_`), Named Arguments & Juxtaposition

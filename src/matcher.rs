@@ -105,17 +105,27 @@ pub(crate) struct MatchProgram {
     pub ac_plans: Vec<AcPlan>,
 }
 
+/// A top-level `&&` conjunct together with its position in the source `where` clause.
+#[derive(Clone)]
+pub(crate) struct OrderedGuard {
+    pub order: u32,
+    pub guard: CompiledGuard,
+}
+
 /// Partitioned & hoisted `where` guards for a `CompiledRule` (Architecture §5.3).
+///
+/// Hoisting runs conjuncts out of source order, so an error is not raised on the spot: it is parked in
+/// `MatchState::pending_err` and only surfaces if every earlier conjunct passes (`MatchState::run_guard`).
 #[derive(Clone, Default)]
 pub(crate) struct HoistedGuards {
     /// Conjuncts depending on 0 slots: checked once before matching begins.
-    pub zero_slot: Vec<CompiledGuard>,
+    pub zero_slot: Vec<OrderedGuard>,
     /// Single-slot predicates indexed by `Slot`: checked immediately when `slot` is bound!
-    pub per_slot: Vec<Vec<CompiledGuard>>,
+    pub per_slot: Vec<Vec<OrderedGuard>>,
     /// Multi-slot deterministic conjuncts `(required_slot_mask, guard)`: checked as soon as `bound_mask` satisfies `required_slot_mask`.
-    pub multi_slot: Vec<(u32, CompiledGuard)>,
+    pub multi_slot: Vec<(u32, OrderedGuard)>,
     /// Opaque `Guard::Custom` closures: checked at `Accept` once all slots are bound.
-    pub root_custom: Vec<CompiledGuard>,
+    pub root_custom: Vec<OrderedGuard>,
 }
 
 impl fmt::Debug for HoistedGuards {
@@ -154,6 +164,7 @@ impl CompiledRhs {
         arena: &mut DagArena,
         slots: &SlotValues,
     ) -> Result<Value, EvalError> {
+        arena.check_stack()?;
         match self {
             Self::Lit(v) => Ok(*v),
             Self::Slot(s) => Ok(slots[*s as usize].expect("verified bound slot")),
@@ -1140,9 +1151,12 @@ impl<'a> RuleCompiler<'a> {
         let mut conjuncts = Vec::new();
         Self::flatten_and_conjuncts(guard, &mut conjuncts);
 
-        for conj in conjuncts {
-            let cg = self.compile_guard(conj)?;
-            match cg.required_slots_mask() {
+        for (order, conj) in conjuncts.into_iter().enumerate() {
+            let cg = OrderedGuard {
+                order: order as u32,
+                guard: self.compile_guard(conj)?,
+            };
+            match cg.guard.required_slots_mask() {
                 Some(0) => hoisted.zero_slot.push(cg),
                 Some(mask) if mask.count_ones() == 1 => {
                     let s = mask.trailing_zeros() as usize;
@@ -1161,7 +1175,7 @@ impl<'a> RuleCompiler<'a> {
         self.slot_forbids_multi_ac = hoisted
             .per_slot
             .iter()
-            .map(|preds| preds.iter().any(CompiledGuard::requires_atomic_value))
+            .map(|preds| preds.iter().any(|p| p.guard.requires_atomic_value()))
             .collect();
         Ok(hoisted)
     }
@@ -1198,11 +1212,13 @@ pub struct MatchStats {
 }
 
 /// Mutable register + hoisted-guard bitmask state saved/restored across AC backtracking.
-#[derive(Copy, Clone)]
+#[derive(Clone)]
 struct MatchState {
     slots: SlotValues,
     bound_mask: u32,
     checked_multi: u64,
+    /// Error from the earliest (in source order) failing conjunct, raised only if the match is accepted.
+    pending_err: Option<Box<(u32, EvalError)>>,
 }
 
 impl MatchState {
@@ -1212,6 +1228,27 @@ impl MatchState {
             slots: [None; MAX_SLOTS],
             bound_mask: 0,
             checked_multi: 0,
+            pending_err: None,
+        }
+    }
+
+    /// Evaluates one conjunct with source-order `&&` semantics, whatever order hoisting runs it in:
+    /// conjuncts after a parked error are skipped, and an earlier `false` still rejects the match.
+    fn run_guard(
+        &mut self,
+        arena: &mut DagArena,
+        slot_names: &HashMap<String, Slot>,
+        og: &OrderedGuard,
+    ) -> bool {
+        if self.pending_err.as_ref().is_some_and(|p| p.0 < og.order) {
+            return true;
+        }
+        match og.guard.check(arena, &self.slots, slot_names) {
+            Err(err) => {
+                self.pending_err = Some(Box::new((og.order, err)));
+                true
+            }
+            Ok(passed) => passed,
         }
     }
 }
@@ -1469,7 +1506,7 @@ impl CompiledRule {
         let mut state = MatchState::new();
         // Hoisted 0-slot guards execute once upfront before touching any AST node!
         for g0 in &self.guards.zero_slot {
-            if !g0.check(arena, &state.slots, &self.slot_names)? {
+            if !state.run_guard(arena, &self.slot_names, g0) {
                 return Ok((None, 0));
             }
         }
@@ -1489,17 +1526,20 @@ impl CompiledRule {
                 // Any multi-slot guards beyond index 63 (if ever >64) + custom guards run here.
                 if self.guards.multi_slot.len() > 64 {
                     for (_, mg) in &self.guards.multi_slot[64..] {
-                        if !mg.check(arena_end, &st_end.slots, &self.slot_names)? {
+                        if !st_end.run_guard(arena_end, &self.slot_names, mg) {
                             return Ok(false);
                         }
                     }
                 }
                 for cg in &self.guards.root_custom {
-                    if !cg.check(arena_end, &st_end.slots, &self.slot_names)? {
+                    if !st_end.run_guard(arena_end, &self.slot_names, cg) {
                         return Ok(false);
                     }
                 }
-                Ok(true)
+                match st_end.pending_err.take() {
+                    Some(pending) => Err(pending.1),
+                    None => Ok(true),
+                }
             },
         )?;
 
@@ -1528,7 +1568,7 @@ fn bind_slot_and_check(
 
     if let Some(preds) = guards.per_slot.get(s_idx) {
         for pred in preds {
-            if !pred.check(arena, &state.slots, slot_names)? {
+            if !state.run_guard(arena, slot_names, pred) {
                 return Ok(false);
             }
         }
@@ -1538,7 +1578,7 @@ fn bind_slot_and_check(
         let bit = 1u64 << (g_idx as u64);
         if (state.checked_multi & bit) == 0 && (state.bound_mask & *req_mask) == *req_mask {
             state.checked_multi |= bit;
-            if !mg.check(arena, &state.slots, slot_names)? {
+            if !state.run_guard(arena, slot_names, mg) {
                 return Ok(false);
             }
         }
@@ -1923,7 +1963,7 @@ fn exec_ac_match(
         if attempt_idx > 0 {
             *backtracks += 1;
         }
-        let saved_state = *state;
+        let saved_state = state.clone();
         let mut used = vec![false; n];
         if ac_step(
             arena,
@@ -2099,7 +2139,7 @@ fn ac_step(
                 }
                 had_candidate = true;
 
-                let saved_state = *state;
+                let saved_state = state.clone();
                 used[k] = true;
                 let sub_cursors = [cand];
                 let ok = exec_program(
@@ -2142,7 +2182,7 @@ fn ac_step(
                 if used[k] {
                     continue;
                 }
-                let saved_state = *state;
+                let saved_state = state.clone();
                 // Hoisted 1-slot & ready multi-slot predicates execute IMMEDIATELY here:
                 // invalid candidates are rejected before recursing into remaining AC items!
                 if !bind_slot_and_check(arena, state, guards, slot_names, *slot, args[k])? {
@@ -2188,7 +2228,7 @@ fn ac_step(
                 }
                 had_candidate = true;
 
-                let saved_state = *state;
+                let saved_state = state.clone();
                 used[k] = true;
                 let ok = ac_step(
                     arena,

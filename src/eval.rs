@@ -25,6 +25,7 @@ use crate::resolve::{
     ResolvedExpr, ResolvedExprKind, ResolvedModule, ResolvedPat, ResolvedPatHead, ResolvedPatKind,
     ResolvedRule, ResolvedRuleId, ResolvedRuleLhs, ResolvedStmt, VarRef,
 };
+use crate::stack::with_large_stack;
 use crate::tensor::IndexArg;
 use crate::{BuiltinId, DagArena, EvalError, FnSlotId, HeadId, KeyId, Span, Value};
 
@@ -85,18 +86,22 @@ pub struct ModuleEvalOutput {
 
 /// Compiles and evaluates a Cardinal source module in `arena`.
 pub fn eval_module(arena: &mut DagArena, source: &str) -> Result<ModuleEvalOutput, RuntimeError> {
-    let out = compile_module(source)?;
-    let mut evaluator = Evaluator::new();
-    let mut eval_out = evaluator.eval_resolved_module(arena, &out.resolved)?;
-    eval_out.warnings = out.warnings;
-    Ok(eval_out)
+    with_large_stack(|| {
+        let out = compile_module(source)?;
+        let mut evaluator = Evaluator::new();
+        let mut eval_out = evaluator.eval_resolved_module(arena, &out.resolved)?;
+        eval_out.warnings = out.warnings;
+        Ok(eval_out)
+    })
 }
 
 /// Compiles and evaluates a single standalone Cardinal expression in `arena`.
 pub fn eval_expr(arena: &mut DagArena, source: &str) -> Result<Value, RuntimeError> {
-    let out = compile_expr(source)?;
-    let mut evaluator = Evaluator::new();
-    evaluator.eval_resolved_expr(arena, &out.resolved)
+    with_large_stack(|| {
+        let out = compile_expr(source)?;
+        let mut evaluator = Evaluator::new();
+        evaluator.eval_resolved_expr(arena, &out.resolved)
+    })
 }
 
 // ============================================================================
@@ -144,6 +149,14 @@ impl Evaluator {
 
     /// Evaluates a pre-resolved `ResolvedModule` in `arena`.
     pub fn eval_resolved_module(
+        &mut self,
+        arena: &mut DagArena,
+        module: &ResolvedModule,
+    ) -> Result<ModuleEvalOutput, RuntimeError> {
+        with_large_stack(|| self.eval_resolved_module_inner(arena, module))
+    }
+
+    fn eval_resolved_module_inner(
         &mut self,
         arena: &mut DagArena,
         module: &ResolvedModule,
@@ -214,7 +227,9 @@ impl Evaluator {
         })
     }
 
-    /// Evaluates a pre-resolved `ResolvedExpr` in `arena`.
+    /// Evaluates a pre-resolved `ResolvedExpr` in `arena` on the current stack.
+    ///
+    /// Wrap the call in [`with_large_stack`] if `expr` may recurse deeply.
     pub fn eval_resolved_expr(
         &mut self,
         arena: &mut DagArena,
@@ -320,6 +335,7 @@ impl Evaluator {
         expr: &ResolvedExpr,
         fn_name_hint: Option<&str>,
     ) -> Result<Value, RuntimeError> {
+        arena.check_stack()?;
         let res = self.eval_expr_named_inner(arena, expr, fn_name_hint);
         if res.is_err() {
             self.record_err_span(expr.span);
@@ -719,12 +735,12 @@ impl Evaluator {
                 for it in items {
                     out.push(self.lower_pat(arena, it)?);
                 }
-                Ok(Pat::mul(out))
+                canonical_mul_pat(arena, out)
             }
             ResolvedPatKind::Pow(base, exp) => {
                 let b = self.lower_pat(arena, base)?;
                 let e = self.lower_pat(arena, exp)?;
-                Ok(Pat::pow(b, e))
+                canonical_pow_pat(arena, b, e)
             }
             ResolvedPatKind::List(items) => {
                 let mut out = Vec::with_capacity(items.len());
@@ -763,7 +779,7 @@ impl Evaluator {
                         }
                         let base = r_args.pop().unwrap();
                         let half = arena.rational(1, 2)?;
-                        Ok(Pat::pow(base, Pat::Lit(half)))
+                        canonical_pow_pat(arena, base, Pat::Lit(half))
                     }
                     ResolvedPatHead::NamedIntrinsic(other) => {
                         let hid = arena.intern_head(other);
@@ -1028,6 +1044,95 @@ impl Evaluator {
 // ============================================================================
 // 4. Concrete Condition Validation & Slot-Mask Analysis Helpers
 // ============================================================================
+
+/// Builds a `Mul` pattern in the form `DagArena::mul_many` stores products: numeric factors folded into
+/// one coefficient, a unit coefficient dropped, and a coefficient distributed over a lone sum.
+fn canonical_mul_pat(arena: &mut DagArena, items: Vec<Pat>) -> Result<Pat, RuntimeError> {
+    let original = Pat::mul(items);
+    let Pat::App { args, .. } = &original else {
+        return Ok(original);
+    };
+
+    let mut coeff: Option<Value> = None;
+    let mut factors = Vec::with_capacity(args.len());
+    for arg in args {
+        match arg {
+            Pat::Lit(v) if v.is_number() => {
+                coeff = Some(match coeff {
+                    Some(c) => arena.mul(c, *v)?,
+                    None => *v,
+                });
+            }
+            other => factors.push(other.clone()),
+        }
+    }
+
+    let Some(c) = coeff else {
+        return Ok(original);
+    };
+    if factors.is_empty() {
+        return Ok(Pat::Lit(c));
+    }
+    // `0 * u` cannot bind `u`, and `1 * ..rest` needs its enclosing `Mul`: keep both as written.
+    if c.is_exact_zero() || matches!(factors.as_slice(), [Pat::Rest(_)]) {
+        return Ok(original);
+    }
+    if c.is_exact_one() {
+        return Ok(if factors.len() == 1 {
+            factors.remove(0)
+        } else {
+            Pat::mul(factors)
+        });
+    }
+    if let [Pat::App {
+        head: HeadId::ADD,
+        args: terms,
+        kwargs,
+    }] = factors.as_slice()
+    {
+        if kwargs.is_empty() && !terms.iter().any(|t| matches!(t, Pat::Rest(_))) {
+            let mut distributed = Vec::with_capacity(terms.len());
+            for term in terms {
+                distributed.push(canonical_mul_pat(arena, vec![Pat::Lit(c), term.clone()])?);
+            }
+            return Ok(Pat::add(distributed));
+        }
+    }
+    factors.insert(0, Pat::Lit(c));
+    Ok(Pat::mul(factors))
+}
+
+/// Builds a `Pow` pattern in the form `DagArena::pow` stores powers: numeric powers folded, `u^1`
+/// unwrapped, and `(u^a)^n` merged to `u^(a*n)` for exact integer `n`.
+fn canonical_pow_pat(arena: &mut DagArena, base: Pat, exp: Pat) -> Result<Pat, RuntimeError> {
+    let Pat::Lit(e) = exp else {
+        return Ok(Pat::pow(base, exp));
+    };
+    if e.is_exact_one() {
+        return Ok(base);
+    }
+    match base {
+        Pat::Lit(b) if b.is_number() && e.is_number() => {
+            let folded = arena.pow(b, e)?;
+            Ok(if folded.is_number() {
+                Pat::Lit(folded)
+            } else {
+                Pat::pow(Pat::Lit(b), exp)
+            })
+        }
+        Pat::App {
+            head: HeadId::POW,
+            mut args,
+            kwargs,
+        } if args.len() == 2 && kwargs.is_empty() && e.is_exact_integer() && !e.is_exact_zero() => {
+            let inner_exp = args.remove(1);
+            let inner_base = args.remove(0);
+            let merged = canonical_mul_pat(arena, vec![inner_exp, Pat::Lit(e)])?;
+            canonical_pow_pat(arena, inner_base, merged)
+        }
+        base => Ok(Pat::pow(base, exp)),
+    }
+}
 
 fn expect_concrete_bool(val: Value, construct: &'static str) -> Result<bool, EvalError> {
     match val {

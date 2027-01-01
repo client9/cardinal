@@ -21,6 +21,7 @@ use crate::ast::{
     Module, ParamAst, PatAst, PatAstKind, RuleLhsAst, Stmt, SymBind, UnaryOp,
 };
 use crate::lexer::{tokenize, Span, Token, TokenKind};
+use crate::stack::{stack_exhausted, with_large_stack, MAX_NESTING_DEPTH};
 use crate::{BigIntVal, BigRatVal};
 
 // Binding power levels
@@ -39,18 +40,22 @@ const BP_POSTFIX: u8 = 22;
 
 /// Parses a complete Cardinal source module (`Module := Stmt*`).
 pub fn parse_module(source: &str) -> Result<Module, CompileError> {
-    let tokens = tokenize(source)?;
-    let mut parser = Parser::new(tokens);
-    parser.parse_module_inner()
+    with_large_stack(|| {
+        let tokens = tokenize(source)?;
+        let mut parser = Parser::new(tokens);
+        parser.parse_module_inner()
+    })
 }
 
 /// Parses a single standalone Cardinal expression (requiring full consumption up to `Eof`).
 pub fn parse_expr(source: &str) -> Result<Expr, CompileError> {
-    let tokens = tokenize(source)?;
-    let mut parser = Parser::new(tokens);
-    let expr = parser.parse_expr_bp(BP_NONE)?;
-    parser.expect_kind(&TokenKind::Eof, "end of expression")?;
-    Ok(expr)
+    with_large_stack(|| {
+        let tokens = tokenize(source)?;
+        let mut parser = Parser::new(tokens);
+        let expr = parser.parse_expr_bp(BP_NONE)?;
+        parser.expect_kind(&TokenKind::Eof, "end of expression")?;
+        Ok(expr)
+    })
 }
 
 struct Parser {
@@ -58,6 +63,8 @@ struct Parser {
     pos: usize,
     /// Nesting depth inside `(...)` or `[...]` (reset to `0` inside `{ ... }` blocks).
     bracket_depth: usize,
+    /// Current recursion depth of nested expressions (bounded by `MAX_NESTING_DEPTH`).
+    nesting_depth: usize,
 }
 
 impl Parser {
@@ -66,6 +73,7 @@ impl Parser {
             tokens,
             pos: 0,
             bracket_depth: 0,
+            nesting_depth: 0,
         }
     }
 
@@ -126,6 +134,22 @@ impl Parser {
                 span: tok.span,
             })
         }
+    }
+
+    /// Runs one level of recursive descent, rejecting source nested beyond `MAX_NESTING_DEPTH`.
+    fn with_nesting<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, CompileError>,
+    ) -> Result<T, CompileError> {
+        if self.nesting_depth >= MAX_NESTING_DEPTH || stack_exhausted() {
+            return Err(CompileError::NestingTooDeep {
+                span: self.peek().span,
+            });
+        }
+        self.nesting_depth += 1;
+        let res = f(self);
+        self.nesting_depth -= 1;
+        res
     }
 
     fn with_bracket<T>(
@@ -380,6 +404,10 @@ impl Parser {
     // ========================================================================
 
     fn parse_expr_bp(&mut self, min_bp: u8) -> Result<Expr, CompileError> {
+        self.with_nesting(|p| p.parse_expr_bp_inner(min_bp))
+    }
+
+    fn parse_expr_bp_inner(&mut self, min_bp: u8) -> Result<Expr, CompileError> {
         let mut lhs = self.parse_prefix()?;
 
         loop {
@@ -740,6 +768,10 @@ impl Parser {
     }
 
     fn parse_if_expr(&mut self) -> Result<Expr, CompileError> {
+        self.with_nesting(Self::parse_if_expr_inner)
+    }
+
+    fn parse_if_expr_inner(&mut self) -> Result<Expr, CompileError> {
         let if_tok = self.expect_kind(&TokenKind::If, "`if`")?;
         let cond = self.parse_expr_bp(BP_NONE)?;
         let then_block = self.parse_block()?;
@@ -1148,6 +1180,22 @@ fn expr_to_pat(expr: Expr) -> Result<PatAst, CompileError> {
                         return Ok(PatAst::new(PatAstKind::BigInt(nbi), span));
                     }
                     return Ok(PatAst::new(PatAstKind::Rational(r), span));
+                }
+                // Divide inexact literals directly: `2 * 3.0^(-1)` would round twice, unlike `2/3.0`.
+                let as_f64 = |k: &PatAstKind| -> Option<f64> {
+                    match k {
+                        PatAstKind::Int(i) => Some(*i as f64),
+                        PatAstKind::Float(v) => Some(*v),
+                        _ => None,
+                    }
+                };
+                if let (Some(num), Some(den)) = (as_f64(&lp.kind), as_f64(&rp.kind)) {
+                    if den == 0.0 {
+                        return Err(CompileError::DivisionByZeroInPattern { span });
+                    }
+                    if !matches!(lp.kind, PatAstKind::Int(0)) {
+                        return Ok(PatAst::new(PatAstKind::Float(num / den), span));
+                    }
                 }
                 let inv_rhs = PatAst::new(
                     PatAstKind::Pow(

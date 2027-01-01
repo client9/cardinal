@@ -183,3 +183,21 @@ fn cli_doc_index_category_symbol_and_unknown_suggestions() {
     assert_eq!(miss_out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&miss_out.stderr).contains("did you mean: real_digits"));
 }
+
+#[test]
+fn cli_runaway_recursion_and_nesting_exit_cleanly() {
+    let runaway = Command::new(cardinal_bin())
+        .args(["-e", "fn f(n) => f(n + 1); f(1)"])
+        .output()
+        .unwrap();
+    assert_eq!(runaway.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&runaway.stderr).contains("recursion limit exceeded"));
+
+    let nested = format!("{}1{}", "(".repeat(20_000), ")".repeat(20_000));
+    let too_deep = Command::new(cardinal_bin())
+        .args(["-e", &nested])
+        .output()
+        .unwrap();
+    assert_eq!(too_deep.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&too_deep.stderr).contains("nested too deeply"));
+}
