@@ -59,7 +59,7 @@ pub use rewrite::{
     RuleProfileStats, TraceEvent, TraceFilter,
 };
 pub use stack::{with_large_stack, MAX_CALL_DEPTH, MAX_NESTING_DEPTH};
-pub use tensor::{IndexArg, IndexSpec, ListBuffer, SliceBuf, StridedBuf};
+pub use tensor::{IndexArg, IndexSpec, ListBuffer, SliceBuf, StridedBuf, MAX_LIST_LEN};
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -237,6 +237,10 @@ pub enum EvalError {
     RecursionLimitExceeded {
         depth: usize,
     },
+    /// A list, tensor or string would exceed `MAX_LIST_LEN` elements.
+    SizeLimitExceeded {
+        max: usize,
+    },
     RewriteFailed(Box<RewriteError>),
 }
 
@@ -316,6 +320,9 @@ impl fmt::Display for EvalError {
             }
             Self::RecursionLimitExceeded { depth } => {
                 write!(f, "recursion limit exceeded (call depth {depth})")
+            }
+            Self::SizeLimitExceeded { max } => {
+                write!(f, "requested size exceeds the maximum of {max} elements")
             }
             Self::RewriteFailed(err) => write!(f, "{err}"),
         }

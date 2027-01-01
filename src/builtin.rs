@@ -10,6 +10,7 @@ use crate::rewrite::{
     rewrite_bottom_up, rewrite_fixpoint, rewrite_once, rewrite_top_down, RewriteBudget,
     RewriteError,
 };
+use crate::tensor::check_list_len;
 use crate::{DagArena, Domain, EvalError, HeadId, KeyId, Value};
 
 /// Compact `Copy` identifier for a built-in function or symbolic constructor (`Value::Builtin`).
@@ -1231,6 +1232,7 @@ pub(crate) fn call_builtin_impl(
                 Some(dv) => expect_domain_arg(arena, dv)?,
                 None => Domain::Complex,
             };
+            check_list_len(n)?;
             Ok(arena.sym_vec(&prefix, n, domain))
         }
         BuiltinId::SYM_MAT => {

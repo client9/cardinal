@@ -541,6 +541,28 @@ pub enum IndexArg {
 // 4. Internal Packing, Optimistic Single-Pass Accumulator & Metadata Helpers
 // ============================================================================
 
+/// Maximum number of elements in one generated list, tensor or padded/joined string.
+///
+/// Checked before allocating: a failed or overcommitted allocation would abort or stall the process.
+pub const MAX_LIST_LEN: usize = 100_000_000;
+
+/// Rejects a requested element count above `MAX_LIST_LEN`.
+#[inline]
+pub(crate) fn check_list_len(n: usize) -> Result<usize, EvalError> {
+    if n > MAX_LIST_LEN {
+        return Err(EvalError::SizeLimitExceeded { max: MAX_LIST_LEN });
+    }
+    Ok(n)
+}
+
+/// Element count of a newly generated tensor of `shape`, limited to `MAX_LIST_LEN`.
+fn generated_len(shape: &[usize]) -> Result<usize, EvalError> {
+    if shape.contains(&0) {
+        return Ok(0);
+    }
+    check_list_len(shape.iter().fold(1usize, |acc, &d| acc.saturating_mul(d)))
+}
+
 #[inline]
 pub(crate) fn checked_shape_product(shape: &[usize]) -> Result<usize, EvalError> {
     shape
@@ -791,6 +813,7 @@ impl DagArena {
         if shape[0] == 0 || shape.len() == 1 {
             return Ok(self.make_list(Vec::new()));
         }
+        check_list_len(shape[0])?;
         let sub = self.build_zero_dim_shape(&shape[1..])?;
         Ok(self.alloc_generic_unpacked(SliceBuf::new(vec![sub; shape[0]])))
     }
@@ -3221,7 +3244,7 @@ impl DagArena {
                 let mut pos0 = 0usize;
                 for _ in 0..num_windows {
                     windows.push(self.intern_str_char_slice(sid, pos0, size));
-                    pos0 += st;
+                    pos0 = pos0.saturating_add(st);
                 }
                 return Ok(self.make_list(windows));
             }
@@ -3230,7 +3253,7 @@ impl DagArena {
             while pos0 < len {
                 let win = size.min(len - pos0);
                 chunks.push(self.intern_str_char_slice(sid, pos0, win));
-                pos0 += size;
+                pos0 = pos0.saturating_add(size);
             }
             return Ok(self.make_list(chunks));
         }
@@ -3293,7 +3316,7 @@ impl DagArena {
                     for _ in 0..num_windows {
                         let end = pos + (size as i64) - 1;
                         windows.push(self.list_slice_1based_zero_copy(lid, pos, end)?);
-                        pos += st as i64;
+                        pos = pos.saturating_add(st as i64);
                     }
                     return Ok(self.make_list(windows));
                 }
@@ -3304,9 +3327,9 @@ impl DagArena {
         let mut chunks = Vec::with_capacity(len.div_ceil(size));
         let mut start = 1i64;
         while (start as usize) <= len {
-            let end = ((start as usize) + size - 1).min(len) as i64;
+            let end = (start as usize).saturating_add(size - 1).min(len) as i64;
             chunks.push(self.list_slice_1based_zero_copy(lid, start, end)?);
-            start += size as i64;
+            start = start.saturating_add(size as i64);
         }
         Ok(self.alloc_generic_unpacked(SliceBuf::new(chunks)))
     }
@@ -3347,9 +3370,8 @@ impl DagArena {
                 return Ok(self.make_list(Vec::new()));
             }
             let raw_steps = ((b - a) / s).floor();
-            // Beyond 2^53 steps the indices themselves are no longer exact (and would not fit in memory).
-            if raw_steps >= 9_007_199_254_740_992.0 {
-                return Err(EvalError::IntegerOverflow);
+            if raw_steps >= MAX_LIST_LEN as f64 {
+                return Err(EvalError::SizeLimitExceeded { max: MAX_LIST_LEN });
             }
             // `(0.3 - 0.0) / 0.1` is just below 3, so also try one step more. The endpoint counts as
             // reached if it is overshot only by rounding error, and is then emitted as exactly `stop`.
@@ -3386,6 +3408,12 @@ impl DagArena {
         let init_ord = self.numeric_cmp(start, stop).unwrap();
         if (s_pos && init_ord == Ordering::Greater) || (!s_pos && init_ord == Ordering::Less) {
             return Ok(self.make_list(Vec::new()));
+        }
+        let neg_start = self.mul_numbers(Value::Int(-1), start)?;
+        let span = self.add_numbers(stop, neg_start)?;
+        let steps = self.div(span, step)?;
+        if self.as_f64_lossy(steps).is_none_or(|n| n >= MAX_LIST_LEN as f64) {
+            return Err(EvalError::SizeLimitExceeded { max: MAX_LIST_LEN });
         }
         let tol = self.range_rounding_tolerance(start, stop, step)?;
         let mut acc = ElementsAcc::with_capacity(16);
@@ -3462,7 +3490,7 @@ impl DagArena {
         let diff = (b - a).unsigned_abs();
         let step_abs = s.unsigned_abs();
         let count_u128 = diff / step_abs + 1;
-        let count = usize::try_from(count_u128).map_err(|_| EvalError::IntegerOverflow)?;
+        let count = check_list_len(usize::try_from(count_u128).unwrap_or(usize::MAX))?;
         let mut out = Vec::with_capacity(count);
         let mut cur = a;
         for _ in 0..count {
@@ -3475,6 +3503,7 @@ impl DagArena {
     /// `linspace(start, stop, n)` (`SPEC.md` §4.3, Architecture §6.3):
     /// Produces `DenseFloat` on float inputs, and exact `Int`/`Rational`/symbolic grids on exact/symbolic inputs.
     pub fn linspace(&mut self, start: Value, stop: Value, n: usize) -> Result<Value, EvalError> {
+        check_list_len(n)?;
         if n == 0 {
             return Ok(self.make_list(Vec::new()));
         }
@@ -3555,7 +3584,7 @@ impl DagArena {
                 "`tabulate` shape must have rank >= 1",
             ));
         }
-        let total = checked_shape_product(shape)?;
+        let total = generated_len(shape)?;
         if total == 0 {
             return self.build_zero_dim_shape(shape);
         }
@@ -3640,7 +3669,7 @@ impl DagArena {
         if shape.is_empty() {
             return Err(EvalError::DomainError("`fill` shape must have rank >= 1"));
         }
-        let total = checked_shape_product(shape)?;
+        let total = generated_len(shape)?;
         if total == 0 {
             return self.build_zero_dim_shape(shape);
         }
@@ -3687,7 +3716,7 @@ impl DagArena {
         if n == 0 {
             return Ok(self.make_list(Vec::new()));
         }
-        let total = n.checked_mul(n).ok_or(EvalError::IntegerOverflow)?;
+        let total = generated_len(&[n, n])?;
         let mut data = vec![0i64; total];
         for i in 0..n {
             data[i * n + i] = 1;
@@ -3755,7 +3784,7 @@ impl DagArena {
         }
         let k_abs = k.unsigned_abs();
         let dim = n.checked_add(k_abs).ok_or(EvalError::IntegerOverflow)?;
-        let total = dim.checked_mul(dim).ok_or(EvalError::IntegerOverflow)?;
+        let total = generated_len(&[dim, dim])?;
         let (r_off, c_off) = if k >= 0 { (0usize, k_abs) } else { (k_abs, 0usize) };
 
         match self.lists[lid.0 as usize].buffer.clone() {
@@ -3821,7 +3850,7 @@ impl DagArena {
         domain: Domain,
     ) -> Result<Value, EvalError> {
         let [m, n] = shape;
-        let total = m.checked_mul(n).ok_or(EvalError::IntegerOverflow)?;
+        let total = generated_len(&shape)?;
         if total == 0 {
             return self.build_zero_dim_shape(&shape);
         }
@@ -3861,7 +3890,7 @@ impl DagArena {
     where
         F: FnMut(&mut DagArena, Value) -> Result<Value, EvalError>,
     {
-        let mut acc = ElementsAcc::with_capacity(n.saturating_add(1));
+        let mut acc = ElementsAcc::with_capacity(check_list_len(n.saturating_add(1))?);
         acc.push(x);
         for _ in 0..n {
             x = f(self, x)?;
@@ -4522,7 +4551,7 @@ impl DagArena {
                         .checked_add(self.strings[sid.0 as usize].key.byte_len)
                         .ok_or(EvalError::IntegerOverflow)?;
                 }
-                let mut buf = String::with_capacity(total_bytes);
+                let mut buf = String::with_capacity(check_list_len(total_bytes)?);
                 for (i, &it) in items.iter().enumerate() {
                     if i > 0 {
                         if let Some(ssid) = sep_sid_opt {
@@ -4555,7 +4584,7 @@ impl DagArena {
                         .checked_add(self.lists[lid.0 as usize].buffer.len())
                         .ok_or(EvalError::IntegerOverflow)?;
                 }
-                let mut acc = ElementsAcc::with_capacity(total_len);
+                let mut acc = ElementsAcc::with_capacity(check_list_len(total_len)?);
                 for (i, &it) in items.iter().enumerate() {
                     if i > 0 {
                         for &se in &sep_elems {
@@ -4601,6 +4630,7 @@ impl DagArena {
         pad_opt: Option<Value>,
         left: bool,
     ) -> Result<Value, EvalError> {
+        check_list_len(width)?;
         match seq {
             Value::Str(sid) => {
                 let pad_char_str = match pad_opt {

@@ -2,6 +2,7 @@
 
 use cardinal_core::{
     eval_expr, eval_module, CompileError, DagArena, EvalError, RuntimeError, MAX_CALL_DEPTH,
+    MAX_LIST_LEN,
 };
 
 /// Evaluates `src` and formats its final value.
@@ -209,7 +210,7 @@ fn inexact_ranges_do_not_overshoot_a_stop_between_steps() {
     assert_eq!(run("range(1.0, 0.0, step: 0.1)"), "[]");
     assert_eq!(
         run_err("range(0.0, 1e20, step: 1e-5)"),
-        RuntimeError::Eval(EvalError::IntegerOverflow)
+        RuntimeError::Eval(EvalError::SizeLimitExceeded { max: MAX_LIST_LEN })
     );
 }
 
@@ -378,4 +379,77 @@ fn subst_has_no_size_or_depth_limit() {
         run("sym x; let xs = map(1..20000, k => x + k); subst(xs, ^x => 0) == (1..20000)"),
         "true"
     );
+}
+
+// --- Oversized results ---
+
+#[test]
+fn oversized_results_are_errors_not_panics() {
+    let max = i64::MAX;
+    for src in [
+        format!("1..{max}"),
+        "1..100000001".to_string(),
+        format!("range({max}, 1, step: -1)"),
+        format!("range(-{max}, {max})"),
+        "range(0, 1, step: 1/10^12)".to_string(),
+        "range(0, 10^30)".to_string(),
+        "range(bf(0, 64), bf(1, 64), step: bf(\"1e-15\", 64))".to_string(),
+        "range(0.0, 1.0, step: 1e-300)".to_string(),
+        format!("zeros({max})"),
+        "ones(1000000000000)".to_string(),
+        "zeros([1000000, 1000000])".to_string(),
+        format!("zeros([{max}, {max}])"),
+        format!("zeros([{max}, 0])"),
+        format!("eye({max})"),
+        "eye(1000000)".to_string(),
+        format!("diag([1, 2], {max})"),
+        format!("tabulate({max}, i => i)"),
+        format!("linspace(0, 1, {max})"),
+        format!("linspace(0.0, 1.0, {max})"),
+        format!("logspace(0, 1, {max})"),
+        format!("sym_vec(\"x\", {max})"),
+        format!("sym_mat(\"x\", [{max}, 2])"),
+        format!("nest_list(x => x, 0, {max})"),
+        format!("pad_left(\"a\", {max})"),
+        format!("pad_right([1], {max}, pad: 0)"),
+        "outer(1..100000, 1..100000, (a, b) => 1)".to_string(),
+    ] {
+        assert_eq!(
+            run_err(&src),
+            RuntimeError::Eval(EvalError::SizeLimitExceeded { max: MAX_LIST_LEN }),
+            "{src}"
+        );
+    }
+    for src in [
+        format!("real_digits(1.5, at: {max})"),
+        format!("real_digits(1/4, at: {max})"),
+    ] {
+        assert!(
+            matches!(
+                run_err(&src),
+                RuntimeError::Eval(EvalError::DomainError(_))
+            ),
+            "{src}"
+        );
+    }
+}
+
+#[test]
+fn huge_arguments_with_small_results_still_work() {
+    let max = i64::MAX;
+    let cases = [
+        (format!("range(1, {max}, step: {})", max - 1), format!("[1, {max}]")),
+        (format!("zeros([0, {max}])"), "[]".to_string()),
+        (format!("chunk([1, 2, 3], {max})"), "[[1, 2, 3]]".to_string()),
+        (format!("chunk(\"abc\", {max})"), "[\"abc\"]".to_string()),
+        (format!("chunk([1, 2, 3], 2, step: {max})"), "[[1, 2]]".to_string()),
+        (format!("chunk([[1], 2, 3], 2, step: {max})"), "[[[1], 2]]".to_string()),
+        (format!("chunk(\"abc\", 2, step: {max})"), "[\"ab\"]".to_string()),
+        ("len(1..2000000)".to_string(), "2000000".to_string()),
+        ("real_digits(1/4, at: 1)".to_string(), "[[0, 0, 2, 5], 2]".to_string()),
+        (format!("real_digits(1/4, at: -{max})"), format!("[[], -{}]", max - 1)),
+    ];
+    for (src, expected) in cases {
+        assert_eq!(run(&src), expected, "{src}");
+    }
 }

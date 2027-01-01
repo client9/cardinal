@@ -1601,6 +1601,16 @@ fn lowest_k_digits_in_base(n: Natural, base: u64, k: usize) -> Result<Vec<i64>, 
     Ok(out)
 }
 
+/// Validates a digit count derived from `at` (when `len` is omitted); negative counts mean no digits.
+fn derived_digit_len(count: i128) -> Result<usize, EvalError> {
+    if count > MAX_DIGIT_LEN as i128 {
+        return Err(EvalError::DomainError(
+            "`real_digits` digit count implied by `at` exceeds maximum limit (10,000,000)",
+        ));
+    }
+    Ok(count.max(0) as usize)
+}
+
 /// Computes `real_digits(x, len_opt, base, at_opt)` -> `(digits: Vec<i64>, exp: ExactOwned)` (`SPEC.md` §4.4).
 pub fn real_digits(
     x: NumRef<'_>,
@@ -1648,13 +1658,7 @@ pub fn real_digits(
                             "non-terminating rational in `real_digits` requires an explicit `len` argument",
                         ));
                     };
-                    let min_place = -(m as i64);
-                    if start_place < min_place {
-                        0
-                    } else {
-                        usize::try_from(start_place - min_place + 1)
-                            .map_err(|_| EvalError::IntegerOverflow)?
-                    }
+                    derived_digit_len((start_place as i128) + (m as i128) + 1)?
                 }
             };
 
@@ -1808,8 +1812,7 @@ pub fn real_digits(
                                 "requested `at` place in `real_digits` is below floating-point precision",
                             ));
                         }
-                        usize::try_from((a as i128) - min_place + 1)
-                            .map_err(|_| EvalError::IntegerOverflow)?
+                        derived_digit_len((a as i128) - min_place + 1)?
                     }
                 },
             };
