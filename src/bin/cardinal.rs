@@ -16,7 +16,7 @@ use std::io::{self, IsTerminal, Read};
 use std::process::ExitCode;
 
 use cardinal_core::{
-    compile_module, format_diagnostic, DagArena, Evaluator, RuntimeError,
+    compile_module, format_cli_doc, format_diagnostic, DagArena, Evaluator, RuntimeError,
 };
 
 const EXIT_OK: u8 = 0;
@@ -26,6 +26,7 @@ const EXIT_COMPILE_OR_CLI_ERR: u8 = 2;
 enum CliAction {
     Help,
     Version,
+    Doc(Option<String>),
     EvalInline(String),
     Stdin,
     File(String),
@@ -38,9 +39,11 @@ Usage:
   cardinal -e '<source>'       Evaluate an inline Cardinal expression or module
   cardinal -                   Read and evaluate Cardinal source from stdin
   <cmd> | cardinal             Read and evaluate piped stdin
+  cardinal --doc [topic]       Show documentation index, category, or symbol reference
 
 Options:
   -e, --eval <source>          Inline Cardinal source to evaluate
+  --doc [topic]                Print documentation for all topics, a category, or a symbol
   -h, --help                   Print help information
   -V, --version                Print version information"
 }
@@ -49,13 +52,31 @@ fn parse_cli_args<I>(args: I, stdin_is_tty: bool) -> Result<CliAction, String>
 where
     I: IntoIterator<Item = String>,
 {
-    let mut it = args.into_iter();
+    let mut it = args.into_iter().peekable();
     let mut action: Option<CliAction> = None;
 
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "-h" | "--help" => return Ok(CliAction::Help),
             "-V" | "--version" => return Ok(CliAction::Version),
+            "--doc" => {
+                if action.is_some() {
+                    return Err("multiple actions specified".to_string());
+                }
+                // Consume next argument as topic unless absent (notice `=>`, `^`, `..`, `|`, `_` do not start with `-`).
+                let topic = match it.peek() {
+                    Some(next) if !next.starts_with('-') => it.next(),
+                    _ => None,
+                };
+                action = Some(CliAction::Doc(topic));
+            }
+            _ if arg.starts_with("--doc=") => {
+                if action.is_some() {
+                    return Err("multiple actions specified".to_string());
+                }
+                let topic = arg["--doc=".len()..].to_string();
+                action = Some(CliAction::Doc(if topic.is_empty() { None } else { Some(topic) }));
+            }
             "-e" | "--eval" => {
                 let Some(code) = it.next() else {
                     return Err(format!("missing source argument after `{arg}`"));
@@ -181,6 +202,16 @@ fn main() -> ExitCode {
             println!("cardinal {}", env!("CARGO_PKG_VERSION"));
             ExitCode::from(EXIT_OK)
         }
+        CliAction::Doc(topic) => match format_cli_doc(topic.as_deref()) {
+            Ok(text) => {
+                println!("{text}");
+                ExitCode::from(EXIT_OK)
+            }
+            Err(err) => {
+                eprintln!("cardinal: error: {err}");
+                ExitCode::from(EXIT_COMPILE_OR_CLI_ERR)
+            }
+        },
         CliAction::EvalInline(source) => ExitCode::from(execute_source("<eval>", &source)),
         CliAction::Stdin => {
             let mut buf = String::new();

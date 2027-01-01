@@ -1,0 +1,15 @@
+// Exact Rational Matrices, Symbolic Tensors & Unified Sequences
+// Run: cardinal examples/matrices_and_strings.cdl
+
+let hilbert3 = tabulate([3, 3], (i, j) => 1 / (i + j - 1))
+let sym_a = sym_mat("a", [2, 3], domain: "Real")
+
+// Same `window` pipeline works identically on both `List` and Unicode `Str`:
+let middle = s => s | drop(_, 1) | drop(_, -1) | reverse
+
+[
+  diag(hilbert3),
+  transpose(sym_a)[3],
+  middle([10, 20, 30, 40]),
+  middle("αβγδ"),
+]

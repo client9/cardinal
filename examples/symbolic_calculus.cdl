@@ -1,0 +1,24 @@
+// Symbolic Differentiation & Trigonometric Rewrite Showcase
+// Run: cardinal examples/symbolic_calculus.cdl
+
+sym x
+
+fn diff = [
+  (c, v)      => 0                               where is_sym(v) && free_of(c, v),
+  (v, v)      => 1                               where is_sym(v),
+  (u + w, v)  => diff(u, v) + diff(w, v)         where is_sym(v),
+  (u * w, v)  => diff(u, v) * w + u * diff(w, v) where is_sym(v),
+  (u^n, v)    => n * u^(n - 1) * diff(u, v)      where is_sym(v) && is_exact_int(n),
+  (sin(u), v) => cos(u) * diff(u, v)             where is_sym(v),
+  (cos(u), v) => -sin(u) * diff(u, v)            where is_sym(v),
+]
+
+let trig_simplify = [
+  sin(a)^2 + cos(a)^2 + ..rest          => 1 + rest,
+  c * sin(a)^2 + c * cos(a)^2 + ..rest  => c + rest,
+]
+
+// Differentiate sin(2x)^2 + cos(2x)^2 + x^3 and simplify:
+let expr = sin(2x)^2 + cos(2x)^2 + x^3
+let deriv = expr | rewrite(_, trig_simplify) | diff(_, x)
+[deriv, subst(deriv, ^x => 5)]

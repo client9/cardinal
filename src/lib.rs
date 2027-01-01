@@ -22,6 +22,7 @@
 pub mod ast;
 pub(crate) mod bignum;
 pub mod builtin;
+pub mod docs;
 pub mod eval;
 pub mod lexer;
 pub mod matcher;
@@ -34,6 +35,10 @@ pub mod tensor;
 pub use ast::{format_diagnostic, CompileError, CompileWarning};
 pub use bignum::{BigFloatVal, BigIntVal, BigRatVal, DEFAULT_BF_BITS, MAX_BF_BITS, MIN_BF_BITS};
 pub use builtin::BuiltinId;
+pub use docs::{
+    all_doc_entries, builtin_doc, format_cli_doc, lookup_doc, prelude_doc,
+    render_reference_markdown, DocCategory, DocEntry, DocLookup, SYNTAX_DOCS,
+};
 pub use eval::{eval_expr, eval_module, Evaluator, ModuleEvalOutput, RuntimeError};
 pub use lexer::{LexError, Span, Token, TokenKind};
 pub use matcher::{CompiledRule, CompiledRuleSet, MatchHit, MatchStats, RuleSet};
@@ -2611,10 +2616,10 @@ impl DagArena {
                             }
                             _ => {
                                 let children = self.list_children_values(lid);
-                                for &child in children.iter().rev() {
-                                    stack.push(ChopFrame::Visit(child));
+                                stack.push(ChopFrame::PostList(cur, children.clone()));
+                                for c in children.into_iter().rev() {
+                                    stack.push(ChopFrame::Visit(c));
                                 }
-                                stack.push(ChopFrame::PostList(cur, children));
                             }
                         },
                         atom => {
@@ -3426,10 +3431,10 @@ impl DagArena {
                             }
                             _ => {
                                 let children = self.list_children_values(lid);
-                                for &c in children.iter().rev() {
+                                stack.push(F64Frame::PostList(cur, children.clone()));
+                                for c in children.into_iter().rev() {
                                     stack.push(F64Frame::Visit(c));
                                 }
-                                stack.push(F64Frame::PostList(cur, children));
                             }
                         },
                         atom => {
@@ -3545,10 +3550,10 @@ impl DagArena {
                             }
                             _ => {
                                 let children = self.list_children_values(lid);
-                                for &c in children.iter().rev() {
+                                stack.push(BfFrame::PostList(cur, children.clone()));
+                                for c in children.into_iter().rev() {
                                     stack.push(BfFrame::Visit(c));
                                 }
-                                stack.push(BfFrame::PostList(cur, children));
                             }
                         },
                         atom => {
@@ -3636,10 +3641,10 @@ impl DagArena {
                             }
                             _ => {
                                 let children = self.list_children_values(lid);
-                                for &c in children.iter().rev() {
+                                stack.push(RoundFrame::PostList(cur, children.clone()));
+                                for c in children.into_iter().rev() {
                                     stack.push(RoundFrame::Visit(c));
                                 }
-                                stack.push(RoundFrame::PostList(cur, children));
                             }
                         },
                         atom => {

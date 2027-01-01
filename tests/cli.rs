@@ -137,3 +137,49 @@ fn cli_warnings_compile_errors_runtime_errors_and_exit_codes() {
         .unwrap();
     assert_eq!(bad_flag.status.code(), Some(2));
 }
+
+#[test]
+fn cli_doc_index_category_symbol_and_unknown_suggestions() {
+    // 1. `cardinal --doc` lists all categories:
+    let idx_out = Command::new(cardinal_bin()).arg("--doc").output().unwrap();
+    assert_eq!(idx_out.status.code(), Some(0));
+    let idx_txt = String::from_utf8_lossy(&idx_out.stdout);
+    assert!(idx_txt.contains("Syntax, Bindings & Operators"));
+    assert!(idx_txt.contains("real_digits"));
+    assert!(idx_txt.contains("join"));
+
+    // 2. `cardinal --doc sequences` lists the category:
+    let cat_out = Command::new(cardinal_bin())
+        .args(["--doc", "sequences"])
+        .output()
+        .unwrap();
+    assert_eq!(cat_out.status.code(), Some(0));
+    let cat_txt = String::from_utf8_lossy(&cat_out.stdout);
+    assert!(cat_txt.contains("pad_left"));
+    assert!(cat_txt.contains("from_bytes"));
+
+    // 3. `cardinal --doc real_digits` and `cardinal --doc =>` print full reference cards:
+    let fn_out = Command::new(cardinal_bin())
+        .args(["--doc", "real_digits"])
+        .output()
+        .unwrap();
+    assert_eq!(fn_out.status.code(), Some(0));
+    let fn_txt = String::from_utf8_lossy(&fn_out.stdout);
+    assert!(fn_txt.contains("real_digits(x, len, base: 10, at: exp - 1)"));
+    assert!(fn_txt.contains("See also:"));
+
+    let op_out = Command::new(cardinal_bin())
+        .args(["--doc", "=>"])
+        .output()
+        .unwrap();
+    assert_eq!(op_out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&op_out.stdout).contains("pattern => body where guard"));
+
+    // 4. Unknown topic prints suggestion on stderr and exits with code 2:
+    let miss_out = Command::new(cardinal_bin())
+        .args(["--doc", "real_dig"])
+        .output()
+        .unwrap();
+    assert_eq!(miss_out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&miss_out.stderr).contains("did you mean: real_digits"));
+}

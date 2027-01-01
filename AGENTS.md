@@ -1,6 +1,9 @@
 # Cardinal (`cardinal-core`) — Agent Guide
 
 ## Canonical Docs (v0.4)
+- **`GUIDE.md`**: Newcomer & end-user tour, mental model, and Wolfram/SymPy/Julia Rosetta Stone (fenced `cardinal` blocks verified by `cargo test`).
+- **`REFERENCE.md`**: User-facing syntax, operator, and stdlib function reference generated deterministically from `src/docs.rs` (`CARDINAL_UPDATE_DOCS=1 cargo test --target-dir /tmp/cardinal-target` to regenerate).
+- **`examples/*.cdl`**: Runnable showcase scripts verified by `cargo test`.
 - **`SPEC.md`**: Canonical language specification (v0.4 semantics & EBNF §8).
 - **`ARCHITECTURE_HANDOFF.md`**: Canonical architecture, verified Stage 1–2.5 summary, and Stage 3–5 roadmap.
 - Ignore historical root drafts (`cardinal_*_v0_*.md`, `SPEC_v0.4.md`, `ARCHITECTURE_HANDOFF_v0.4.md`) unless explicitly asked, and **do not delete prior files without asking**.
@@ -17,8 +20,8 @@ Keep `[dependencies]` in `Cargo.toml` empty (zero external crates) through Stage
 - **Stage 1, Stage 2 & Stage 2.5 (v0.4 Runtime Foundations): COMPLETE**
 - **Stage 3 (v0.4 Surface Compiler — Lexer, Pratt Parser & Scope/Pin/`_` Resolver): COMPLETE**
 - **Stage 4 (v0.4 AST/HIR Evaluator, Closures, Builtins & Zero-Copy Slicing): COMPLETE**
-- **Stage 5 (One-Shot CLI & `malachite` Arbitrary-Precision Numeric Tower): COMPLETE** (`42/42` unit, acceptance & CLI tests passing, zero clippy warnings):
-  - **Stage 5A:** One-shot CLI (`src/bin/cardinal.rs`: `<file.cdl>`, `-e`, piped `stdin`, pure `last_value` `stdout`, `file:line:col` caret `stderr` diagnostics).
+- **Stage 5 (One-Shot CLI & `malachite` Arbitrary-Precision Numeric Tower): COMPLETE** (`45/45` unit, acceptance, doctest & CLI tests passing, zero clippy warnings):
+  - **Stage 5A:** One-shot CLI (`src/bin/cardinal.rs`: `<file.cdl>`, `-e`, piped `stdin`, `--doc [topic]`, pure `last_value` `stdout`, `file:line:col` caret `stderr` diagnostics).
   - **Stage 5B:** `malachite` arbitrary-precision `BigInt`, `Rational`, and Model A `BigFloat` ($\min(p_1, p_2)$ precision propagation across `f64` at $p=53$ and `BigFloat(p)`, $>17$-digit float literals, `bf`, `eval_bf`, `prec_bits`, `16 B` `Copy` `Value`) + full elementary, rounding/modular (`floor`, `ceil`, `trunc`, `round`, `mod`, `rem`), and base-digit (`real_digits`, `from_digits`) suite.
 - **Stage 6+ (NEXT — `ARCHITECTURE_HANDOFF.md` §10):** Model C Certified Ball Arithmetic (`[mid ± rad]` adaptive `eval_bf` + optional `Ball` type), Persistent REPL, I/O + `Result` + `import`, Multi-Error LSP, and `egg` / Linear Algebra (`faer` + exact Bareiss).
 
@@ -31,6 +34,7 @@ Keep `[dependencies]` in `Cargo.toml` empty (zero external crates) through Stage
 - `src/parser.rs`: EBNF v0.4 Pratt parser (`parse_module`, `parse_expr`) implementing full v0.4 precedence (`Postfix > ^ > Juxtaposition > Unary > * / > + - > .. > Cmp > && > || > | > =>`), inline `piecewise([...])` branch parsing, pattern lowering (including `-2x` and exact `1/2` literal folding), and multi-line statement/pipeline disambiguation.
 - `src/resolve.rs`: Lexical scope, `^pin`, `PatternShadowsSymbol` warning, contextual `end`, and hygienic left-to-right `_` call-argument desugaring resolver (`compile_module`, `compile_expr`, `resolve_module`, `resolve_expr`, `ResolvedModule`, `ResolvedExpr`, `ResolvedRule`, `ResolvedPat`, `PreludeId`).
 - `src/eval.rs`: Stage 4 HIR/AST evaluator (`eval_module`, `eval_expr`, `Evaluator`, `ModuleEvalOutput`, `RuntimeError`) wiring `{ ... }` lexical blocks, recursive `fn` (`FnSlotId`), curried closures/upvalues, hoisted `where` guards, strict unary `|` pipes, zero-copy `index_with_end` slicing, and `piecewise([...])` to `DagArena`.
+- `src/docs.rs`: Exhaustive `DocEntry` / `DocCategory` registry over syntax/operators, `PreludeId`, and `BuiltinId::ALL` powering `cardinal --doc [topic]`, `REFERENCE.md` generation, and automated doctests.
 - `src/builtin.rs`: `BuiltinId` registry (`BuiltinId::from_name`, `BuiltinId::ALL`) and `call_builtin_impl` unifying math heads, predicates (`is_sym`, `free_of`, ...), `piecewise`, `eval_f64`, generators, combinators, `subst`, and `rewrite*` under `DagArena::call_callable`.
 - `src/pattern.rs`: `Pat` (`Any`, `Var`, `Pin`, `Lit`, `Rest`, `App`, `List`), `Param`, `RuleLhs` (`Unary`, `Tuple`), `Rhs`, `Guard`, `Rule`, `PatternCompileError` (`MAX_SLOTS = 32`).
 - `src/matcher.rs`: `MatchOp` bytecode compiler/VM, `HoistedGuards` (0-slot, 1-slot on `Bind`, bitmask multi-slot), binary-searched `AcPlan`, `CompiledRuleSet` discrimination tree, `call_callable_impl`.
