@@ -262,7 +262,7 @@ impl fmt::Display for EvalError {
             ),
             Self::SymbolicConditionInConcreteBranch => write!(
                 f,
-                "symbolic expression cannot be used as a concrete Bool condition; use `piecewise` instead"
+                "symbolic expression cannot be used as a concrete Bool condition; use `Piecewise` instead"
             ),
             Self::TypeError(msg) => write!(f, "type error: {msg}"),
             Self::ArityError {
@@ -301,7 +301,7 @@ impl fmt::Display for EvalError {
             }
             Self::UnpinnedSubstTarget { rule_name } => write!(
                 f,
-                "`subst` rule `{rule_name}` has an unpinned wildcard on LHS; prefix outer symbols with `^` (e.g. `^x => val`)"
+                "`Substitute` rule `{rule_name}` has an unpinned wildcard on LHS; prefix outer symbols with `^` (e.g. `^x => val`)"
             ),
             Self::UnboundFnSlot { name } => {
                 write!(f, "recursive function slot `{name}` has not been bound yet")
@@ -309,7 +309,7 @@ impl fmt::Display for EvalError {
             Self::UnknownField { field } => {
                 write!(
                     f,
-                    "unknown field `.{field}` (expected `.head`, `.args`, or `.kwargs`)"
+                    "unknown field `.{field}` (expected `.head`, `.arguments`, or `.keywordArguments`)"
                 )
             }
             Self::NotCallable => {
@@ -519,16 +519,39 @@ fn sym_bloom_bit(sym: SymId) -> u64 {
     1u64 << (sym.0 & 63)
 }
 
+/// Textual output style used by `DagArena` value formatting.
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum OutputStyle {
+    /// Default human-readable value display (`format_value`, `ToString`).
+    Display,
+    /// Lossless parseable Cardinal surface syntax (`InputForm`).
+    InputForm,
+    /// Zero-sugar canonical `Head(arg1, ...)` M-expression (`FullForm`).
+    FullForm,
+}
+
+impl OutputStyle {
+    #[inline]
+    fn is_full(self) -> bool {
+        self == Self::FullForm
+    }
+}
 /// Length to which `DagArena::format_value` abbreviates values that are too large to print.
 const ABBREVIATED_LEN: usize = 1_000;
 
 /// Pending output of the pretty-printer.
-#[derive(Copy, Clone)]
+#[derive(Clone)]
 enum FormatPiece<'a> {
     Text(&'a str),
+    Owned(String),
     Val(Value),
-    /// The elements of a list from this 0-based position on, and its closing bracket.
+    /// The elements of a list from this 0-based position on, and its closing delimiter.
     ListFrom(LogicalVal<'a>, usize),
+    /// Multiplicative slice in `InputForm` (`first_pos_coeff * factors[..]`, partitioned into `num / den`).
+    MulFactors {
+        first_pos_coeff: Option<String>,
+        factors: &'a [Value],
+    },
 }
 
 /// Compact span into `DagArena::args_pool`.
@@ -870,44 +893,44 @@ impl DagArena {
     pub fn new() -> Self {
         let mut head_names = HashMap::new();
         head_names.insert(HeadId::ADD, "Add".into());
-        head_names.insert(HeadId::MUL, "Mul".into());
-        head_names.insert(HeadId::POW, "Pow".into());
-        head_names.insert(HeadId::EQ, "Eq".into());
-        head_names.insert(HeadId::NE, "Ne".into());
-        head_names.insert(HeadId::LT, "Lt".into());
-        head_names.insert(HeadId::LE, "Le".into());
-        head_names.insert(HeadId::GT, "Gt".into());
-        head_names.insert(HeadId::GE, "Ge".into());
-        head_names.insert(HeadId::SIN, "sin".into());
-        head_names.insert(HeadId::COS, "cos".into());
-        head_names.insert(HeadId::EXP, "exp".into());
-        head_names.insert(HeadId::LN, "ln".into());
+        head_names.insert(HeadId::MUL, "Multiply".into());
+        head_names.insert(HeadId::POW, "Power".into());
+        head_names.insert(HeadId::EQ, "Equal".into());
+        head_names.insert(HeadId::NE, "Unequal".into());
+        head_names.insert(HeadId::LT, "Less".into());
+        head_names.insert(HeadId::LE, "LessEqual".into());
+        head_names.insert(HeadId::GT, "Greater".into());
+        head_names.insert(HeadId::GE, "GreaterEqual".into());
+        head_names.insert(HeadId::SIN, "Sin".into());
+        head_names.insert(HeadId::COS, "Cos".into());
+        head_names.insert(HeadId::EXP, "Exp".into());
+        head_names.insert(HeadId::LN, "Ln".into());
         head_names.insert(HeadId::INDEX, "Index".into());
         head_names.insert(HeadId::LIST, "List".into());
         head_names.insert(HeadId::RANGE, "Range".into());
         head_names.insert(HeadId::END, "end".into());
-        head_names.insert(HeadId::PI, "pi".into());
-        head_names.insert(HeadId::ABS, "abs".into());
-        head_names.insert(HeadId::PIECEWISE, "piecewise".into());
-        head_names.insert(HeadId::TAN, "tan".into());
-        head_names.insert(HeadId::ASIN, "asin".into());
-        head_names.insert(HeadId::ACOS, "acos".into());
-        head_names.insert(HeadId::ATAN, "atan".into());
-        head_names.insert(HeadId::ATAN2, "atan2".into());
-        head_names.insert(HeadId::SINH, "sinh".into());
-        head_names.insert(HeadId::COSH, "cosh".into());
-        head_names.insert(HeadId::TANH, "tanh".into());
-        head_names.insert(HeadId::ASINH, "asinh".into());
-        head_names.insert(HeadId::ACOSH, "acosh".into());
-        head_names.insert(HeadId::ATANH, "atanh".into());
-        head_names.insert(HeadId::CBRT, "cbrt".into());
-        head_names.insert(HeadId::AGM, "agm".into());
-        head_names.insert(HeadId::FLOOR, "floor".into());
-        head_names.insert(HeadId::CEIL, "ceil".into());
-        head_names.insert(HeadId::TRUNC, "trunc".into());
-        head_names.insert(HeadId::ROUND, "round".into());
-        head_names.insert(HeadId::MOD, "mod".into());
-        head_names.insert(HeadId::REM, "rem".into());
+        head_names.insert(HeadId::PI, "Pi".into());
+        head_names.insert(HeadId::ABS, "Abs".into());
+        head_names.insert(HeadId::PIECEWISE, "Piecewise".into());
+        head_names.insert(HeadId::TAN, "Tan".into());
+        head_names.insert(HeadId::ASIN, "ArcSin".into());
+        head_names.insert(HeadId::ACOS, "ArcCos".into());
+        head_names.insert(HeadId::ATAN, "ArcTan".into());
+        head_names.insert(HeadId::ATAN2, "ArcTan2".into());
+        head_names.insert(HeadId::SINH, "Sinh".into());
+        head_names.insert(HeadId::COSH, "Cosh".into());
+        head_names.insert(HeadId::TANH, "Tanh".into());
+        head_names.insert(HeadId::ASINH, "ArcSinh".into());
+        head_names.insert(HeadId::ACOSH, "ArcCosh".into());
+        head_names.insert(HeadId::ATANH, "ArcTanh".into());
+        head_names.insert(HeadId::CBRT, "CubeRoot".into());
+        head_names.insert(HeadId::AGM, "Agm".into());
+        head_names.insert(HeadId::FLOOR, "Floor".into());
+        head_names.insert(HeadId::CEIL, "Ceiling".into());
+        head_names.insert(HeadId::TRUNC, "Truncate".into());
+        head_names.insert(HeadId::ROUND, "Round".into());
+        head_names.insert(HeadId::MOD, "Mod".into());
+        head_names.insert(HeadId::REM, "Remainder".into());
 
         Self {
             nodes: Vec::new(),
@@ -1061,12 +1084,12 @@ impl DagArena {
             }
             Value::Sym(_) | Value::Expr(_) => {
                 return Err(EvalError::TypeError(
-                    "`bf` expects a concrete number or decimal string; use `eval_bf(expr, ...)` for symbolic expressions",
+                    "`BigFloat` expects a concrete number or decimal string; use `EvaluateBigFloat(expr, ...)` for symbolic expressions",
                 ));
             }
             _ => {
                 return Err(EvalError::TypeError(
-                    "`bf` expects a concrete number or decimal string",
+                    "`BigFloat` expects a concrete number or decimal string",
                 ));
             }
         };
@@ -1079,7 +1102,7 @@ impl DagArena {
             Value::Float(_) => Ok(53),
             Value::BigFloat(id) => Ok(self.bigfloat_val(id).prec()),
             _ => Err(EvalError::TypeError(
-                "`prec_bits` expects a floating-point value (`Float` or `BigFloat`)",
+                "`PrecisionBits` expects a floating-point value (`Float` or `BigFloat`)",
             )),
         }
     }
@@ -4150,123 +4173,123 @@ impl DagArena {
             HeadId::ADD => self.add_many(args),
             HeadId::MUL => self.mul_many(args),
             HeadId::POW => {
-                let (base, exp) = Self::pop_2("Pow", args)?;
+                let (base, exp) = Self::pop_2("Power", args)?;
                 self.pow(base, exp)
             }
             HeadId::EQ => {
-                let (lhs, rhs) = Self::pop_2("Eq", args)?;
+                let (lhs, rhs) = Self::pop_2("Equal", args)?;
                 self.eq_rel(lhs, rhs)
             }
             HeadId::NE => {
-                let (lhs, rhs) = Self::pop_2("Ne", args)?;
+                let (lhs, rhs) = Self::pop_2("Unequal", args)?;
                 self.ne_rel(lhs, rhs)
             }
             HeadId::LT => {
-                let (lhs, rhs) = Self::pop_2("Lt", args)?;
+                let (lhs, rhs) = Self::pop_2("Less", args)?;
                 self.lt_rel(lhs, rhs)
             }
             HeadId::LE => {
-                let (lhs, rhs) = Self::pop_2("Le", args)?;
+                let (lhs, rhs) = Self::pop_2("LessEqual", args)?;
                 self.le_rel(lhs, rhs)
             }
             HeadId::GT => {
-                let (lhs, rhs) = Self::pop_2("Gt", args)?;
+                let (lhs, rhs) = Self::pop_2("Greater", args)?;
                 self.gt_rel(lhs, rhs)
             }
             HeadId::GE => {
-                let (lhs, rhs) = Self::pop_2("Ge", args)?;
+                let (lhs, rhs) = Self::pop_2("GreaterEqual", args)?;
                 self.ge_rel(lhs, rhs)
             }
             HeadId::SIN => {
-                let x = Self::pop_1("sin", args)?;
+                let x = Self::pop_1("Sin", args)?;
                 self.sin(x)
             }
             HeadId::COS => {
-                let x = Self::pop_1("cos", args)?;
+                let x = Self::pop_1("Cos", args)?;
                 self.cos(x)
             }
             HeadId::TAN => {
-                let x = Self::pop_1("tan", args)?;
+                let x = Self::pop_1("Tan", args)?;
                 self.tan(x)
             }
             HeadId::ASIN => {
-                let x = Self::pop_1("asin", args)?;
+                let x = Self::pop_1("ArcSin", args)?;
                 self.asin(x)
             }
             HeadId::ACOS => {
-                let x = Self::pop_1("acos", args)?;
+                let x = Self::pop_1("ArcCos", args)?;
                 self.acos(x)
             }
             HeadId::ATAN => {
-                let x = Self::pop_1("atan", args)?;
+                let x = Self::pop_1("ArcTan", args)?;
                 self.atan(x)
             }
             HeadId::ATAN2 => {
-                let (y, x) = Self::pop_2("atan2", args)?;
+                let (y, x) = Self::pop_2("ArcTan2", args)?;
                 self.atan2(y, x)
             }
             HeadId::SINH => {
-                let x = Self::pop_1("sinh", args)?;
+                let x = Self::pop_1("Sinh", args)?;
                 self.sinh(x)
             }
             HeadId::COSH => {
-                let x = Self::pop_1("cosh", args)?;
+                let x = Self::pop_1("Cosh", args)?;
                 self.cosh(x)
             }
             HeadId::TANH => {
-                let x = Self::pop_1("tanh", args)?;
+                let x = Self::pop_1("Tanh", args)?;
                 self.tanh(x)
             }
             HeadId::ASINH => {
-                let x = Self::pop_1("asinh", args)?;
+                let x = Self::pop_1("ArcSinh", args)?;
                 self.asinh(x)
             }
             HeadId::ACOSH => {
-                let x = Self::pop_1("acosh", args)?;
+                let x = Self::pop_1("ArcCosh", args)?;
                 self.acosh(x)
             }
             HeadId::ATANH => {
-                let x = Self::pop_1("atanh", args)?;
+                let x = Self::pop_1("ArcTanh", args)?;
                 self.atanh(x)
             }
             HeadId::EXP => {
-                let x = Self::pop_1("exp", args)?;
+                let x = Self::pop_1("Exp", args)?;
                 self.exp(x)
             }
             HeadId::LN => {
-                let x = Self::pop_1("ln", args)?;
+                let x = Self::pop_1("Ln", args)?;
                 self.ln(x)
             }
             HeadId::CBRT => {
-                let x = Self::pop_1("cbrt", args)?;
+                let x = Self::pop_1("CubeRoot", args)?;
                 self.cbrt(x)
             }
             HeadId::AGM => {
-                let (x, y) = Self::pop_2("agm", args)?;
+                let (x, y) = Self::pop_2("Agm", args)?;
                 self.agm(x, y)
             }
             HeadId::FLOOR => {
-                let x = Self::pop_1("floor", args)?;
+                let x = Self::pop_1("Floor", args)?;
                 self.floor(x)
             }
             HeadId::CEIL => {
-                let x = Self::pop_1("ceil", args)?;
+                let x = Self::pop_1("Ceiling", args)?;
                 self.ceil(x)
             }
             HeadId::TRUNC => {
-                let x = Self::pop_1("trunc", args)?;
+                let x = Self::pop_1("Truncate", args)?;
                 self.trunc(x)
             }
             HeadId::ROUND => {
-                let x = Self::pop_1("round", args)?;
+                let x = Self::pop_1("Round", args)?;
                 self.round(x)
             }
             HeadId::MOD => {
-                let (x, y) = Self::pop_2("mod", args)?;
+                let (x, y) = Self::pop_2("Mod", args)?;
                 self.mod_op(x, y)
             }
             HeadId::REM => {
-                let (x, y) = Self::pop_2("rem", args)?;
+                let (x, y) = Self::pop_2("Remainder", args)?;
                 self.rem_op(x, y)
             }
             HeadId::INDEX => {
@@ -4319,7 +4342,7 @@ impl DagArena {
             HeadId::PI => {
                 if !args.is_empty() {
                     return Err(EvalError::ArityError {
-                        head: "pi",
+                        head: "Pi",
                         expected: 0,
                         found: args.len(),
                     });
@@ -4327,13 +4350,13 @@ impl DagArena {
                 Ok(self.pi())
             }
             HeadId::ABS => {
-                let x = Self::pop_1("abs", args)?;
+                let x = Self::pop_1("Abs", args)?;
                 self.abs(x)
             }
             HeadId::PIECEWISE => {
                 if args.is_empty() || !args.len().is_multiple_of(2) {
                     return Err(EvalError::ArityError {
-                        head: "piecewise",
+                        head: "Piecewise",
                         expected: 2,
                         found: args.len(),
                     });
@@ -4462,35 +4485,66 @@ impl DagArena {
         Ok(id)
     }
 
-    // --- Stack-Safe, Size-Limited Algebraic Pretty-Printer ---
+    // --- Stack-Safe, Size-Limited `Display`, `InputForm` & `FullForm` Formatters ---
 
-    /// Formats `root`, abbreviating output over `MAX_LIST_LEN` bytes to a short prefix ending in `...`.
-    ///
-    /// Shared subexpressions print once per occurrence, so a small DAG can have an astronomically long
-    /// text form. Use `try_format_value` to detect that instead.
+    /// Formats `root` for default display, abbreviating output over `MAX_LIST_LEN` bytes to `...`.
     pub fn format_value(&self, root: Value) -> String {
-        self.try_format_value(root).unwrap_or_else(|_| {
-            let mut out = String::new();
-            self.write_value(&mut out, root, ABBREVIATED_LEN);
-            let mut cut = ABBREVIATED_LEN.min(out.len());
-            while !out.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            out.truncate(cut);
-            out.push_str("...");
-            out
-        })
+        self.try_format_value(root)
+            .unwrap_or_else(|_| self.abbreviate_value_mode(root, OutputStyle::Display))
     }
 
-    /// Formats `root`, or fails with `SizeLimitExceeded` if the text would exceed `MAX_LIST_LEN` bytes.
+    /// Formats `root` in readable, lossless parseable `InputForm`, abbreviating oversized output to `...`.
+    pub fn format_input_form(&self, root: Value) -> String {
+        self.try_format_input_form(root)
+            .unwrap_or_else(|_| self.abbreviate_value_mode(root, OutputStyle::InputForm))
+    }
+
+    /// Formats `root` in zero-sugar canonical `FullForm`, abbreviating oversized output to `...`.
+    pub fn format_full_form(&self, root: Value) -> String {
+        self.try_format_full_form(root)
+            .unwrap_or_else(|_| self.abbreviate_value_mode(root, OutputStyle::FullForm))
+    }
+
+    fn abbreviate_value_mode(&self, root: Value, style: OutputStyle) -> String {
+        let mut out = String::new();
+        self.write_value_mode(&mut out, root, ABBREVIATED_LEN, style, false);
+        let mut cut = ABBREVIATED_LEN.min(out.len());
+        while !out.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        out.truncate(cut);
+        out.push_str("...");
+        out
+    }
+
+    /// Formats `root` for default display, or fails with `SizeLimitExceeded` if over `MAX_LIST_LEN` bytes.
     pub fn try_format_value(&self, root: Value) -> Result<String, EvalError> {
+        self.try_format_mode(root, OutputStyle::Display, false, MAX_LIST_LEN)
+    }
+
+    /// Formats `root` in lossless `InputForm`, or fails with `SizeLimitExceeded` if over `MAX_LIST_LEN` bytes.
+    pub fn try_format_input_form(&self, root: Value) -> Result<String, EvalError> {
+        self.try_format_mode(root, OutputStyle::InputForm, false, MAX_LIST_LEN)
+    }
+
+    /// Formats `root` in canonical `FullForm`, or fails with `SizeLimitExceeded` if over `MAX_LIST_LEN` bytes.
+    pub fn try_format_full_form(&self, root: Value) -> Result<String, EvalError> {
+        self.try_format_mode(root, OutputStyle::FullForm, false, MAX_LIST_LEN)
+    }
+
+    fn try_format_mode(
+        &self,
+        root: Value,
+        style: OutputStyle,
+        pin_syms: bool,
+        max_len: usize,
+    ) -> Result<String, EvalError> {
         let too_long = EvalError::SizeLimitExceeded { max: MAX_LIST_LEN };
-        // Every node of the expanded tree prints at least one byte, so most oversized values fail here.
-        if self.value_size(root) as usize > MAX_LIST_LEN {
+        if self.value_size(root) as usize > max_len {
             return Err(too_long);
         }
         let mut out = String::new();
-        if self.write_value(&mut out, root, MAX_LIST_LEN) {
+        if self.write_value_mode(&mut out, root, max_len, style, pin_syms) {
             Ok(out)
         } else {
             Err(too_long)
@@ -4498,27 +4552,55 @@ impl DagArena {
     }
 
     /// Appends the text of `root` to `out`. Stops early and returns `false` once `out` exceeds `max_len`.
-    fn write_value(&self, out: &mut String, root: Value, max_len: usize) -> bool {
+    fn write_value_mode(
+        &self,
+        out: &mut String,
+        root: Value,
+        max_len: usize,
+        style: OutputStyle,
+        pin_syms: bool,
+    ) -> bool {
+        let full_form = style.is_full();
         let mut stack = vec![FormatPiece::Val(root)];
         while let Some(piece) = stack.pop() {
             match piece {
                 FormatPiece::Text(text) => out.push_str(text),
+                FormatPiece::Owned(text) => out.push_str(&text),
                 FormatPiece::Val(Value::Expr(id)) => {
                     let start = stack.len();
-                    self.push_expr_pieces(id, &mut stack);
+                    if full_form {
+                        self.push_full_form_expr_pieces(id, pin_syms, &mut stack);
+                    } else {
+                        self.push_input_form_expr_pieces(id, pin_syms, &mut stack);
+                    }
                     stack[start..].reverse();
                 }
                 FormatPiece::Val(list @ Value::List(_)) => {
                     stack.push(FormatPiece::ListFrom(LogicalVal::Val(list), 0));
                 }
-                FormatPiece::Val(atom) => out.push_str(&self.format_atom(atom)),
+                FormatPiece::Val(Value::Rule(rid)) => {
+                    let rem = max_len.saturating_sub(out.len());
+                    if !self.write_rule_mode(out, rid, rem, style) {
+                        return false;
+                    }
+                }
+                FormatPiece::Val(atom) => {
+                    out.push_str(&self.format_atom_mode(atom, style, pin_syms));
+                }
+                FormatPiece::MulFactors {
+                    first_pos_coeff,
+                    factors,
+                } => {
+                    let start = stack.len();
+                    self.push_mul_factors_pieces(first_pos_coeff, factors, &mut stack);
+                    stack[start..].reverse();
+                }
                 FormatPiece::ListFrom(list, start) => {
                     if start == 0 {
-                        out.push('[');
+                        out.push_str(if full_form { "List(" } else { "[" });
                     }
                     let len = self.logical_list_len(list);
                     let mut next = start;
-                    // Atoms are written in place; a compound element suspends this list until it is done.
                     let mut nested = None;
                     while next < len && nested.is_none() && out.len() <= max_len {
                         if next > 0 {
@@ -4527,10 +4609,12 @@ impl DagArena {
                         let child = self.logical_list_child(list, next);
                         next += 1;
                         match child {
-                            LogicalVal::Val(v @ (Value::Expr(_) | Value::List(_))) => {
+                            LogicalVal::Val(v @ (Value::Expr(_) | Value::List(_) | Value::Rule(_))) => {
                                 nested = Some(FormatPiece::Val(v));
                             }
-                            LogicalVal::Val(atom) => out.push_str(&self.format_atom(atom)),
+                            LogicalVal::Val(atom) => {
+                                out.push_str(&self.format_atom_mode(atom, style, pin_syms));
+                            }
                             row @ LogicalVal::TensorSubView { .. } => {
                                 nested = Some(FormatPiece::ListFrom(row, 0));
                             }
@@ -4540,7 +4624,7 @@ impl DagArena {
                         stack.push(FormatPiece::ListFrom(list, next));
                         stack.push(nested);
                     } else {
-                        out.push(']');
+                        out.push(if full_form { ')' } else { ']' });
                     }
                 }
             }
@@ -4551,37 +4635,101 @@ impl DagArena {
         true
     }
 
-    fn format_atom(&self, v: Value) -> String {
-        match v {
-            Value::Int(n) => n.to_string(),
-            Value::BigInt(id) => self.bigint_val(id).to_string(),
-            Value::Rational(id) => self.rat_val(id).to_string(),
-            Value::Float(fl) => {
-                let s = format!("{}", fl.get());
-                if s.contains('.') || s.contains('e') || s.contains('E') || !fl.get().is_finite() {
-                    s
-                } else {
-                    format!("{s}.0")
-                }
-            }
-            Value::BigFloat(id) => self.bigfloat_val(id).to_string(),
-            Value::Bool(b) => b.to_string(),
-            Value::Str(sid) => format!("{:?}", self.resolve_str(sid)),
-            Value::Sym(sid) => self.sym_meta(sid).name.clone(),
-            Value::Rule(rid) => format!("<rule:{}>", self.rule_name(rid)),
-            Value::Builtin(bid) => format!("<builtin:{}>", bid.name()),
-            Value::Expr(_) | Value::List(_) => unreachable!(),
+    fn format_f64_literal(v: f64) -> String {
+        let s = format!("{v}");
+        if s.contains('.') || s.contains('e') || s.contains('E') || !v.is_finite() {
+            s
+        } else {
+            format!("{s}.0")
         }
     }
 
-    /// True if `v` prints with one of the infix `operators`, so a tighter-binding context must
-    /// parenthesize it. Nodes carrying kwargs print as `Head(...)` calls and never need parentheses.
+    fn format_atom_mode(&self, v: Value, style: OutputStyle, pin_syms: bool) -> String {
+        match v {
+            Value::Int(n) => n.to_string(),
+            Value::BigInt(id) => self.bigint_val(id).to_string(),
+            Value::Rational(id) => {
+                if style.is_full() {
+                    self.rat_val(id).format_full_form()
+                } else {
+                    self.rat_val(id).to_string()
+                }
+            }
+            Value::Float(fl) => Self::format_f64_literal(fl.get()),
+            Value::BigFloat(id) => {
+                let bf = self.bigfloat_val(id);
+                match style {
+                    OutputStyle::FullForm => bf.format_full_form(),
+                    OutputStyle::InputForm => bf.format_input_form(),
+                    OutputStyle::Display => {
+                        if bf.is_finite() {
+                            bf.to_string()
+                        } else {
+                            bf.format_full_form()
+                        }
+                    }
+                }
+            }
+            Value::Bool(b) => b.to_string(),
+            Value::Str(sid) => format!("{:?}", self.resolve_str(sid)),
+            Value::Sym(sid) => {
+                let name = &self.sym_meta(sid).name;
+                if pin_syms {
+                    format!("^{name}")
+                } else {
+                    name.clone()
+                }
+            }
+            Value::Builtin(bid) => bid.name().to_string(),
+            Value::Rule(_) | Value::Expr(_) | Value::List(_) => unreachable!(),
+        }
+    }
+
+    /// True if `v` prints with one of the infix `operators` in `InputForm`.
     fn prints_infix(&self, v: Value, operators: &[HeadId]) -> bool {
         match v {
             Value::Expr(id) => {
                 self.kwargs_of(id).is_empty() && operators.contains(&self.node(id).head)
             }
             _ => false,
+        }
+    }
+
+    fn is_neg_exact_int(&self, v: Value) -> bool {
+        match v {
+            Value::Int(n) => n < 0,
+            Value::BigInt(id) => self.bigint_val(id).is_negative(),
+            _ => false,
+        }
+    }
+
+    fn abs_exact_int_str(&self, v: Value) -> String {
+        match v {
+            Value::Int(n) => (-(n as i128)).to_string(),
+            Value::BigInt(id) => self.bigint_val(id).abs().to_string(),
+            _ => unreachable!(),
+        }
+    }
+
+    fn neg_number_abs_str(&self, v: Value) -> Option<String> {
+        match v {
+            Value::Int(n) if n < 0 => Some((-(n as i128)).to_string()),
+            Value::BigInt(id) if self.bigint_val(id).is_negative() => {
+                Some(self.bigint_val(id).abs().to_string())
+            }
+            Value::Rational(id) if self.rat_val(id).is_negative() => {
+                Some(self.rat_val(id).abs().to_string())
+            }
+            Value::Float(fl) if fl.get() < 0.0 => Some(Self::format_f64_literal(-fl.get())),
+            Value::BigFloat(id) if self.bigfloat_val(id).is_negative() => {
+                let bf = self.bigfloat_val(id);
+                if bf.is_finite() {
+                    Some(bf.negate().to_string())
+                } else {
+                    None
+                }
+            }
+            _ => None,
         }
     }
 
@@ -4596,9 +4744,141 @@ impl DagArena {
         }
     }
 
-    /// Pushes the pieces of `id`'s text, in reading order.
-    fn push_expr_pieces<'a>(&'a self, id: ExprId, out: &mut Vec<FormatPiece<'a>>) {
+    fn needs_den_parens(&self, v: Value) -> bool {
+        match v {
+            Value::Rational(_) => true,
+            Value::Int(n) => n < 0,
+            Value::BigInt(id) => self.bigint_val(id).is_negative(),
+            Value::Float(fl) => fl.get() < 0.0,
+            Value::BigFloat(id) => self.bigfloat_val(id).is_negative(),
+            Value::Expr(id) if self.kwargs_of(id).is_empty() => match self.node(id).head {
+                HeadId::ADD | HeadId::MUL | HeadId::RANGE => true,
+                HeadId::POW => self.is_neg_exact_int(self.args_of(id)[1]),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn push_den_factor_pieces<'a>(
+        &'a self,
+        base: Value,
+        pos_exp: Option<String>,
+        out: &mut Vec<FormatPiece<'a>>,
+    ) {
+        use FormatPiece::{Owned, Text, Val};
+        if let Some(exp_str) = pos_exp {
+            if self.needs_pow_parens(base) {
+                out.extend([Text("("), Val(base), Text(")^"), Owned(exp_str)]);
+            } else {
+                out.extend([Val(base), Text("^"), Owned(exp_str)]);
+            }
+        } else if self.needs_den_parens(base) {
+            out.extend([Text("("), Val(base), Text(")")]);
+        } else {
+            out.push(Val(base));
+        }
+    }
+
+    fn push_mul_factors_pieces<'a>(
+        &'a self,
+        first_pos_coeff: Option<String>,
+        factors: &'a [Value],
+        out: &mut Vec<FormatPiece<'a>>,
+    ) {
+        use FormatPiece::{Owned, Text, Val};
+
+        let mut num: Vec<Value> = Vec::new();
+        let mut den: Vec<(Value, Option<String>)> = Vec::new();
+
+        for &f in factors {
+            if let Value::Expr(pid) = f {
+                if self.node(pid).head == HeadId::POW && self.kwargs_of(pid).is_empty() {
+                    let p_args = self.args_of(pid);
+                    if self.is_neg_exact_int(p_args[1]) {
+                        let exp_opt = if p_args[1] == Value::Int(-1) {
+                            None
+                        } else {
+                            Some(self.abs_exact_int_str(p_args[1]))
+                        };
+                        den.push((p_args[0], exp_opt));
+                        continue;
+                    }
+                }
+            }
+            num.push(f);
+        }
+
+        let has_coeff = first_pos_coeff.is_some();
+        if let Some(c_str) = first_pos_coeff {
+            out.push(Owned(c_str));
+        } else if num.is_empty() {
+            out.push(Text("1"));
+        }
+
+        for (i, &v) in num.iter().enumerate() {
+            if i > 0 || has_coeff {
+                out.push(Text("*"));
+            }
+            if self.prints_infix(v, &[HeadId::ADD, HeadId::RANGE]) {
+                out.extend([Text("("), Val(v), Text(")")]);
+            } else {
+                out.push(Val(v));
+            }
+        }
+
+        for (base, exp_opt) in den {
+            out.push(Text("/"));
+            self.push_den_factor_pieces(base, exp_opt, out);
+        }
+    }
+
+    /// Pushes canonical zero-sugar `FullForm` pieces of `id` in reading order.
+    fn push_full_form_expr_pieces<'a>(
+        &'a self,
+        id: ExprId,
+        pin_syms: bool,
+        out: &mut Vec<FormatPiece<'a>>,
+    ) {
         use FormatPiece::{Text, Val};
+
+        let args = self.args_of(id);
+        let kwargs = self.kwargs_of(id);
+        let head = self.node(id).head;
+
+        if head == HeadId::END && kwargs.is_empty() && args.is_empty() {
+            out.push(Text("end"));
+            return;
+        }
+        if head == HeadId::PI && kwargs.is_empty() && args.is_empty() {
+            out.push(Text(if pin_syms { "^Pi" } else { "Pi" }));
+            return;
+        }
+
+        out.extend([Text(self.head_name(head)), Text("(")]);
+        for (i, &v) in args.iter().enumerate() {
+            if i > 0 {
+                out.push(Text(", "));
+            }
+            out.push(Val(v));
+        }
+        for (i, &(key, val)) in kwargs.iter().enumerate() {
+            if i > 0 || !args.is_empty() {
+                out.push(Text(", "));
+            }
+            out.extend([Text(self.resolve_key(key)), Text(": "), Val(val)]);
+        }
+        out.push(Text(")"));
+    }
+
+    /// Pushes readable `InputForm` pieces of `id` in reading order.
+    fn push_input_form_expr_pieces<'a>(
+        &'a self,
+        id: ExprId,
+        pin_syms: bool,
+        out: &mut Vec<FormatPiece<'a>>,
+    ) {
+        use FormatPiece::{MulFactors, Owned, Text, Val};
 
         let args = self.args_of(id);
         let kwargs = self.kwargs_of(id);
@@ -4609,24 +4889,85 @@ impl DagArena {
                 out.push(Val(v));
             }
         };
-        let push_joined = |out: &mut Vec<FormatPiece<'a>>, vals: &[Value], sep: &'static str, parens: &[HeadId]| {
-            for (i, &v) in vals.iter().enumerate() {
-                if i > 0 {
-                    out.push(Text(sep));
+        let push_joined =
+            |out: &mut Vec<FormatPiece<'a>>, vals: &[Value], sep: &'static str, parens: &[HeadId]| {
+                for (i, &v) in vals.iter().enumerate() {
+                    if i > 0 {
+                        out.push(Text(sep));
+                    }
+                    push_parens_if(out, self.prints_infix(v, parens), v);
                 }
-                push_parens_if(out, self.prints_infix(v, parens), v);
-            }
-        };
+            };
 
         match self.node(id).head {
-            HeadId::ADD if kwargs.is_empty() => push_joined(out, args, " + ", &[HeadId::RANGE]),
-            HeadId::MUL if kwargs.is_empty() => {
-                push_joined(out, args, "*", &[HeadId::ADD, HeadId::RANGE]);
+            HeadId::ADD if kwargs.is_empty() && !args.is_empty() => {
+                push_parens_if(out, self.prints_infix(args[0], &[HeadId::RANGE]), args[0]);
+                for &term in &args[1..] {
+                    if let Some(pos_str) = self.neg_number_abs_str(term) {
+                        out.extend([Text(" - "), Owned(pos_str)]);
+                        continue;
+                    }
+                    if let Value::Expr(mid) = term {
+                        if self.node(mid).head == HeadId::MUL && self.kwargs_of(mid).is_empty() {
+                            let m_args = self.args_of(mid);
+                            if m_args.first() == Some(&Value::Int(-1)) && m_args.len() >= 2 {
+                                out.extend([
+                                    Text(" - "),
+                                    MulFactors {
+                                        first_pos_coeff: None,
+                                        factors: &m_args[1..],
+                                    },
+                                ]);
+                                continue;
+                            }
+                            if let Some(&first) = m_args.first() {
+                                if let Some(pos_c) = self.neg_number_abs_str(first) {
+                                    out.extend([
+                                        Text(" - "),
+                                        MulFactors {
+                                            first_pos_coeff: Some(pos_c),
+                                            factors: &m_args[1..],
+                                        },
+                                    ]);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    out.push(Text(" + "));
+                    push_parens_if(out, self.prints_infix(term, &[HeadId::RANGE]), term);
+                }
+            }
+            HeadId::MUL if kwargs.is_empty() && !args.is_empty() => {
+                if args[0] == Value::Int(-1) && args.len() >= 2 {
+                    out.extend([
+                        Text("-"),
+                        MulFactors {
+                            first_pos_coeff: None,
+                            factors: &args[1..],
+                        },
+                    ]);
+                } else {
+                    out.push(MulFactors {
+                        first_pos_coeff: None,
+                        factors: args,
+                    });
+                }
             }
             HeadId::POW if kwargs.is_empty() => {
-                push_parens_if(out, self.needs_pow_parens(args[0]), args[0]);
-                out.push(Text("^"));
-                push_parens_if(out, self.needs_pow_parens(args[1]), args[1]);
+                if self.is_neg_exact_int(args[1]) {
+                    let exp_opt = if args[1] == Value::Int(-1) {
+                        None
+                    } else {
+                        Some(self.abs_exact_int_str(args[1]))
+                    };
+                    out.push(Text("1/"));
+                    self.push_den_factor_pieces(args[0], exp_opt, out);
+                } else {
+                    push_parens_if(out, self.needs_pow_parens(args[0]), args[0]);
+                    out.push(Text("^"));
+                    push_parens_if(out, self.needs_pow_parens(args[1]), args[1]);
+                }
             }
             HeadId::INDEX if kwargs.is_empty() => {
                 // `[...]` binds tighter than every infix operator: `(x + y)[1]`, not `x + y[1]`.
@@ -4640,17 +4981,7 @@ impl DagArena {
                 let needs_range_parens = |v: Value| -> bool {
                     matches!(
                         v,
-                        Value::Expr(cid)
-                            if matches!(
-                                self.node(cid).head,
-                                HeadId::RANGE
-                                    | HeadId::EQ
-                                    | HeadId::NE
-                                    | HeadId::LT
-                                    | HeadId::LE
-                                    | HeadId::GT
-                                    | HeadId::GE
-                            )
+                        Value::Expr(cid) if self.node(cid).head == HeadId::RANGE
                     )
                 };
                 push_parens_if(out, needs_range_parens(args[0]), args[0]);
@@ -4658,9 +4989,11 @@ impl DagArena {
                 push_parens_if(out, needs_range_parens(args[1]), args[1]);
             }
             HeadId::END if kwargs.is_empty() && args.is_empty() => out.push(Text("end")),
-            HeadId::PI if kwargs.is_empty() && args.is_empty() => out.push(Text("pi")),
+            HeadId::PI if kwargs.is_empty() && args.is_empty() => {
+                out.push(Text(if pin_syms { "^Pi" } else { "Pi" }));
+            }
             HeadId::PIECEWISE if kwargs.is_empty() && args.len().is_multiple_of(2) => {
-                out.push(Text("piecewise(["));
+                out.push(Text("Piecewise(["));
                 for (i, &[cond, val]) in args.as_chunks::<2>().0.iter().enumerate() {
                     if i > 0 {
                         out.push(Text(", "));
@@ -4681,6 +5014,633 @@ impl DagArena {
                 out.push(Text(")"));
             }
         }
+    }
+
+    // --- Declarative `Rule` Formatting (`InputForm` & `FullForm`) ---
+
+    fn rule_is_pure(&self, rid: RuleId) -> bool {
+        let spec = &self.compiled_rule(rid).spec;
+        let lhs_pure = match &spec.lhs {
+            RuleLhs::Unary(_) => true,
+            RuleLhs::Tuple(params) => params
+                .iter()
+                .all(|p| p.default.as_ref().is_none_or(|d| self.rhs_is_pure(d))),
+        };
+        lhs_pure && self.rhs_is_pure(&spec.rhs) && self.guard_is_pure(&spec.guard)
+    }
+
+    fn rhs_is_pure(&self, rhs: &Rhs) -> bool {
+        match rhs {
+            Rhs::Eval(_) => false,
+            Rhs::Lit(Value::Rule(rid)) => self.rule_is_pure(*rid),
+            Rhs::Lit(_) | Rhs::Var(_) | Rhs::FnRef(_) => true,
+            Rhs::App { args, kwargs, .. } => {
+                args.iter().all(|a| self.rhs_is_pure(a))
+                    && kwargs.iter().all(|(_, kr)| self.rhs_is_pure(kr))
+            }
+            Rhs::Call {
+                target,
+                args,
+                kwargs,
+            } => {
+                self.rhs_is_pure(target)
+                    && args.iter().all(|a| self.rhs_is_pure(a))
+                    && kwargs.iter().all(|(_, kr)| self.rhs_is_pure(kr))
+            }
+            Rhs::List(items) => items.iter().all(|it| self.rhs_is_pure(it)),
+        }
+    }
+
+    fn guard_is_pure(&self, guard: &Guard) -> bool {
+        match guard {
+            Guard::Custom(_) | Guard::Eval { .. } => false,
+            Guard::Always
+            | Guard::IsNumber(_)
+            | Guard::IsExactInt(_)
+            | Guard::IsFloat(_)
+            | Guard::IsRational(_)
+            | Guard::IsSym(_)
+            | Guard::IsStr(_)
+            | Guard::IsList(_)
+            | Guard::IsPositive(_)
+            | Guard::IsReal(_) => true,
+            Guard::Contains { expr, sym } | Guard::FreeOf { expr, sym } => {
+                self.rhs_is_pure(expr) && self.rhs_is_pure(sym)
+            }
+            Guard::Not(g) => self.guard_is_pure(g),
+            Guard::And(a, b) | Guard::Or(a, b) => self.guard_is_pure(a) && self.guard_is_pure(b),
+            Guard::Cmp { lhs, rhs, .. } => self.rhs_is_pure(lhs) && self.rhs_is_pure(rhs),
+        }
+    }
+
+    fn write_rule_mode(
+        &self,
+        out: &mut String,
+        rid: RuleId,
+        rem_budget: usize,
+        style: OutputStyle,
+    ) -> bool {
+        if !self.rule_is_pure(rid) {
+            out.push_str(&format!("<Rule:{}>", self.rule_name(rid)));
+            return out.len() <= MAX_LIST_LEN;
+        }
+        let spec = &self.compiled_rule(rid).spec;
+        let limit = out.len().saturating_add(rem_budget);
+        match &spec.lhs {
+            RuleLhs::Unary(pat) => {
+                if !self.write_pat_mode(out, pat, limit, style, 0) {
+                    return false;
+                }
+            }
+            RuleLhs::Tuple(params) => {
+                out.push('(');
+                for (i, p) in params.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    if !self.write_pat_mode(out, &p.pat, limit, style, 0) {
+                        return false;
+                    }
+                    if let Some(def) = &p.default {
+                        out.push_str(": ");
+                        if !self.write_rhs_mode(out, def, limit, style, 0) {
+                            return false;
+                        }
+                    }
+                    if out.len() > limit {
+                        return false;
+                    }
+                }
+                out.push(')');
+            }
+        }
+        out.push_str(" => ");
+        let rhs_needs_parens = !matches!(spec.guard, Guard::Always)
+            && matches!(spec.rhs, Rhs::Lit(Value::Rule(_)));
+        if rhs_needs_parens {
+            out.push('(');
+        }
+        if !self.write_rhs_mode(out, &spec.rhs, limit, style, 0) {
+            return false;
+        }
+        if rhs_needs_parens {
+            out.push(')');
+        }
+        if !matches!(spec.guard, Guard::Always) {
+            out.push_str(" where ");
+            if !self.write_guard_mode(out, &spec.guard, limit, style, 0) {
+                return false;
+            }
+        }
+        out.len() <= limit
+    }
+
+    fn write_pat_mode(
+        &self,
+        out: &mut String,
+        pat: &Pat,
+        limit: usize,
+        style: OutputStyle,
+        min_prec: u8,
+    ) -> bool {
+        let full_form = style.is_full();
+        if out.len() > limit {
+            return false;
+        }
+        match pat {
+            Pat::Any => out.push('_'),
+            Pat::Var(name) => out.push_str(name),
+            Pat::Rest(Some(name)) => {
+                out.push_str("..");
+                out.push_str(name);
+            }
+            Pat::Rest(None) => out.push_str(".."),
+            Pat::Pin(val) | Pat::Lit(val) => {
+                let needs_parens = min_prec > 0
+                    && !full_form
+                    && (self.prints_infix(*val, &[HeadId::ADD, HeadId::MUL, HeadId::POW, HeadId::RANGE])
+                        || matches!(*val, Value::Rational(_))
+                        || self.neg_number_abs_str(*val).is_some());
+                if needs_parens {
+                    out.push('(');
+                }
+                if !self.write_value_mode(out, *val, limit, style, true) {
+                    return false;
+                }
+                if needs_parens {
+                    out.push(')');
+                }
+            }
+            Pat::List(items) => {
+                out.push_str(if full_form { "List(" } else { "[" });
+                for (i, it) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    if !self.write_pat_mode(out, it, limit, style, 0) {
+                        return false;
+                    }
+                }
+                out.push(if full_form { ')' } else { ']' });
+            }
+            Pat::App { head, args, kwargs } => {
+                if *head == HeadId::END && args.is_empty() && kwargs.is_empty() {
+                    out.push_str("end");
+                    return out.len() <= limit;
+                }
+                if *head == HeadId::PI && args.is_empty() && kwargs.is_empty() {
+                    out.push_str("^Pi");
+                    return out.len() <= limit;
+                }
+                if !full_form && kwargs.is_empty() {
+                    match *head {
+                        HeadId::ADD if !args.is_empty() => {
+                            let parens = min_prec > 1;
+                            if parens {
+                                out.push('(');
+                            }
+                            for (i, a) in args.iter().enumerate() {
+                                if i > 0 {
+                                    out.push_str(" + ");
+                                }
+                                if !self.write_pat_mode(out, a, limit, style, 1) {
+                                    return false;
+                                }
+                            }
+                            if parens {
+                                out.push(')');
+                            }
+                            return out.len() <= limit;
+                        }
+                        HeadId::MUL if !args.is_empty() => {
+                            let parens = min_prec > 2;
+                            if parens {
+                                out.push('(');
+                            }
+                            for (i, a) in args.iter().enumerate() {
+                                if i > 0 {
+                                    out.push('*');
+                                }
+                                if !self.write_pat_mode(out, a, limit, style, 2) {
+                                    return false;
+                                }
+                            }
+                            if parens {
+                                out.push(')');
+                            }
+                            return out.len() <= limit;
+                        }
+                        HeadId::POW if args.len() == 2 => {
+                            let parens = min_prec >= 3;
+                            if parens {
+                                out.push('(');
+                            }
+                            if !self.write_pat_mode(out, &args[0], limit, style, 3) {
+                                return false;
+                            }
+                            out.push('^');
+                            if !self.write_pat_mode(out, &args[1], limit, style, 3) {
+                                return false;
+                            }
+                            if parens {
+                                out.push(')');
+                            }
+                            return out.len() <= limit;
+                        }
+                        HeadId::INDEX if args.len() >= 2 => {
+                            if !self.write_pat_mode(out, &args[0], limit, style, 4) {
+                                return false;
+                            }
+                            out.push('[');
+                            for (i, a) in args[1..].iter().enumerate() {
+                                if i > 0 {
+                                    out.push_str(", ");
+                                }
+                                if !self.write_pat_mode(out, a, limit, style, 0) {
+                                    return false;
+                                }
+                            }
+                            out.push(']');
+                            return out.len() <= limit;
+                        }
+                        _ => {}
+                    }
+                }
+                out.push_str(self.head_name(*head));
+                out.push('(');
+                for (i, a) in args.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    if !self.write_pat_mode(out, a, limit, style, 0) {
+                        return false;
+                    }
+                }
+                for (i, (kid, kp)) in kwargs.iter().enumerate() {
+                    if i > 0 || !args.is_empty() {
+                        out.push_str(", ");
+                    }
+                    out.push_str(self.resolve_key(*kid));
+                    out.push_str(": ");
+                    if !self.write_pat_mode(out, kp, limit, style, 0) {
+                        return false;
+                    }
+                }
+                out.push(')');
+            }
+        }
+        out.len() <= limit
+    }
+
+    fn write_rhs_mode(
+        &self,
+        out: &mut String,
+        rhs: &Rhs,
+        limit: usize,
+        style: OutputStyle,
+        min_prec: u8,
+    ) -> bool {
+        let full_form = style.is_full();
+        if out.len() > limit {
+            return false;
+        }
+        match rhs {
+            Rhs::Lit(val) => {
+                let parens = min_prec > 0
+                    && !full_form
+                    && (matches!(*val, Value::Rule(_))
+                        || self.prints_infix(
+                            *val,
+                            &[HeadId::ADD, HeadId::MUL, HeadId::POW, HeadId::RANGE],
+                        )
+                        || matches!(*val, Value::Rational(_))
+                        || self.neg_number_abs_str(*val).is_some());
+                if parens {
+                    out.push('(');
+                }
+                if !self.write_value_mode(out, *val, limit, style, false) {
+                    return false;
+                }
+                if parens {
+                    out.push(')');
+                }
+            }
+            Rhs::Var(name) => out.push_str(name),
+            Rhs::FnRef(slot) => out.push_str(&self.fn_slots[slot.0 as usize].0),
+            Rhs::List(items) => {
+                out.push_str(if full_form { "List(" } else { "[" });
+                for (i, it) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    if !self.write_rhs_mode(out, it, limit, style, 0) {
+                        return false;
+                    }
+                }
+                out.push(if full_form { ')' } else { ']' });
+            }
+            Rhs::App { head, args, kwargs } => {
+                if *head == HeadId::END && args.is_empty() && kwargs.is_empty() {
+                    out.push_str("end");
+                    return out.len() <= limit;
+                }
+                if *head == HeadId::PI && args.is_empty() && kwargs.is_empty() {
+                    out.push_str("Pi");
+                    return out.len() <= limit;
+                }
+                if !full_form && kwargs.is_empty() {
+                    match *head {
+                        HeadId::ADD if !args.is_empty() => {
+                            let parens = min_prec > 1;
+                            if parens {
+                                out.push('(');
+                            }
+                            for (i, a) in args.iter().enumerate() {
+                                if i > 0 {
+                                    out.push_str(" + ");
+                                }
+                                if !self.write_rhs_mode(out, a, limit, style, 1) {
+                                    return false;
+                                }
+                            }
+                            if parens {
+                                out.push(')');
+                            }
+                            return out.len() <= limit;
+                        }
+                        HeadId::MUL if !args.is_empty() => {
+                            let parens = min_prec > 2;
+                            if parens {
+                                out.push('(');
+                            }
+                            for (i, a) in args.iter().enumerate() {
+                                if i > 0 {
+                                    out.push('*');
+                                }
+                                if !self.write_rhs_mode(out, a, limit, style, 2) {
+                                    return false;
+                                }
+                            }
+                            if parens {
+                                out.push(')');
+                            }
+                            return out.len() <= limit;
+                        }
+                        HeadId::POW if args.len() == 2 => {
+                            let parens = min_prec >= 3;
+                            if parens {
+                                out.push('(');
+                            }
+                            if !self.write_rhs_mode(out, &args[0], limit, style, 3) {
+                                return false;
+                            }
+                            out.push('^');
+                            if !self.write_rhs_mode(out, &args[1], limit, style, 3) {
+                                return false;
+                            }
+                            if parens {
+                                out.push(')');
+                            }
+                            return out.len() <= limit;
+                        }
+                        HeadId::INDEX if args.len() >= 2 => {
+                            if !self.write_rhs_mode(out, &args[0], limit, style, 4) {
+                                return false;
+                            }
+                            out.push('[');
+                            for (i, a) in args[1..].iter().enumerate() {
+                                if i > 0 {
+                                    out.push_str(", ");
+                                }
+                                if !self.write_rhs_mode(out, a, limit, style, 0) {
+                                    return false;
+                                }
+                            }
+                            out.push(']');
+                            return out.len() <= limit;
+                        }
+                        _ => {}
+                    }
+                }
+                out.push_str(self.head_name(*head));
+                out.push('(');
+                if matches!(*head, HeadId::ADD | HeadId::MUL) && kwargs.is_empty() {
+                    fn collect_flat<'a>(head: HeadId, items: &'a [Rhs], acc: &mut Vec<&'a Rhs>) {
+                        for it in items {
+                            if let Rhs::App {
+                                head: ch,
+                                args: ca,
+                                kwargs: ck,
+                            } = it
+                            {
+                                if *ch == head && ck.is_empty() {
+                                    collect_flat(head, ca, acc);
+                                    continue;
+                                }
+                            }
+                            acc.push(it);
+                        }
+                    }
+                    let mut flat = Vec::with_capacity(args.len());
+                    collect_flat(*head, args, &mut flat);
+                    for (i, a) in flat.into_iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(", ");
+                        }
+                        if !self.write_rhs_mode(out, a, limit, style, 0) {
+                            return false;
+                        }
+                    }
+                } else {
+                    for (i, a) in args.iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(", ");
+                        }
+                        if !self.write_rhs_mode(out, a, limit, style, 0) {
+                            return false;
+                        }
+                    }
+                    for (i, (kid, kr)) in kwargs.iter().enumerate() {
+                        if i > 0 || !args.is_empty() {
+                            out.push_str(", ");
+                        }
+                        out.push_str(self.resolve_key(*kid));
+                        out.push_str(": ");
+                        if !self.write_rhs_mode(out, kr, limit, style, 0) {
+                            return false;
+                        }
+                    }
+                }
+                out.push(')');
+            }
+            Rhs::Call {
+                target,
+                args,
+                kwargs,
+            } => {
+                if !full_form
+                    && kwargs.is_empty()
+                    && args.len() == 2
+                    && matches!(**target, Rhs::Lit(Value::Builtin(BuiltinId::DIV)))
+                {
+                    let parens = min_prec > 2;
+                    if parens {
+                        out.push('(');
+                    }
+                    if !self.write_rhs_mode(out, &args[0], limit, style, 2) {
+                        return false;
+                    }
+                    out.push('/');
+                    if !self.write_rhs_mode(out, &args[1], limit, style, 3) {
+                        return false;
+                    }
+                    if parens {
+                        out.push(')');
+                    }
+                    return out.len() <= limit;
+                }
+                let wrap_target = matches!(**target, Rhs::Lit(Value::Rule(_)));
+                if wrap_target {
+                    out.push('(');
+                }
+                if !self.write_rhs_mode(out, target, limit, style, 4) {
+                    return false;
+                }
+                if wrap_target {
+                    out.push(')');
+                }
+                out.push('(');
+                for (i, a) in args.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    if !self.write_rhs_mode(out, a, limit, style, 0) {
+                        return false;
+                    }
+                }
+                for (i, (kid, kr)) in kwargs.iter().enumerate() {
+                    if i > 0 || !args.is_empty() {
+                        out.push_str(", ");
+                    }
+                    out.push_str(self.resolve_key(*kid));
+                    out.push_str(": ");
+                    if !self.write_rhs_mode(out, kr, limit, style, 0) {
+                        return false;
+                    }
+                }
+                out.push(')');
+            }
+            Rhs::Eval(_) => unreachable!("checked by rule_is_pure"),
+        }
+        out.len() <= limit
+    }
+
+    fn write_guard_mode(
+        &self,
+        out: &mut String,
+        guard: &Guard,
+        limit: usize,
+        style: OutputStyle,
+        min_prec: u8,
+    ) -> bool {
+        use crate::pattern::CmpOp;
+        if out.len() > limit {
+            return false;
+        }
+        match guard {
+            Guard::Always => out.push_str("true"),
+            Guard::IsNumber(v) => out.push_str(&format!("IsNumber({v})")),
+            Guard::IsExactInt(v) => out.push_str(&format!("IsInteger({v})")),
+            Guard::IsFloat(v) => out.push_str(&format!("IsFloat({v})")),
+            Guard::IsRational(v) => out.push_str(&format!("IsRational({v})")),
+            Guard::IsSym(v) => out.push_str(&format!("IsSymbol({v})")),
+            Guard::IsStr(v) => out.push_str(&format!("IsString({v})")),
+            Guard::IsList(v) => out.push_str(&format!("IsList({v})")),
+            Guard::IsPositive(v) => out.push_str(&format!("IsPositive({v})")),
+            Guard::IsReal(v) => out.push_str(&format!("IsReal({v})")),
+            Guard::Contains { expr, sym } | Guard::FreeOf { expr, sym } => {
+                out.push_str(if matches!(guard, Guard::Contains { .. }) {
+                    "Contains("
+                } else {
+                    "FreeOf("
+                });
+                if !self.write_rhs_mode(out, expr, limit, style, 0) {
+                    return false;
+                }
+                out.push_str(", ");
+                if !self.write_rhs_mode(out, sym, limit, style, 0) {
+                    return false;
+                }
+                out.push(')');
+            }
+            Guard::Not(inner) => {
+                out.push('!');
+                let parens = matches!(
+                    **inner,
+                    Guard::And(..) | Guard::Or(..) | Guard::Cmp { .. }
+                );
+                if parens {
+                    out.push('(');
+                }
+                if !self.write_guard_mode(out, inner, limit, style, 3) {
+                    return false;
+                }
+                if parens {
+                    out.push(')');
+                }
+            }
+            Guard::And(a, b) => {
+                let parens = min_prec > 2;
+                if parens {
+                    out.push('(');
+                }
+                if !self.write_guard_mode(out, a, limit, style, 2) {
+                    return false;
+                }
+                out.push_str(" && ");
+                if !self.write_guard_mode(out, b, limit, style, 2) {
+                    return false;
+                }
+                if parens {
+                    out.push(')');
+                }
+            }
+            Guard::Or(a, b) => {
+                let parens = min_prec > 1;
+                if parens {
+                    out.push('(');
+                }
+                if !self.write_guard_mode(out, a, limit, style, 1) {
+                    return false;
+                }
+                out.push_str(" || ");
+                if !self.write_guard_mode(out, b, limit, style, 1) {
+                    return false;
+                }
+                if parens {
+                    out.push(')');
+                }
+            }
+            Guard::Cmp { op, lhs, rhs } => {
+                let op_str = match op {
+                    CmpOp::Eq => " == ",
+                    CmpOp::Ne => " != ",
+                    CmpOp::Lt => " < ",
+                    CmpOp::Le => " <= ",
+                    CmpOp::Gt => " > ",
+                    CmpOp::Ge => " >= ",
+                };
+                if !self.write_rhs_mode(out, lhs, limit, style, 1) {
+                    return false;
+                }
+                out.push_str(op_str);
+                if !self.write_rhs_mode(out, rhs, limit, style, 1) {
+                    return false;
+                }
+            }
+            Guard::Custom(_) | Guard::Eval { .. } => unreachable!("checked by rule_is_pure"),
+        }
+        out.len() <= limit
     }
 }
 
@@ -4869,7 +5829,7 @@ mod tests {
         let eq1 = arena.eq_rel(x2_plus_1, Value::int(0)).unwrap();
         let eq2 = arena.eq_rel(Value::int(0), x2_plus_1).unwrap();
         assert_eq!(eq1, eq2);
-        assert_eq!(arena.format_value(eq1), "Eq(0, 1 + x^2)");
+        assert_eq!(arena.format_value(eq1), "Equal(0, 1 + x^2)");
 
         assert_eq!(
             arena.eq_rel(Value::int(4), Value::int(4)).unwrap(),
@@ -5112,6 +6072,7 @@ mod tests {
         let neg2_pow_x = arena.pow(Value::int(-2), x).unwrap();
         assert_eq!(arena.format_value(neg2_pow_x), "(-2)^x");
         let inv_x = arena.div(Value::int(1), x).unwrap();
-        assert_eq!(arena.format_value(inv_x), "x^(-1)");
+        assert_eq!(arena.format_value(inv_x), "1/x");
+        assert_eq!(arena.format_full_form(inv_x), "Power(x, -1)");
     }
 }

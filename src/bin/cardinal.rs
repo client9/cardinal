@@ -50,9 +50,9 @@ enum CliAction {
     Help,
     Version,
     Doc(Option<String>),
-    EvalInline(String),
-    Stdin,
-    File(String),
+    EvalInline { source: String, full_form: bool },
+    Stdin { full_form: bool },
+    File { path: String, full_form: bool },
 }
 
 fn usage_text() -> &'static str {
@@ -66,6 +66,7 @@ Usage:
 
 Options:
   -e, --eval <source>          Inline Cardinal source to evaluate
+  --full-form                  Print the final value in canonical zero-sugar FullForm
   --doc [topic]                Print documentation for all topics, a category, or a symbol
   -h, --help                   Print help information
   -V, --version                Print version information"
@@ -77,11 +78,15 @@ where
 {
     let mut it = args.into_iter().peekable();
     let mut action: Option<CliAction> = None;
+    let mut full_form = false;
 
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "-h" | "--help" => return Ok(CliAction::Help),
             "-V" | "--version" => return Ok(CliAction::Version),
+            "--full-form" => {
+                full_form = true;
+            }
             "--doc" => {
                 if action.is_some() {
                     return Err("multiple actions specified".to_string());
@@ -107,20 +112,26 @@ where
                 if action.is_some() {
                     return Err("multiple input sources specified".to_string());
                 }
-                action = Some(CliAction::EvalInline(code));
+                action = Some(CliAction::EvalInline {
+                    source: code,
+                    full_form: false,
+                });
             }
             _ if arg.starts_with("--eval=") => {
                 if action.is_some() {
                     return Err("multiple input sources specified".to_string());
                 }
                 let code = arg["--eval=".len()..].to_string();
-                action = Some(CliAction::EvalInline(code));
+                action = Some(CliAction::EvalInline {
+                    source: code,
+                    full_form: false,
+                });
             }
             "-" => {
                 if action.is_some() {
                     return Err("multiple input sources specified".to_string());
                 }
-                action = Some(CliAction::Stdin);
+                action = Some(CliAction::Stdin { full_form: false });
             }
             _ if arg.starts_with('-') => {
                 return Err(format!("unknown option `{arg}`"));
@@ -129,24 +140,37 @@ where
                 if action.is_some() {
                     return Err(format!("unexpected extra argument `{arg}`"));
                 }
-                action = Some(CliAction::File(arg));
+                action = Some(CliAction::File {
+                    path: arg,
+                    full_form: false,
+                });
             }
         }
     }
 
     match action {
-        Some(act) => Ok(act),
-        None if !stdin_is_tty => Ok(CliAction::Stdin),
+        Some(CliAction::EvalInline { source, .. }) => {
+            Ok(CliAction::EvalInline { source, full_form })
+        }
+        Some(CliAction::Stdin { .. }) => Ok(CliAction::Stdin { full_form }),
+        Some(CliAction::File { path, .. }) => Ok(CliAction::File { path, full_form }),
+        Some(act) => {
+            if full_form {
+                return Err("`--full-form` cannot be combined with `--doc`".to_string());
+            }
+            Ok(act)
+        }
+        None if !stdin_is_tty => Ok(CliAction::Stdin { full_form }),
         None => Err("no input file or `-e '<source>'` provided".to_string()),
     }
 }
 
 /// Compiles, evaluates and prints `source` on a large stack, so deep recursion reports an error.
-fn execute_source(source_name: &str, source: &str) -> u8 {
-    with_large_stack(|| execute_source_inner(source_name, source))
+fn execute_source(source_name: &str, source: &str, full_form: bool) -> u8 {
+    with_large_stack(|| execute_source_inner(source_name, source, full_form))
 }
 
-fn execute_source_inner(source_name: &str, source: &str) -> u8 {
+fn execute_source_inner(source_name: &str, source: &str, full_form: bool) -> u8 {
     let compiled = match compile_module(source) {
         Ok(out) => out,
         Err(compile_err) => {
@@ -182,7 +206,12 @@ fn execute_source_inner(source_name: &str, source: &str) -> u8 {
     match evaluator.eval_resolved_module(&mut arena, &compiled.resolved) {
         Ok(out) => {
             if let Some(val) = out.last_value {
-                return match arena.try_format_value(val) {
+                let res = if full_form {
+                    arena.try_format_full_form(val)
+                } else {
+                    arena.try_format_value(val)
+                };
+                return match res {
                     Ok(text) => print_line(&text),
                     Err(err) => {
                         report!("cardinal: error: result is too large to print: {err}");
@@ -241,17 +270,19 @@ fn main() -> ExitCode {
                 ExitCode::from(EXIT_COMPILE_OR_CLI_ERR)
             }
         },
-        CliAction::EvalInline(source) => ExitCode::from(execute_source("<eval>", &source)),
-        CliAction::Stdin => {
+        CliAction::EvalInline { source, full_form } => {
+            ExitCode::from(execute_source("<eval>", &source, full_form))
+        }
+        CliAction::Stdin { full_form } => {
             let mut buf = String::new();
             if let Err(err) = io::stdin().read_to_string(&mut buf) {
                 report!("cardinal: error: failed to read `<stdin>`: {err}");
                 return ExitCode::from(EXIT_COMPILE_OR_CLI_ERR);
             }
-            ExitCode::from(execute_source("<stdin>", &buf))
+            ExitCode::from(execute_source("<stdin>", &buf, full_form))
         }
-        CliAction::File(path) => match fs::read_to_string(&path) {
-            Ok(source) => ExitCode::from(execute_source(&path, &source)),
+        CliAction::File { path, full_form } => match fs::read_to_string(&path) {
+            Ok(source) => ExitCode::from(execute_source(&path, &source, full_form)),
             Err(err) => {
                 report!("cardinal: error: failed to read `{path}`: {err}");
                 ExitCode::from(EXIT_COMPILE_OR_CLI_ERR)

@@ -3949,8 +3949,8 @@ impl DagArena {
         self.alloc_generic_unpacked(SliceBuf::new(syms))
     }
 
-    /// `sym_mat(prefix, [m, n], domain)` (`SPEC.md` §4.3, Architecture §6.3):
-    /// Generates an `m x n` packed `TensorGeneric` of fresh lexical `SymId`s named `x_{i,j}`.
+    /// `SymbolMatrix(prefix, [m, n], domain)` (`SPEC.md` §4.3, Architecture §6.3):
+    /// Generates an `m x n` packed `TensorGeneric` of fresh lexical `SymId`s named `x_i_j`.
     pub fn sym_mat(
         &mut self,
         prefix: &str,
@@ -3965,7 +3965,7 @@ impl DagArena {
         let mut syms = Vec::with_capacity(total);
         for i in 1..=m {
             for j in 1..=n {
-                syms.push(self.decl_sym(format!("{prefix}_{{{i},{j}}}"), domain));
+                syms.push(self.decl_sym(format!("{prefix}_{i}_{j}"), domain));
             }
         }
         Ok(self.alloc_tensor_generic(StridedBuf::new_contiguous(syms, vec![m, n])))
@@ -5650,7 +5650,7 @@ mod tests {
         assert!(arena.structural_eq(extracted_diag, v));
 
         let sm = arena.sym_mat("m", [2, 2], Domain::Real).unwrap();
-        assert_eq!(arena.format_value(sm), "[[m_{1,1}, m_{1,2}], [m_{2,1}, m_{2,2}]]");
+        assert_eq!(arena.format_value(sm), "[[m_1_1, m_1_2], [m_2_1, m_2_2]]");
 
         let pi = arena.sym("pi");
         let sym_grid = arena.linspace(Value::int(0), pi, 5).unwrap();
@@ -6073,17 +6073,17 @@ mod tests {
         }
 
         // 3. Fix #4: First-class `Value::Builtin`, strict unary `pipe`, and `_`-desugared pipelines!
-        let sin_fn = arena.builtin("sin").unwrap();
-        let exp_fn = arena.builtin("exp").unwrap();
-        let map_fn = arena.builtin("map").unwrap();
-        let subst_fn = arena.builtin("subst").unwrap();
-        let range_fn = arena.builtin("range").unwrap();
-        let pow_fn = arena.builtin("Pow").unwrap();
+        let sin_fn = arena.builtin("Sin").unwrap();
+        let exp_fn = arena.builtin("Exp").unwrap();
+        let map_fn = arena.builtin("Map").unwrap();
+        let subst_fn = arena.builtin("Substitute").unwrap();
+        let range_fn = arena.builtin("Range").unwrap();
+        let pow_fn = arena.builtin("Power").unwrap();
 
-        // `t | sin | exp` -> `exp(sin(t))`; concrete `0 | sin | exp` -> `1`
+        // `t | Sin | Exp` -> `Exp(Sin(t))`; concrete `0 | Sin | Exp` -> `1`
         let t = arena.sym("t");
         let piped_sym = arena.pipe_chain(t, &[sin_fn, exp_fn]).unwrap();
-        assert_eq!(arena.format_value(piped_sym), "exp(sin(t))");
+        assert_eq!(arena.format_value(piped_sym), "Exp(Sin(t))");
         let piped_num = arena.pipe_chain(Value::int(0), &[sin_fn, exp_fn]).unwrap();
         assert_eq!(piped_num, Value::int(1));
 
@@ -6091,7 +6091,7 @@ mod tests {
         assert_eq!(
             arena.pipe(t, pow_fn),
             Err(EvalError::ArityMismatch {
-                callable: "Pow".into(),
+                callable: "Power".into(),
                 expected_min: 2,
                 expected_max: Some(2),
                 found: 1,
@@ -6190,12 +6190,12 @@ mod tests {
         let mapped_pairs = arena.pipe(pairs, map_first_sq).unwrap();
         assert_eq!(arena.format_value(mapped_pairs), "[9, 16, 25]");
 
-        // Higher-order builtin passing (`map([0, t], sin)`) and keyword `range(0, 1, step: 1/4)`:
+        // Higher-order builtin passing (`Map([0, t], Sin)`) and keyword `Range(0, 1, step: 1/4)`:
         let zero_and_t = arena.make_list(vec![Value::int(0), t]);
         let sin_mapped = arena
             .call_callable(map_fn, &[zero_and_t, sin_fn], &[])
             .unwrap();
-        assert_eq!(arena.format_value(sin_mapped), "[0, sin(t)]");
+        assert_eq!(arena.format_value(sin_mapped), "[0, Sin(t)]");
 
         let step_key = arena.intern_key("step");
         let quarter = arena.rational(1, 4).unwrap();

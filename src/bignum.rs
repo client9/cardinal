@@ -176,6 +176,20 @@ impl BigRatVal {
     }
 
     #[inline]
+    pub fn denominator_bigint(&self) -> BigIntVal {
+        BigIntVal(Integer::from(self.0.denominator_ref()))
+    }
+
+    /// Formats this rational in canonical `FullForm` (`Rational(num, den)`).
+    pub fn format_full_form(&self) -> String {
+        format!(
+            "Rational({}, {})",
+            self.numerator_bigint(),
+            self.denominator_bigint()
+        )
+    }
+
+    #[inline]
     pub fn is_zero(&self) -> bool {
         self.0 == 0u32
     }
@@ -372,6 +386,56 @@ impl BigFloatVal {
         let (rounded, _) = self.val.0.clone().add_prec(Float::ZERO, p);
         Self::new(rounded, p)
     }
+
+    /// Formats this `BigFloat` in lossless parseable `InputForm`:
+    /// emits a bare high-precision decimal literal iff parsing that literal reproduces the exact
+    /// same bit-precision and mantissa; otherwise emits `BigFloat("<decimal>", bits: p)`.
+    pub fn format_input_form(&self) -> String {
+        if !self.is_finite() {
+            return self.format_full_form();
+        }
+        let disp = self.to_string();
+        if let Some(sig) = count_significant_decimal_digits(&disp) {
+            if sig > 17 {
+                if let Ok(bits) = digits_to_bits(sig as u64) {
+                    if bits == self.prec {
+                        if let Ok(reparsed) = parse_decimal_bigfloat(&disp, bits) {
+                            if reparsed == *self {
+                                return disp;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.format_full_form()
+    }
+
+    /// Formats this `BigFloat` in bit-exact `FullForm` (`BigFloat("<decimal>", bits: p)`).
+    pub fn format_full_form(&self) -> String {
+        let p = self.prec;
+        if self.is_nan() {
+            return format!("BigFloat(\"NaN\", bits: {p})");
+        }
+        if self.is_infinite() {
+            let s = if self.val.0 > 0u32 { "inf" } else { "-inf" };
+            return format!("BigFloat(\"{s}\", bits: {p})");
+        }
+        if self.is_zero() {
+            return format!("BigFloat(\"0.0\", bits: {p})");
+        }
+        // `floor(p * log10(2)) + 3` decimal digits guarantees bit-exact MPFR Nearest-Even round-trip.
+        let digits = bits_to_display_digits(p) + 3;
+        let mut opts = ToSciOptions::default();
+        opts.set_precision(digits);
+        let s = self.val.0.to_sci_with_options(opts).to_string();
+        let dec = if s.contains('.') || s.contains('e') || s.contains('E') {
+            s
+        } else {
+            format!("{s}.0")
+        };
+        format!("BigFloat(\"{dec}\", bits: {p})")
+    }
 }
 
 impl fmt::Display for BigFloatVal {
@@ -510,6 +574,14 @@ pub fn parse_decimal_bigfloat(raw: &str, prec: u64) -> Result<BigFloatVal, EvalE
     let prec = validate_prec_bits(prec)?;
     let clean: String = raw.trim().chars().filter(|&c| c != '_').collect();
     let s = clean.as_str();
+    match s {
+        "NaN" | "nan" => return Ok(BigFloatVal::new(Float::NAN, prec)),
+        "inf" | "+inf" | "Infinity" | "+Infinity" => {
+            return Ok(BigFloatVal::new(Float::INFINITY, prec))
+        }
+        "-inf" | "-Infinity" => return Ok(BigFloatVal::new(Float::NEGATIVE_INFINITY, prec)),
+        _ => {}
+    }
     let (neg, rest) = if let Some(r) = s.strip_prefix('-') {
         (true, r)
     } else if let Some(r) = s.strip_prefix('+') {

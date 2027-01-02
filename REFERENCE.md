@@ -6,29 +6,30 @@
 ## Contents
 
 1. [Syntax, Bindings & Operators](#1-syntax-bindings--operators) — `let`, `sym`, `fn`, `=>`, `^`, `..`, `end`, `|`, `_`, `if`, `operators`
-2. [Numeric Tower, Precision & Base Digits](#2-numeric-tower-precision--base-digits) — `pi`, `chop`, `eval_f64`, `bf`, `eval_bf`, `prec_bits`, `real_digits`, `from_digits`
-3. [Elementary, Rounding & Modular Math](#3-elementary-rounding--modular-math) — `sin`, `cos`, `exp`, `ln`, `abs`, `sqrt`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`, `cbrt`, `agm`, `floor`, `ceil`, `trunc`, `round`, `mod`, `rem`
-4. [Unified Sequences (`List` & `Str`) & Text](#4-unified-sequences-list--str--text) — `len`, `chunk`, `first`, `last`, `rest`, `take`, `drop`, `reverse`, `join`, `pad_left`, `pad_right`, `split`, `to_str`, `chars`, `bytes`, `from_bytes`, `trim`
-5. [Vectors, Matrices & Tensors](#5-vectors-matrices--tensors) — `range`, `linspace`, `logspace`, `tabulate`, `fill`, `zeros`, `ones`, `eye`, `diag`, `sym_vec`, `sym_mat`, `shape`, `flatten`, `reshape`, `transpose`, `permute_axes`
-6. [Higher-Order & Iterative Combinators](#6-higher-order--iterative-combinators) — `zip`, `zip_with`, `outer`, `map`, `map_elements`, `filter`, `fold`, `scan`, `nest`, `nest_list`, `nest_while`, `collect`
-7. [AST Inspection, Pattern Guards & Rewriting](#7-ast-inspection-pattern-guards--rewriting) — `Index`, `List`, `Range`, `Add`, `Sub`, `Mul`, `Div`, `Pow`, `Neg`, `Eq`, `Ne`, `Lt`, `Le`, `Gt`, `Ge`, `head`, `args`, `kwargs`, `with_head`, `symbols`, `part`, `set_part`, `update_part`, `flatten_head`, `subst`, `rewrite`, `rewrite_once`, `rewrite_bottom_up`, `rewrite_top_down`, `rewrite_fixpoint`, `piecewise`, `is_number`, `is_int_lit`, `is_exact_int`, `is_rational`, `is_float`, `is_sym`, `is_positive`, `is_real`, `contains`, `free_of`, `is_str`, `is_list`
+2. [Numeric Tower, Precision & Base Digits](#2-numeric-tower-precision--base-digits) — `Pi`, `Rational`, `Chop`, `EvaluateFloat64`, `BigFloat`, `EvaluateBigFloat`, `PrecisionBits`, `RealDigits`, `FromDigits`
+3. [Elementary, Rounding & Modular Math](#3-elementary-rounding--modular-math) — `Sin`, `Cos`, `Exp`, `Ln`, `Abs`, `Sqrt`, `Tan`, `ArcSin`, `ArcCos`, `ArcTan`, `ArcTan2`, `Sinh`, `Cosh`, `Tanh`, `ArcSinh`, `ArcCosh`, `ArcTanh`, `CubeRoot`, `Agm`, `Floor`, `Ceiling`, `Truncate`, `Round`, `Mod`, `Remainder`
+4. [Unified Sequences (`List` & `Str`), Text & Forms](#4-unified-sequences-list--str-text--forms) — `Length`, `Chunk`, `First`, `Last`, `Rest`, `Take`, `Drop`, `Reverse`, `Join`, `PadLeft`, `PadRight`, `Split`, `ToString`, `Characters`, `Bytes`, `FromBytes`, `Trim`, `InputForm`, `FullForm`
+5. [Vectors, Matrices & Tensors](#5-vectors-matrices--tensors) — `Range`, `LinearSpace`, `LogSpace`, `Tabulate`, `Fill`, `Zeros`, `Ones`, `IdentityMatrix`, `Diagonal`, `SymbolVector`, `SymbolMatrix`, `Shape`, `Flatten`, `Reshape`, `Transpose`, `PermuteAxes`
+6. [Higher-Order & Iterative Combinators](#6-higher-order--iterative-combinators) — `Zip`, `ZipWith`, `Outer`, `Map`, `MapElements`, `Filter`, `Fold`, `Scan`, `Nest`, `NestList`, `NestWhile`, `Collect`
+7. [AST Inspection, Pattern Guards & Rewriting](#7-ast-inspection-pattern-guards--rewriting) — `Add`, `Subtract`, `Multiply`, `Divide`, `Power`, `Negate`, `Equal`, `Unequal`, `Less`, `LessEqual`, `Greater`, `GreaterEqual`, `Head`, `Arguments`, `KeywordArguments`, `WithHead`, `Symbols`, `Part`, `SetPart`, `UpdatePart`, `FlattenHead`, `Substitute`, `Rewrite`, `RewriteOnce`, `RewriteBottomUp`, `RewriteTopDown`, `RewriteFixpoint`, `Piecewise`, `IsNumber`, `IsInteger`, `IsRational`, `IsFloat`, `IsSymbol`, `IsPositive`, `IsReal`, `Contains`, `FreeOf`, `IsString`, `IsList`, `List`, `Index`
 
 ---
 
 ## 1. Syntax, Bindings & Operators
 
-Lexical bindings (`let`, `sym`, `fn`), unified `=>` rules, `^` pins, `|` pipes, `_` placeholders, and `..` / `end`.
+Lexical bindings (`let`, `sym`, `fn`), Go-style uppercase exports, unified `=>` rules, `^` pins, `|` pipes, `_` placeholders, and `..` / `end`.
 
 ### `let`
 
 ```text
 let name = expr
-{ stmt1; stmt2; result_expr }
+let ExportedName = expr
+{ stmt1; stmt2; resultExpr }
 ```
 
 **Binds an eagerly evaluated immutable value in the current lexical scope.**
 
-`let` is strictly non-recursive (`name` is not in scope while evaluating `expr`). `{ ... }` introduces a nested lexical statement/expression block whose value is its trailing expression; `{ ... }` never denotes a set or dictionary.
+`let` is strictly non-recursive (`name` is not in scope while evaluating `expr`). Top-level bindings whose identifier begins with an uppercase letter are exported by the module (Go-style visibility). `{ ... }` introduces a nested lexical statement/expression block whose value is its trailing expression; `{ ... }` never denotes a set or dictionary.
 
 **Examples:**
 
@@ -54,42 +55,42 @@ sym x, y: Real, z: Positive, k: Integer
 
 **Declares fresh lexically scoped symbolic atoms with optional domain assumptions.**
 
-Undeclared identifiers are compile-time errors so typos never silently invent new symbols. Supported domains are `Complex` (default), `Real`, `Positive` (enables `(z^a)^b -> z^(a*b)`), and `Integer` (folds `floor(k) -> k` and `mod(k, 1) -> 0`).
+Undeclared identifiers are compile-time errors so typos never silently invent new symbols. Supported domains are `Complex` (default), `Real`, `Positive` (enables `(z^a)^b -> z^(a*b)`), and `Integer` (folds `Floor(k) -> k` and `Mod(k, 1) -> 0`).
 
 **Examples:**
 
 ```cardinal
 sym x, p: Positive, k: Integer
-[(x^2)^(1/2), (p^2)^(1/2), floor(k)]
+[(x^2)^(1/2), (p^2)^(1/2), Floor(k)]
 // => [(x^2)^(1/2), p, k]
 ```
 
-*See also:* `let`, `is_sym`, `is_positive`, `is_real`, `symbols`
+*See also:* `let`, `IsSymbol`, `IsPositive`, `IsReal`, `Symbols`
 
 ### `fn`
 
 ```text
 fn name(p1, p2, opt: default) => body (where guard)?
+fn ExportedName(...) => body
 fn name = [clause1, clause2, ...]
-pub fn name(...) => ...
 ```
 
 **Declares a recursive lexical function or multi-clause pattern-matching ruleset.**
 
-`fn` brings `name` into scope inside its own body so single-clause functions and multi-clause `[ ... ]` rulesets can call themselves recursively. Prefixing with `pub fn` exports the binding in `ModuleEvalOutput::pub_exports`.
+`fn` brings `name` into scope inside its own body so single-clause functions and multi-clause `[ ... ]` rulesets can call themselves recursively. Following Go-style visibility, top-level `fn` (as well as `let` and `sym`) bindings starting with an uppercase letter are exported in `ModuleEvalOutput::exports`.
 
 **Examples:**
 
 ```cardinal
-fn fact = [
+fn factorial = [
   0 => 1,
-  n => n * fact(n - 1) where is_exact_int(n) && n > 0,
+  n => n * factorial(n - 1) where IsInteger(n) && n > 0,
 ]
-fact(6)
+factorial(6)
 // => 720
 ```
 
-*See also:* `=>`, `let`, `rewrite`
+*See also:* `=>`, `let`, `Rewrite`
 
 ### `=>`
 
@@ -102,13 +103,13 @@ pattern => body where guard
 
 **Unified right-associative constructor for functions, lambdas, pattern matchers, and rewrite rules.**
 
-A single `=>` produces a `Rule`; a `List` of `Rule`s (`[...]`) is simultaneously a 1-based indexable `List` and a discrimination-tree-indexed multi-clause callable. Direct calls `f(x)` raise `MatchError` if no clause matches; tree passes `rewrite*(expr, f)` leave unmatched nodes untouched. Top-level `&&` conjuncts in `where` are automatically hoisted onto pattern slot bindings.
+A single `=>` produces a `Rule`; a `List` of `Rule`s (`[...]`) is simultaneously a 1-based indexable `List` and a discrimination-tree-indexed multi-clause callable. Direct calls `f(x)` raise `MatchError` if no clause matches; tree passes `Rewrite*(expr, f)` leave unmatched nodes untouched. Top-level `&&` conjuncts in `where` are automatically hoisted onto pattern slot bindings.
 
 **Examples:**
 
 ```cardinal
-let sq = x => x^2
-sq(7)
+let square = x => x^2
+square(7)
 // => 49
 
 let scale = (x, factor: 2) => factor * x
@@ -116,12 +117,12 @@ let scale = (x, factor: 2) => factor * x
 // => [10, 50]
 
 sym x
-let r = sin(2a) => 2 * sin(a) * cos(a) where is_sym(a)
-rewrite(1 + sin(2x), r)
-// => 1 + 2*sin(x)*cos(x)
+let r = Sin(2a) => 2 * Sin(a) * Cos(a) where IsSymbol(a)
+Rewrite(1 + Sin(2x), r)
+// => 1 + 2*Sin(x)*Cos(x)
 ```
 
-*See also:* `fn`, `^`, `_`, `subst`, `rewrite`
+*See also:* `fn`, `^`, `_`, `Substitute`, `Rewrite`
 
 ### `^`
 
@@ -132,20 +133,20 @@ base ^ exp              (* right-associative power in expressions/patterns *)
 
 **Pins an outer lexical binding inside a pattern (`^x`), or raises `base` to `exp` (`a^b`).**
 
-On the LHS of `=>`, bare identifiers allocate fresh wildcard slots (`Pat::Var`), while `^ident` resolves `ident` from the enclosing scope and matches only values equal to it (`Pat::Pin`). `subst(expr, ^x => val)` requires pinned/concrete LHS targets so unpinned wildcards cannot accidentally wipe out an entire expression. In expression position, `^` is right-associative exponentiation (`2^3^2 == 2^(3^2) == 512`, `-2^2 == -(2^2) == -4`).
+On the LHS of `=>`, bare identifiers allocate fresh wildcard slots (`Pat::Var`), while `^ident` resolves `ident` from the enclosing scope and matches only values equal to it (`Pat::Pin`). `Substitute(expr, ^x => val)` requires pinned/concrete LHS targets so unpinned wildcards cannot accidentally wipe out an entire expression. In expression position, `^` is right-associative exponentiation (`2^3^2 == 2^(3^2) == 512`, `-2^2 == -(2^2) == -4`).
 
 **Examples:**
 
 ```cardinal
 sym x, y
-subst(x^2 + y, ^x => 3)
+Substitute(x^2 + y, ^x => 3)
 // => 9 + y
 
 [2^3^2, -2^2]
 // => [512, -4]
 ```
 
-*See also:* `=>`, `subst`, `Pow`
+*See also:* `=>`, `Substitute`, `Power`
 
 ### `..`
 
@@ -155,9 +156,9 @@ seq[start .. stop]      (* O(1) zero-copy List / Str / Tensor slice *)
 ..name  |  ..           (* multiset / list rest pattern on LHS of `=>` *)
 ```
 
-**1-based inclusive range/slice operator in expressions, and rest binder in `Add`/`Mul`/`List` patterns.**
+**1-based inclusive range/slice operator in expressions, and rest binder in `Add`/`Multiply`/`List` patterns.**
 
-Binds looser than `+` and `-` (`i + 1 .. n - 1` parses as `(i + 1)..(n - 1)`). When `start > stop`, both `start..stop` and `seq[start..stop]` return empty (`[]` or `""`); when `start <= stop`, slice bounds outside `1..=len` raise `OneBasedIndexOutOfBounds`. Non-unit steps use `range(start, stop, step: s)`. In pattern position, at most one `..rest` binder may appear inside an `Add`, `Mul`, or `List` pattern.
+Binds looser than `+` and `-` (`i + 1 .. n - 1` parses as `(i + 1)..(n - 1)`). When `start > stop`, both `start..stop` and `seq[start..stop]` return empty (`[]` or `""`); when `start <= stop`, slice bounds outside `1..=Length(seq)` raise `OneBasedIndexOutOfBounds`. Non-unit steps use `Range(start, stop, step: s)`. In pattern position, at most one `..rest` binder may appear inside an `Add`, `Multiply`, or `List` pattern.
 
 **Examples:**
 
@@ -168,12 +169,12 @@ Binds looser than `+` and `-` (`i + 1 .. n - 1` parses as `(i + 1)..(n - 1)`). W
 "cardinal"[2..5]
 // => "ardi"
 
-let head_tail = [h, ..t] => [h, t]
-head_tail([10, 20, 30, 40])
+let headTail = [h, ..t] => [h, t]
+headTail([10, 20, 30, 40])
 // => [10, [20, 30, 40]]
 ```
 
-*See also:* `end`, `range`, `take`, `drop`, `rest`
+*See also:* `end`, `Range`, `Take`, `Drop`, `Rest`
 
 ### `end`
 
@@ -183,9 +184,9 @@ seq[2..end-1]
 mat[1..end, end]
 ```
 
-**Contextual axis-length keyword valid inside `target[...]` indexing and slicing.**
+**Contextual axis-length keyword valid inside `target[...]` (and `Index(target, ...)`) indexing and slicing.**
 
-Resolves to `len(target)` for 1D `List` and `Str` targets, `shape(M)[axis]` per axis on packed tensors, per-element lengths when slicing ragged nested lists/strings, and symbolic `end` when `target` is symbolic. Using `end` outside `[...]` is a compile-time error.
+Resolves to `Length(target)` for 1D `List` and `Str` targets, `Shape(M)[axis]` per axis on packed tensors, per-element lengths when slicing ragged nested lists/strings, and symbolic `end` when `target` is symbolic. Using `end` outside `[...]` or `Index(...)` is a compile-time error.
 
 **Examples:**
 
@@ -199,12 +200,12 @@ words[1..2, 2..end-1]
 // => ["lph", "et"]
 ```
 
-*See also:* `..`, `len`, `shape`, `last`
+*See also:* `..`, `Length`, `Shape`, `Last`, `Index`
 
 ### `|`
 
 ```text
-lhs | unary_callable
+lhs | unaryCallable
 val | f(_, arg2) | g
 ```
 
@@ -215,10 +216,10 @@ Unlike Elixir `|>` or R pipes, `|` never implicitly stuffs `lhs` into an arbitra
 **Examples:**
 
 ```cardinal
-0 | cos | sin
-// => sin(1)
+0 | Cos | Sin
+// => Sin(1)
 
-[1, 2, 3, 4] | drop(_, 1) | reverse
+[1, 2, 3, 4] | Drop(_, 1) | Reverse
 // => [4, 3, 2]
 ```
 
@@ -240,11 +241,11 @@ Each direct `_` in a call's argument list desugars left-to-right into a syntheti
 **Examples:**
 
 ```cardinal
-let sub_from_10 = Sub(10, _)
-sub_from_10(3)
+let subFrom10 = Subtract(10, _)
+subFrom10(3)
 // => 7
 
-"00123" | drop(_, 2)
+"00123" | Drop(_, 2)
 // => "123"
 ```
 
@@ -253,13 +254,12 @@ sub_from_10(3)
 ### `if`
 
 ```text
-if cond { then_block } else { else_block }
-if cond { then_block }
+if cond { thenBlock } else { elseBlock }
 ```
 
 **Concrete boolean conditional expression.**
 
-`cond` must evaluate to a concrete `Bool` (`true` or `false`). Passing a symbolic relation such as `Lt(x, 0)` raises `SymbolicConditionInConcreteBranch`; use `piecewise([...])` for symbolic guarded expressions. An `if` without `else` evaluates to `false` when `cond` is `false`.
+`cond` must evaluate to a concrete `Bool` (`true` or `false`), and `else` is required so both branches produce a value. Passing a symbolic relation such as `Less(x, 0)` raises `SymbolicConditionInConcreteBranch`; use `Piecewise([...])` for symbolic guarded expressions.
 
 **Examples:**
 
@@ -269,7 +269,7 @@ if x < 0 { -x } else { x }
 // => 5
 ```
 
-*See also:* `piecewise`, `Eq`, `Lt`
+*See also:* `Piecewise`, `Equal`, `Less`
 
 ### `operators`
 
@@ -279,7 +279,7 @@ Postfix (`f(x)`, `x[i]`, `e.head`) > `^` > Juxtaposition (`2x`) > Unary (`-`, `!
 
 **Operator precedence hierarchy, safe numeric juxtaposition (`2x`), and concrete vs. symbolic comparisons.**
 
-An integer or float literal immediately adjacent (no whitespace) to an identifier or `(` inserts multiplication (`2x^2 == 2 * (x^2)`, `2(x + 1)`), while space-separated identifiers (`x y`) are never implicit multiplication. Concrete `==` / `!=` test canonical logical equality (`0 != 0.0`, while packed tensors equal logically identical nested lists); `<`, `<=`, `>`, `>=` require concrete real numbers (use `Eq`..`Ge` for symbolic relations).
+An integer or float literal immediately adjacent (no whitespace) to an identifier or `(` inserts multiplication (`2x^2 == 2 * (x^2)`, `2(x + 1)`), while space-separated identifiers (`x y`) are never implicit multiplication. Concrete `==` / `!=` test canonical logical equality (`0 != 0.0`, while packed tensors equal logically identical nested lists); `<`, `<=`, `>`, `>=` require concrete real numbers (use `Equal`..`GreaterEqual` for symbolic relations).
 
 **Examples:**
 
@@ -289,129 +289,148 @@ sym x
 // => [3*x + 2*x^2, false, true]
 ```
 
-*See also:* `Eq`, `piecewise`, `chop`
+*See also:* `Equal`, `Piecewise`, `Chop`, `FullForm`
 
 ---
 
 ## 2. Numeric Tower, Precision & Base Digits
 
-Exact integers/rationals, symbolic `pi`, `BigFloat` precision (`bf`, `eval_bf`), `chop`, and `real_digits` / `from_digits`.
+Exact integers & `Rational`, symbolic `Pi`, `BigFloat` precision (`BigFloat`, `EvaluateBigFloat`), `Chop`, and `RealDigits` / `FromDigits`.
 
-### `pi`
+### `Pi`
 
 ```text
-pi
+Pi
 ```
 
 **Exact symbolic mathematical constant pi (3.141592653589793...).**
 
-Remains exact Tier 3 symbolic (`Positive` and `Real`) in algebraic expressions (`2 * pi`, `pi^2 / 6`) until combined with an inexact float or evaluated via `eval_f64(pi)` / `eval_bf(pi, digits: d)`.
+Remains exact Tier 3 symbolic (`Positive` and `Real`) in algebraic expressions (`2 * Pi`, `Pi^2 / 6`) until combined with an inexact float or evaluated via `EvaluateFloat64(Pi)` / `EvaluateBigFloat(Pi, digits: d)`.
 
 **Examples:**
 
 ```cardinal
-2 * pi + pi
-// => 3*pi
+2 * Pi + Pi
+// => 3*Pi
 
-eval_bf(pi, digits: 20)
+EvaluateBigFloat(Pi, digits: 20)
 // => 3.1415926535897932385
 ```
 
-*See also:* `exp`, `eval_bf`, `eval_f64`, `sin`, `cos`
+*See also:* `Exp`, `EvaluateBigFloat`, `EvaluateFloat64`, `Sin`, `Cos`
 
-### `chop`
+### `Rational`
 
 ```text
-chop(expr)
-chop(expr, tol)
-chop(expr, tol: 1e-12)
+Rational(numerator, denominator)
 ```
 
-**Replaces inexact `Float` and `BigFloat` values satisfying `|v| < tol` with exact `0`.**
+**Constructs an exact reduced rational number `numerator / denominator` from two exact integers.**
 
-Because inexact `0.0` never annihilates symbols (`0.0 * x -> 0.0*x`), `chop` cleanly restores exact symbolic cancellation across expressions, lists, and packed tensors (`0.0 * x | chop -> 0`). Accepts `Float`, `BigFloat`, `Rational`, or `Int` tolerances `>= 0`.
+Canonical `FullForm` constructor for exact fractions (`FullForm(1/3) == "Rational(1, 3)"`). Automatically reduces by `gcd` with positive denominator and demotes `denominator == 1` to `Int` / `BigInt`. Raises `DivisionByZero` when `denominator == 0`, and `TypeError` on non-integer arguments.
+
+**Examples:**
+
+```cardinal
+[Rational(6, 8), Rational(-4, -2), FullForm(1/3)]
+// => [3/4, 2, "Rational(1, 3)"]
+```
+
+*See also:* `Divide`, `IsRational`, `IsInteger`, `FullForm`
+
+### `Chop`
+
+```text
+Chop(expr)
+Chop(expr, tolerance)
+Chop(expr, tolerance: 1e-12)
+```
+
+**Replaces inexact `Float` and `BigFloat` values satisfying `|v| < tolerance` with exact `0`.**
+
+Because inexact `0.0` never annihilates symbols (`0.0 * x -> 0.0*x`), `Chop` cleanly restores exact symbolic cancellation across expressions, lists, and packed tensors (`0.0 * x | Chop -> 0`). Accepts `Float`, `BigFloat`, `Rational`, or `Int` tolerances `>= 0`.
 
 **Examples:**
 
 ```cardinal
 sym x
-(1e-15 * x + 2.0) | chop
+(1e-15 * x + 2.0) | Chop
 // => 2.0
 
-eval_bf(sin(pi), digits: 30) | chop(_, tol: bf("1e-25", digits: 30))
+EvaluateBigFloat(Sin(Pi), digits: 30) | Chop(_, tolerance: BigFloat("1e-25", digits: 30))
 // => 0
 ```
 
-*See also:* `eval_f64`, `eval_bf`, `Mul`
+*See also:* `EvaluateFloat64`, `EvaluateBigFloat`, `Multiply`
 
-### `eval_f64`
+### `EvaluateFloat64`
 
 ```text
-eval_f64(expr)
+EvaluateFloat64(expr)
 ```
 
-**Coerces exact numbers, `pi`, and elementary expressions across DAGs, lists, and tensors to hardware `Float` (`f64`, 53 bits).**
+**Coerces exact numbers, `Pi`, and elementary expressions across DAGs, lists, and tensors to hardware `Float` (`f64`, 53 bits).**
 
 Unresolved symbolic subexpressions remain symbolic with numeric constants converted to `f64`.
 
 **Examples:**
 
 ```cardinal
-eval_f64([1/2, pi])
+EvaluateFloat64([1/2, Pi])
 // => [0.5, 3.141592653589793]
 ```
 
-*See also:* `eval_bf`, `bf`, `chop`
+*See also:* `EvaluateBigFloat`, `BigFloat`, `Chop`
 
-### `bf`
+### `BigFloat`
 
 ```text
-bf(val)
-bf(val, bits)
-bf(val, bits: 256)
-bf(val, digits: d)
+BigFloat(val)
+BigFloat(val, bits)
+BigFloat(val, bits: 256)
+BigFloat(val, digits: d)
 ```
 
 **Constructs an arbitrary-precision `BigFloat` from a concrete number or decimal string.**
 
-`bits` and `digits` (`p = ceil(d * log2(10))`) are mutually exclusive, defaulting to `bits: 256`. Passing a decimal `Str` such as `bf("0.1", digits: 50)` parses directly to `p` bits without `f64` truncation. For symbolic expressions (`pi`, `sqrt(2)`), use `eval_bf`.
+`bits` and `digits` (`p = ceil(d * log2(10))`) are mutually exclusive, defaulting to `bits: 256`. Passing a decimal `Str` such as `BigFloat("0.1", digits: 50)` parses directly to `p` bits without `f64` truncation, and serves as the lossless `FullForm` representation for `BigFloat` values. For symbolic expressions (`Pi`, `Sqrt(2)`), use `EvaluateBigFloat`.
 
 **Examples:**
 
 ```cardinal
-let x = bf("0.1", digits: 30)
-[x, prec_bits(x)]
+let x = BigFloat("0.1", digits: 30)
+[x, PrecisionBits(x)]
 // => [0.1, 100]
 ```
 
-*See also:* `eval_bf`, `eval_f64`, `prec_bits`, `real_digits`
+*See also:* `EvaluateBigFloat`, `EvaluateFloat64`, `PrecisionBits`, `RealDigits`, `FullForm`
 
-### `eval_bf`
+### `EvaluateBigFloat`
 
 ```text
-eval_bf(expr)
-eval_bf(expr, bits)
-eval_bf(expr, bits: 256)
-eval_bf(expr, digits: d)
+EvaluateBigFloat(expr)
+EvaluateBigFloat(expr, bits)
+EvaluateBigFloat(expr, bits: 256)
+EvaluateBigFloat(expr, digits: d)
 ```
 
-**Evaluates symbolic constants (`pi`) and exact subtrees in `BigFloat` arithmetic.**
+**Evaluates symbolic constants (`Pi`) and exact subtrees in `BigFloat` arithmetic.**
 
 Walks `expr` (including lists and tensors) at `p + 32` internal guard bits before rounding the final result to `p` bits (`bits: 256` default, or `digits: d`), while respecting Model A `min(p0, p)` on already-inexact float leaves.
 
 **Examples:**
 
 ```cardinal
-eval_bf(sqrt(2) + sin(pi / 4), digits: 25)
+EvaluateBigFloat(Sqrt(2) + Sin(Pi / 4), digits: 25)
 // => 2.121320343559642573202533
 ```
 
-*See also:* `bf`, `eval_f64`, `prec_bits`, `chop`, `real_digits`
+*See also:* `BigFloat`, `EvaluateFloat64`, `PrecisionBits`, `Chop`, `RealDigits`
 
-### `prec_bits`
+### `PrecisionBits`
 
 ```text
-prec_bits(x)
+PrecisionBits(x)
 ```
 
 **Returns the mantissa bit precision of a floating-point value (`53` for `Float`, `p` for `BigFloat(p)`).**
@@ -421,451 +440,451 @@ Raises `TypeError` on exact numbers or non-float values.
 **Examples:**
 
 ```cardinal
-[prec_bits(1.0), prec_bits(bf(1, bits: 128)), prec_bits(1.0 + bf(1, bits: 200))]
+[PrecisionBits(1.0), PrecisionBits(BigFloat(1, bits: 128)), PrecisionBits(1.0 + BigFloat(1, bits: 200))]
 // => [53, 128, 53]
 ```
 
-*See also:* `bf`, `eval_bf`, `is_float`
+*See also:* `BigFloat`, `EvaluateBigFloat`, `IsFloat`
 
-### `real_digits`
+### `RealDigits`
 
 ```text
-real_digits(x)
-real_digits(x, len, base: 10, at: exp - 1)
+RealDigits(x)
+RealDigits(x, length, base: 10, at: exp - 1)
 ```
 
-**Extracts base-`base` digits of `|x|` into `[digits_list, exp]` where `digits_list` is always a flat integer list.**
+**Extracts base-`base` digits of `|x|` into `[digitsList, exp]` where `digitsList` is always a flat integer list.**
 
-Represents `|x| ~ sum(d_i * base^(exp - i))`. Omitting `at:` starts at the leading nonzero digit (`exp - 1`); passing `at: -1` starts immediately after the radix point (`base^-1`), preserving leading fractional zeros. Non-terminating `Rational`s require an explicit `len` (never returning nested repeating cycles). On `Float` / `BigFloat(p)`, rounds `|x|` once to its `D = floor(p * log_b(2))` significant base-`b` digits and raises `DomainError` if `len` asks for places beyond available precision.
+Represents `|x| ~ sum(d_i * base^(exp - i))`. Omitting `at:` starts at the leading nonzero digit (`exp - 1`); passing `at: -1` starts immediately after the radix point (`base^-1`), preserving leading fractional zeros. Non-terminating `Rational`s require an explicit `length` (never returning nested repeating cycles). On `Float` / `BigFloat(p)`, rounds `|x|` once to its `D = floor(p * log_b(2))` significant base-`b` digits and raises `DomainError` if `length` asks for places beyond available precision.
 
 **Examples:**
 
 ```cardinal
-real_digits(12345)
+RealDigits(12345)
 // => [[1, 2, 3, 4, 5], 5]
 
-real_digits(3 / 1000, 5, at: -1)
+RealDigits(3 / 1000, 5, at: -1)
 // => [[0, 0, 3, 0, 0], 0]
 
-eval_bf(pi, digits: 20) | real_digits(_, 10, at: -1) | first
+EvaluateBigFloat(Pi, digits: 20) | RealDigits(_, 10, at: -1) | First
 // => [1, 4, 1, 5, 9, 2, 6, 5, 3, 5]
 ```
 
-*See also:* `from_digits`, `eval_bf`, `mod`, `to_str`, `join`
+*See also:* `FromDigits`, `EvaluateBigFloat`, `Mod`, `ToString`, `Join`
 
-### `from_digits`
+### `FromDigits`
 
 ```text
-from_digits(digits, base: 10)
-from_digits([digits, exp], base: 10)
+FromDigits(digits, base: 10)
+FromDigits([digits, exp], base: 10)
 ```
 
 **Reconstructs an exact `Int`, `BigInt`, or `Rational` from a flat digit list or `[digits, exp]` pair.**
 
-`from_digits([d_1, ..., d_k], base: b)` computes the exact integer `sum(d_i * b^(k - i))`; `from_digits([digits, exp], base: b)` scales by `b^(exp - k)` to produce an exact integer or reduced `Rational`. Digits outside `0..base-1` raise `DomainError`.
+`FromDigits([d_1, ..., d_k], base: b)` computes the exact integer `sum(d_i * b^(k - i))`; `FromDigits([digits, exp], base: b)` scales by `b^(exp - k)` to produce an exact integer or reduced `Rational`. Digits outside `0..base-1` raise `DomainError`.
 
 **Examples:**
 
 ```cardinal
-[from_digits([2, 0, 2, 6]), from_digits([[1, 2, 5], 1]), from_digits([1, 1, 1, 1], base: 2)]
+[FromDigits([2, 0, 2, 6]), FromDigits([[1, 2, 5], 1]), FromDigits([1, 1, 1, 1], base: 2)]
 // => [2026, 5/4, 15]
 ```
 
-*See also:* `real_digits`, `join`
+*See also:* `RealDigits`, `Join`
 
 ---
 
 ## 3. Elementary, Rounding & Modular Math
 
-Symbolic-lifting elementary functions (`sin`..`atanh`, `exp`, `ln`, `sqrt`, `cbrt`, `agm`), integer rounding, and `mod` / `rem`.
+Symbolic-lifting elementary functions (`Sin`..`ArcTanh`, `Exp`, `Ln`, `Sqrt`, `CubeRoot`, `Agm`), integer rounding, and `Mod` / `Remainder`.
 
-### `sin`
+### `Sin`
 
 ```text
-sin(x)
+Sin(x)
 ```
 
 **Sine function (radians).**
 
-Folds `sin(0) -> 0`, evaluates concretely on `Float` (`f64`) and `BigFloat(p)` at precision `p`, and stays exact (`sin(1)`, `sin(pi/7)`) on non-zero exact/symbolic inputs until `eval_f64` or `eval_bf`.
+Folds `Sin(0) -> 0`, evaluates concretely on `Float` (`f64`) and `BigFloat(p)` at precision `p`, and stays exact (`Sin(1)`, `Sin(Pi/7)`) on non-zero exact/symbolic inputs until `EvaluateFloat64` or `EvaluateBigFloat`.
 
 **Examples:**
 
 ```cardinal
 sym x
-[sin(0), sin(x), eval_bf(sin(pi / 6), digits: 20)]
-// => [0, sin(x), 0.5]
+[Sin(0), Sin(x), EvaluateBigFloat(Sin(Pi / 6), digits: 20)]
+// => [0, Sin(x), 0.5]
 ```
 
-*See also:* `cos`, `tan`, `asin`, `sinh`, `pi`
+*See also:* `Cos`, `Tan`, `ArcSin`, `Sinh`, `Pi`
 
-### `cos`
+### `Cos`
 
 ```text
-cos(x)
+Cos(x)
 ```
 
 **Cosine function (radians).**
 
-Folds `cos(0) -> 1`, evaluates concretely on `Float` and `BigFloat(p)`, and lifts exact/symbolic inputs into `cos(x)`.
+Folds `Cos(0) -> 1`, evaluates concretely on `Float` and `BigFloat(p)`, and lifts exact/symbolic inputs into `Cos(x)`.
 
 **Examples:**
 
 ```cardinal
-[cos(0), eval_bf(cos(pi / 3), digits: 20)]
+[Cos(0), EvaluateBigFloat(Cos(Pi / 3), digits: 20)]
 // => [1, 0.5]
 ```
 
-*See also:* `sin`, `tan`, `acos`, `cosh`
+*See also:* `Sin`, `Tan`, `ArcCos`, `Cosh`
 
-### `exp`
+### `Exp`
 
 ```text
-exp(x)
+Exp(x)
 ```
 
-**Natural exponential `e^x` (Euler's constant `e` is `exp(1)`).**
+**Natural exponential `e^x` (Euler's constant `e` is `Exp(1)`).**
 
-Folds `exp(0) -> 1`, recognized as `Positive` for real `x`, evaluates on `Float` / `BigFloat`, and keeps `exp(1)` exact Tier 3 symbolic until numeric evaluation.
+Folds `Exp(0) -> 1`, recognized as `Positive` for real `x`, evaluates on `Float` / `BigFloat`, and keeps `Exp(1)` exact Tier 3 symbolic until numeric evaluation.
 
 **Examples:**
 
 ```cardinal
-[exp(0), is_positive(exp(1)), eval_bf(exp(1), digits: 20)]
+[Exp(0), IsPositive(Exp(1)), EvaluateBigFloat(Exp(1), digits: 20)]
 // => [1, true, 2.7182818284590452353]
 ```
 
-*See also:* `ln`, `Pow`, `pi`
+*See also:* `Ln`, `Power`, `Pi`
 
-### `ln`
+### `Ln`
 
 ```text
-ln(x)
+Ln(x)
 ```
 
 **Natural logarithm `ln(x)`.**
 
-Folds `ln(1) -> 0`, raises `DomainError` on `0` or negative floats (`x <= 0`), evaluates on positive `Float` / `BigFloat`, and lifts positive exact/symbolic inputs.
+Folds `Ln(1) -> 0`, raises `DomainError` on `0` or negative floats (`x <= 0`), evaluates on positive `Float` / `BigFloat`, and lifts positive exact/symbolic inputs.
 
 **Examples:**
 
 ```cardinal
-[ln(1), eval_bf(ln(exp(3)), digits: 20)]
+[Ln(1), EvaluateBigFloat(Ln(Exp(3)), digits: 20)]
 // => [0, 3.0]
 ```
 
-*See also:* `exp`, `logspace`
+*See also:* `Exp`, `LogSpace`
 
-### `abs`
+### `Abs`
 
 ```text
-abs(x)
+Abs(x)
 ```
 
 **Absolute value `|x|`.**
 
-Evaluates concretely across all numeric tiers (`Int`, `BigInt`, `Rational`, `Float`, `BigFloat`), folds `abs(p) -> p` when `p` is known `Positive`, and lifts general symbolic expressions to `abs(x)`.
+Evaluates concretely across all numeric tiers (`Int`, `BigInt`, `Rational`, `Float`, `BigFloat`), folds `Abs(p) -> p` when `p` is known `Positive`, and lifts general symbolic expressions to `Abs(x)`.
 
 **Examples:**
 
 ```cardinal
 sym x, p: Positive
-[abs(-7/3), abs(p), abs(x)]
-// => [7/3, p, abs(x)]
+[Abs(-7/3), Abs(p), Abs(x)]
+// => [7/3, p, Abs(x)]
 ```
 
-*See also:* `is_positive`, `chop`
+*See also:* `IsPositive`, `Chop`
 
-### `sqrt`
+### `Sqrt`
 
 ```text
-sqrt(x)
+Sqrt(x)
 ```
 
 **Principal square root (`x^(1/2)`).**
 
-Lowers to canonical `Pow(x, 1/2)`: simplifies exact rational/integer perfect squares (`sqrt(9/16) -> 3/4`, also as `(9/16)^(1/2)`), evaluates positive floats, raises `DomainError` on negative concrete floats, and matches in patterns (`sqrt(u) => ...`).
+Lowers to canonical `Power(x, Rational(1, 2))`: simplifies exact rational/integer perfect squares (`Sqrt(9/16) -> 3/4`), evaluates positive floats, raises `DomainError` on negative concrete floats, and matches in patterns (`Sqrt(u) => ...`).
 
 **Examples:**
 
 ```cardinal
-[sqrt(9/16), sqrt(2)^2, eval_bf(sqrt(2), digits: 20)]
+[Sqrt(9/16), Sqrt(2)^2, EvaluateBigFloat(Sqrt(2), digits: 20)]
 // => [3/4, 2, 1.4142135623730950488]
 ```
 
-*See also:* `cbrt`, `Pow`
+*See also:* `CubeRoot`, `Power`
 
-### `tan`
+### `Tan`
 
 ```text
-tan(x)
+Tan(x)
 ```
 
 **Tangent function (radians).**
 
-Folds `tan(0) -> 0`, evaluates concretely on `Float` and `BigFloat(p)`, and lifts exact/symbolic inputs into `tan(x)`.
+Folds `Tan(0) -> 0`, evaluates concretely on `Float` and `BigFloat(p)`, and lifts exact/symbolic inputs into `Tan(x)`.
 
 **Examples:**
 
 ```cardinal
-[tan(0), eval_bf(tan(pi / 4), digits: 20)]
+[Tan(0), EvaluateBigFloat(Tan(Pi / 4), digits: 20)]
 // => [0, 1.0]
 ```
 
-*See also:* `sin`, `cos`, `atan`, `tanh`
+*See also:* `Sin`, `Cos`, `ArcTan`, `Tanh`
 
-### `asin`
+### `ArcSin`
 
 ```text
-asin(x)
+ArcSin(x)
 ```
 
-**Inverse sine (`arcsin(x)` in `[-pi/2, pi/2]`).**
+**Inverse sine (`arcsin(x)` in `[-Pi/2, Pi/2]`).**
 
-Folds `asin(0) -> 0`, evaluates on `Float` / `BigFloat` for `|x| <= 1` (raising `DomainError` when `|x| > 1`), and lifts exact/symbolic inputs.
+Folds `ArcSin(0) -> 0`, evaluates on `Float` / `BigFloat` for `|x| <= 1` (raising `DomainError` when `|x| > 1`), and lifts exact/symbolic inputs.
 
 **Examples:**
 
 ```cardinal
-[asin(0), eval_bf(6 * asin(1/2) / pi, digits: 20)]
+[ArcSin(0), EvaluateBigFloat(6 * ArcSin(1/2) / Pi, digits: 20)]
 // => [0, 1.0]
 ```
 
-*See also:* `sin`, `acos`, `atan`, `asinh`
+*See also:* `Sin`, `ArcCos`, `ArcTan`, `ArcSinh`
 
-### `acos`
+### `ArcCos`
 
 ```text
-acos(x)
+ArcCos(x)
 ```
 
-**Inverse cosine (`arccos(x)` in `[0, pi]`).**
+**Inverse cosine (`arccos(x)` in `[0, Pi]`).**
 
-Folds `acos(1) -> 0`, evaluates on `Float` / `BigFloat` for `|x| <= 1` (raising `DomainError` when `|x| > 1`), and lifts exact/symbolic inputs.
+Folds `ArcCos(1) -> 0`, evaluates on `Float` / `BigFloat` for `|x| <= 1` (raising `DomainError` when `|x| > 1`), and lifts exact/symbolic inputs.
 
 **Examples:**
 
 ```cardinal
-[acos(1), eval_bf(3 * acos(1/2) / pi, digits: 20)]
+[ArcCos(1), EvaluateBigFloat(3 * ArcCos(1/2) / Pi, digits: 20)]
 // => [0, 1.0]
 ```
 
-*See also:* `cos`, `asin`, `atan`, `acosh`
+*See also:* `Cos`, `ArcSin`, `ArcTan`, `ArcCosh`
 
-### `atan`
+### `ArcTan`
 
 ```text
-atan(x)
+ArcTan(x)
 ```
 
-**Inverse tangent (`arctan(x)` in `(-pi/2, pi/2)`).**
+**Inverse tangent (`arctan(x)` in `(-Pi/2, Pi/2)`).**
 
-Folds `atan(0) -> 0`, evaluates on `Float` / `BigFloat`, and lifts exact/symbolic inputs.
+Folds `ArcTan(0) -> 0`, evaluates on `Float` / `BigFloat`, and lifts exact/symbolic inputs.
 
 **Examples:**
 
 ```cardinal
-[atan(0), eval_bf(4 * atan(1) - pi, digits: 30) | chop]
+[ArcTan(0), EvaluateBigFloat(4 * ArcTan(1) - Pi, digits: 30) | Chop]
 // => [0, 0]
 ```
 
-*See also:* `tan`, `atan2`, `atanh`
+*See also:* `Tan`, `ArcTan2`, `ArcTanh`
 
-### `atan2`
+### `ArcTan2`
 
 ```text
-atan2(y, x)
+ArcTan2(y, x)
 ```
 
-**Two-argument quadrant-aware angle `atan2(y, x)` in `(-pi, pi]`.**
+**Two-argument quadrant-aware angle `arctan2(y, x)` in `(-Pi, Pi]`.**
 
-Folds `atan2(0, x) -> 0` when `x` is known `Positive`, raises `DomainError` at `(0, 0)`, evaluates on floats at `min(p_y, p_x)`, and lifts exact/symbolic arguments.
+Folds `ArcTan2(0, x) -> 0` when `x` is known `Positive`, raises `DomainError` at `(0, 0)`, evaluates on floats at `min(p_y, p_x)`, and lifts exact/symbolic arguments.
 
 **Examples:**
 
 ```cardinal
-[atan2(0, 5), eval_bf(4 * atan2(1, 1) / pi, digits: 20)]
+[ArcTan2(0, 5), EvaluateBigFloat(4 * ArcTan2(1, 1) / Pi, digits: 20)]
 // => [0, 1.0]
 ```
 
-*See also:* `atan`, `sin`, `cos`
+*See also:* `ArcTan`, `Sin`, `Cos`
 
-### `sinh`
+### `Sinh`
 
 ```text
-sinh(x)
+Sinh(x)
 ```
 
 **Hyperbolic sine `(e^x - e^-x) / 2`.**
 
-Folds `sinh(0) -> 0`, evaluates on `Float` / `BigFloat`, and lifts exact/symbolic inputs.
+Folds `Sinh(0) -> 0`, evaluates on `Float` / `BigFloat`, and lifts exact/symbolic inputs.
 
 **Examples:**
 
 ```cardinal
-[sinh(0), eval_bf(sinh(ln(2)), digits: 20)]
+[Sinh(0), EvaluateBigFloat(Sinh(Ln(2)), digits: 20)]
 // => [0, 0.75]
 ```
 
-*See also:* `cosh`, `tanh`, `asinh`, `exp`
+*See also:* `Cosh`, `Tanh`, `ArcSinh`, `Exp`
 
-### `cosh`
+### `Cosh`
 
 ```text
-cosh(x)
+Cosh(x)
 ```
 
 **Hyperbolic cosine `(e^x + e^-x) / 2`.**
 
-Folds `cosh(0) -> 1`, recognized as `Positive` for real `x`, evaluates on `Float` / `BigFloat`, and lifts exact/symbolic inputs.
+Folds `Cosh(0) -> 1`, recognized as `Positive` for real `x`, evaluates on `Float` / `BigFloat`, and lifts exact/symbolic inputs.
 
 **Examples:**
 
 ```cardinal
-[cosh(0), eval_bf(cosh(ln(2)), digits: 20)]
+[Cosh(0), EvaluateBigFloat(Cosh(Ln(2)), digits: 20)]
 // => [1, 1.25]
 ```
 
-*See also:* `sinh`, `tanh`, `acosh`, `exp`
+*See also:* `Sinh`, `Tanh`, `ArcCosh`, `Exp`
 
-### `tanh`
+### `Tanh`
 
 ```text
-tanh(x)
+Tanh(x)
 ```
 
-**Hyperbolic tangent `sinh(x) / cosh(x)`.**
+**Hyperbolic tangent `Sinh(x) / Cosh(x)`.**
 
-Folds `tanh(0) -> 0`, evaluates on `Float` / `BigFloat`, and lifts exact/symbolic inputs.
+Folds `Tanh(0) -> 0`, evaluates on `Float` / `BigFloat`, and lifts exact/symbolic inputs.
 
 **Examples:**
 
 ```cardinal
-[tanh(0), eval_bf(tanh(ln(2)), digits: 20)]
+[Tanh(0), EvaluateBigFloat(Tanh(Ln(2)), digits: 20)]
 // => [0, 0.6]
 ```
 
-*See also:* `sinh`, `cosh`, `atanh`
+*See also:* `Sinh`, `Cosh`, `ArcTanh`
 
-### `asinh`
+### `ArcSinh`
 
 ```text
-asinh(x)
+ArcSinh(x)
 ```
 
-**Inverse hyperbolic sine `ln(x + sqrt(x^2 + 1))`.**
+**Inverse hyperbolic sine `Ln(x + Sqrt(x^2 + 1))`.**
 
-Folds `asinh(0) -> 0`, defined on all real numbers, evaluates on `Float` / `BigFloat`, and lifts exact/symbolic inputs.
+Folds `ArcSinh(0) -> 0`, defined on all real numbers, evaluates on `Float` / `BigFloat`, and lifts exact/symbolic inputs.
 
 **Examples:**
 
 ```cardinal
-[asinh(0), eval_bf(sinh(asinh(3)), digits: 20)]
+[ArcSinh(0), EvaluateBigFloat(Sinh(ArcSinh(3)), digits: 20)]
 // => [0, 3.0]
 ```
 
-*See also:* `sinh`, `acosh`, `atanh`
+*See also:* `Sinh`, `ArcCosh`, `ArcTanh`
 
-### `acosh`
+### `ArcCosh`
 
 ```text
-acosh(x)
+ArcCosh(x)
 ```
 
-**Inverse hyperbolic cosine `ln(x + sqrt(x^2 - 1))` for `x >= 1`.**
+**Inverse hyperbolic cosine `Ln(x + Sqrt(x^2 - 1))` for `x >= 1`.**
 
-Folds `acosh(1) -> 0`, raises `DomainError` on concrete reals `< 1`, evaluates on `Float` / `BigFloat`, and lifts exact/symbolic inputs.
+Folds `ArcCosh(1) -> 0`, raises `DomainError` on concrete reals `< 1`, evaluates on `Float` / `BigFloat`, and lifts exact/symbolic inputs.
 
 **Examples:**
 
 ```cardinal
-[acosh(1), eval_bf(cosh(acosh(5)), digits: 20)]
+[ArcCosh(1), EvaluateBigFloat(Cosh(ArcCosh(5)), digits: 20)]
 // => [0, 5.0]
 ```
 
-*See also:* `cosh`, `asinh`, `atanh`
+*See also:* `Cosh`, `ArcSinh`, `ArcTanh`
 
-### `atanh`
+### `ArcTanh`
 
 ```text
-atanh(x)
+ArcTanh(x)
 ```
 
-**Inverse hyperbolic tangent `ln((1 + x) / (1 - x)) / 2` for `|x| < 1`.**
+**Inverse hyperbolic tangent `Ln((1 + x) / (1 - x)) / 2` for `|x| < 1`.**
 
-Folds `atanh(0) -> 0`, raises `DomainError` when `|x| >= 1`, evaluates on `Float` / `BigFloat`, and lifts exact/symbolic inputs.
+Folds `ArcTanh(0) -> 0`, raises `DomainError` when `|x| >= 1`, evaluates on `Float` / `BigFloat`, and lifts exact/symbolic inputs.
 
 **Examples:**
 
 ```cardinal
-[atanh(0), eval_bf(tanh(atanh(1/2)), digits: 20)]
+[ArcTanh(0), EvaluateBigFloat(Tanh(ArcTanh(1/2)), digits: 20)]
 // => [0, 0.5]
 ```
 
-*See also:* `tanh`, `asinh`, `acosh`
+*See also:* `Tanh`, `ArcSinh`, `ArcCosh`
 
-### `cbrt`
+### `CubeRoot`
 
 ```text
-cbrt(x)
+CubeRoot(x)
 ```
 
-**Real cube root (preserving negative real roots: `cbrt(-8) -> -2`).**
+**Real cube root (preserving negative real roots: `CubeRoot(-8) -> -2`).**
 
-Extracts exact cube roots of integers and rationals (`cbrt(-27/8) -> -3/2`), evaluates all real `Float` and `BigFloat` values, and lifts non-perfect-cube exact/symbolic inputs into `cbrt(x)`.
+Extracts exact cube roots of integers and rationals (`CubeRoot(-27/8) -> -3/2`), evaluates all real `Float` and `BigFloat` values, and lifts non-perfect-cube exact/symbolic inputs into `CubeRoot(x)`.
 
 **Examples:**
 
 ```cardinal
-[cbrt(-27/8), cbrt(5), eval_bf(cbrt(-8.0), digits: 20)]
-// => [-3/2, cbrt(5), -2.0]
+[CubeRoot(-27/8), CubeRoot(5), EvaluateBigFloat(CubeRoot(-8.0), digits: 20)]
+// => [-3/2, CubeRoot(5), -2.0]
 ```
 
-*See also:* `sqrt`, `Pow`
+*See also:* `Sqrt`, `Power`
 
-### `agm`
+### `Agm`
 
 ```text
-agm(x, y)
+Agm(x, y)
 ```
 
 **Arithmetic-geometric mean of `x` and `y`.**
 
-Folds `agm(x, x) -> x` and zero endpoints to `0`, evaluates quadratically fast on same-sign `Float` and `BigFloat` operands (raising `DomainError` on opposite signs), and lifts exact/symbolic inputs.
+Folds `Agm(x, x) -> x` and zero endpoints to `0`, evaluates quadratically fast on same-sign `Float` and `BigFloat` operands (raising `DomainError` on opposite signs), and lifts exact/symbolic inputs.
 
 **Examples:**
 
 ```cardinal
-[agm(3, 3), eval_bf(agm(1, sqrt(2)), digits: 20)]
+[Agm(3, 3), EvaluateBigFloat(Agm(1, Sqrt(2)), digits: 20)]
 // => [3, 1.1981402347355922074]
 ```
 
-*See also:* `sqrt`, `eval_bf`
+*See also:* `Sqrt`, `EvaluateBigFloat`
 
-### `floor`
+### `Floor`
 
 ```text
-floor(x)
+Floor(x)
 ```
 
 **Greatest exact integer `<= x`.**
 
-Evaluates any finite concrete number (`Int`, `BigInt`, `Rational`, `Float`, `BigFloat`) to an exact `Int` or `BigInt`, folds idempotently on `Integer`-domain symbols and rounding heads (`floor(ceil(x)) -> ceil(x)`), and lifts symbolically otherwise.
+Evaluates any finite concrete number (`Int`, `BigInt`, `Rational`, `Float`, `BigFloat`) to an exact `Int` or `BigInt`, folds idempotently on `Integer`-domain symbols and rounding heads (`Floor(Ceiling(x)) -> Ceiling(x)`), and lifts symbolically otherwise.
 
 **Examples:**
 
 ```cardinal
 sym k: Integer, x
-[floor(7/2), floor(-7/2), floor(k), floor(x)]
-// => [3, -4, k, floor(x)]
+[Floor(7/2), Floor(-7/2), Floor(k), Floor(x)]
+// => [3, -4, k, Floor(x)]
 ```
 
-*See also:* `ceil`, `trunc`, `round`, `mod`
+*See also:* `Ceiling`, `Truncate`, `Round`, `Mod`
 
-### `ceil`
+### `Ceiling`
 
 ```text
-ceil(x)
+Ceiling(x)
 ```
 
 **Least exact integer `>= x`.**
@@ -875,35 +894,35 @@ Evaluates any finite concrete number to an exact `Int` or `BigInt`, folds on kno
 **Examples:**
 
 ```cardinal
-[ceil(7/2), ceil(-7/2), ceil(4.0)]
+[Ceiling(7/2), Ceiling(-7/2), Ceiling(4.0)]
 // => [4, -3, 4]
 ```
 
-*See also:* `floor`, `trunc`, `round`
+*See also:* `Floor`, `Truncate`, `Round`
 
-### `trunc`
+### `Truncate`
 
 ```text
-trunc(x)
+Truncate(x)
 ```
 
 **Exact integer part of `x` rounded toward `0`.**
 
-Satisfies `x == trunc(x) + rem(x, 1)` for all finite real numbers. Returns an exact `Int` or `BigInt` on concrete numbers and lifts symbolically otherwise.
+Satisfies `x == Truncate(x) + Remainder(x, 1)` for all finite real numbers. Returns an exact `Int` or `BigInt` on concrete numbers and lifts symbolically otherwise.
 
 **Examples:**
 
 ```cardinal
-[trunc(7/2), trunc(-7/2), trunc(-3.9)]
+[Truncate(7/2), Truncate(-7/2), Truncate(-3.9)]
 // => [3, -3, -3]
 ```
 
-*See also:* `floor`, `ceil`, `round`, `rem`
+*See also:* `Floor`, `Ceiling`, `Round`, `Remainder`
 
-### `round`
+### `Round`
 
 ```text
-round(x)
+Round(x)
 ```
 
 **Nearest exact integer to `x`, rounding half-way cases to even (`Nearest` / bankers' rounding).**
@@ -913,99 +932,99 @@ Evaluates any finite concrete number (`5/2 -> 2`, `7/2 -> 4`, `-5/2 -> -2`) to a
 **Examples:**
 
 ```cardinal
-[round(5/2), round(7/2), round(-5/2), round(2.6)]
+[Round(5/2), Round(7/2), Round(-5/2), Round(2.6)]
 // => [2, 4, -2, 3]
 ```
 
-*See also:* `floor`, `ceil`, `trunc`
+*See also:* `Floor`, `Ceiling`, `Truncate`
 
-### `mod`
+### `Mod`
 
 ```text
-mod(x, y)
+Mod(x, y)
 ```
 
-**Floored modulo `x - y * floor(x / y)` (takes the sign of divisor `y`).**
+**Floored modulo `x - y * Floor(x / y)` (takes the sign of divisor `y`).**
 
-`mod(x, 1)` extracts the `[0, 1)` fractional part. Exact inputs stay exact (`Int`/`BigInt`/`Rational`); float inputs compute exact dyadic remainders rounded to `min(p_x, p_y)`. Raises `DivisionByZero` when `y == 0` or `0.0`.
+`Mod(x, 1)` extracts the `[0, 1)` fractional part. Exact inputs stay exact (`Int`/`BigInt`/`Rational`); float inputs compute exact dyadic remainders rounded to `min(p_x, p_y)`. Raises `DivisionByZero` when `y == 0` or `0.0`.
 
 **Examples:**
 
 ```cardinal
-[mod(-7, 3), mod(7, -3), mod(17/5, 1), mod(-17/5, 1)]
+[Mod(-7, 3), Mod(7, -3), Mod(17/5, 1), Mod(-17/5, 1)]
 // => [2, -2, 2/5, 3/5]
 ```
 
-*See also:* `rem`, `floor`, `real_digits`
+*See also:* `Remainder`, `Floor`, `RealDigits`
 
-### `rem`
+### `Remainder`
 
 ```text
-rem(x, y)
+Remainder(x, y)
 ```
 
-**Truncated remainder `x - y * trunc(x / y)` (takes the sign of dividend `x`).**
+**Truncated remainder `x - y * Truncate(x / y)` (takes the sign of dividend `x`).**
 
-Satisfies `x == y * trunc(x / y) + rem(x, y)`. Preserves exactness on exact inputs and `min(p_x, p_y)` on floats; raises `DivisionByZero` when `y == 0` or `0.0`.
+Satisfies `x == y * Truncate(x / y) + Remainder(x, y)`. Preserves exactness on exact inputs and `min(p_x, p_y)` on floats; raises `DivisionByZero` when `y == 0` or `0.0`.
 
 **Examples:**
 
 ```cardinal
-[rem(-7, 3), rem(7, -3), rem(-17/5, 1)]
+[Remainder(-7, 3), Remainder(7, -3), Remainder(-17/5, 1)]
 // => [-1, 1, -2/5]
 ```
 
-*See also:* `mod`, `trunc`
+*See also:* `Mod`, `Truncate`
 
 ---
 
-## 4. Unified Sequences (`List` & `Str`) & Text
+## 4. Unified Sequences (`List` & `Str`), Text & Forms
 
-1-based indexing and zero-copy operations shared identically across `List` and `Str`, plus strict same-head `join` and UTF-8 bridges.
+1-based indexing and zero-copy operations across `List` and `Str`, same-head `Join`, UTF-8 bridges, and `InputForm` / `FullForm`.
 
-### `len`
+### `Length`
 
 ```text
-len(seq)
+Length(seq)
 ```
 
 **Returns the top-level element count of a `List` or Unicode scalar (`char`) count of a `Str` in `O(1)`.**
 
-On matrices/tensors of shape `[m, n, ...]`, returns the leading axis length `m` (use `shape(M)` for full dimensions). On `Str`, counts Unicode code points (`len("π") == 1`), not raw UTF-8 bytes (`bytes("π")` has length `2`).
+On matrices/tensors of shape `[m, n, ...]`, returns the leading axis length `m` (use `Shape(M)` for full dimensions). On `Str`, counts Unicode code points (`Length("π") == 1`), not raw UTF-8 bytes (`Bytes("π")` has length `2`).
 
 **Examples:**
 
 ```cardinal
-[len([10, 20, 30]), len("α + β"), len(zeros([3, 5]))]
+[Length([10, 20, 30]), Length("α + β"), Length(Zeros([3, 5]))]
 // => [3, 5, 3]
 ```
 
-*See also:* `shape`, `bytes`, `chars`, `end`
+*See also:* `Shape`, `Bytes`, `Characters`, `end`
 
-### `chunk`
+### `Chunk`
 
 ```text
-chunk(seq, size)
-chunk(seq, size, step: s)
+Chunk(seq, size)
+Chunk(seq, size, step: s)
 ```
 
 **Partitions or windows a `List` or `Str` into zero-copy chunks of length `size`.**
 
-Without `step:`, partitions `seq` into contiguous chunks of `size` (including a shorter trailing remainder chunk if `len % size != 0`, or packing uniform 1D slices as a zero-copy 2D `StridedBuf`). With `step: s`, emits full sliding windows of length `size` advancing by `s`.
+Without `step:`, partitions `seq` into contiguous chunks of `size` (including a shorter trailing remainder chunk if `Length(seq) % size != 0`, or packing uniform 1D slices as a zero-copy 2D `StridedBuf`). With `step: s`, emits full sliding windows of length `size` advancing by `s`.
 
 **Examples:**
 
 ```cardinal
-[chunk(1..5, 2), chunk("0891129268", 5), chunk("abcd", 2, step: 1)]
+[Chunk(1..5, 2), Chunk("0891129268", 5), Chunk("abcd", 2, step: 1)]
 // => [[[1, 2], [3, 4], [5]], ["08911", "29268"], ["ab", "bc", "cd"]]
 ```
 
-*See also:* `reshape`, `split`, `take`
+*See also:* `Reshape`, `Split`, `Take`
 
-### `first`
+### `First`
 
 ```text
-first(seq)
+First(seq)
 ```
 
 **Returns the first element of a `List` or first character (length-1 `Str`) of a `Str` (`seq[1]`).**
@@ -1015,16 +1034,16 @@ Raises `OneBasedIndexOutOfBounds` on an empty `List` (`[]`) or empty `Str` (`""`
 **Examples:**
 
 ```cardinal
-[first([10, 20, 30]), first("πr^2")]
+[First([10, 20, 30]), First("πr^2")]
 // => [10, "π"]
 ```
 
-*See also:* `last`, `rest`, `take`, `..`
+*See also:* `Last`, `Rest`, `Take`, `..`
 
-### `last`
+### `Last`
 
 ```text
-last(seq)
+Last(seq)
 ```
 
 **Returns the last element of a `List` or last character (length-1 `Str`) of a `Str` (`seq[end]`).**
@@ -1034,16 +1053,16 @@ Raises `OneBasedIndexOutOfBounds` on `[]` or `""`.
 **Examples:**
 
 ```cardinal
-[last([10, 20, 30]), last("cardinal")]
+[Last([10, 20, 30]), Last("cardinal")]
 // => [30, "l"]
 ```
 
-*See also:* `first`, `rest`, `end`
+*See also:* `First`, `Rest`, `end`
 
-### `rest`
+### `Rest`
 
 ```text
-rest(seq)
+Rest(seq)
 ```
 
 **Returns `seq[2..end]` as an `O(1)` zero-copy view on a non-empty `List` or `Str`.**
@@ -1053,54 +1072,54 @@ Returns `[]` / `""` on length-1 inputs, and raises `OneBasedIndexOutOfBounds` on
 **Examples:**
 
 ```cardinal
-[rest([10, 20, 30]), rest("abc"), rest("a")]
+[Rest([10, 20, 30]), Rest("abc"), Rest("a")]
 // => [[20, 30], "bc", ""]
 ```
 
-*See also:* `first`, `drop`, `take`
+*See also:* `First`, `Drop`, `Take`
 
-### `take`
+### `Take`
 
 ```text
-take(seq, n)
+Take(seq, n)
 ```
 
 **Takes the first `n` (`n >= 0`) or last `|n|` (`n < 0`) elements/characters of a `List` or `Str` as a zero-copy view.**
 
-Satisfies `join(take(s, k), drop(s, k)) == s` for `0 <= k <= len(s)`. Raises `OneBasedIndexOutOfBounds` if `|n| > len(seq)`.
+Satisfies `Join(Take(s, k), Drop(s, k)) == s` for `0 <= k <= Length(s)`. Raises `OneBasedIndexOutOfBounds` if `|n| > Length(seq)`.
 
 **Examples:**
 
 ```cardinal
-[take([1, 2, 3, 4], 2), take("abcdef", -3)]
+[Take([1, 2, 3, 4], 2), Take("abcdef", -3)]
 // => [[1, 2], "def"]
 ```
 
-*See also:* `drop`, `first`, `last`, `..`
+*See also:* `Drop`, `First`, `Last`, `..`
 
-### `drop`
+### `Drop`
 
 ```text
-drop(seq, n)
+Drop(seq, n)
 ```
 
 **Drops the first `n` (`n >= 0`) or last `|n|` (`n < 0`) elements/characters of a `List` or `Str` as a zero-copy view.**
 
-`drop(digits, -10)` cleanly strips trailing guard digits without copying. Raises `OneBasedIndexOutOfBounds` if `|n| > len(seq)`.
+`Drop(digits, -10)` cleanly strips trailing guard digits without copying. Raises `OneBasedIndexOutOfBounds` if `|n| > Length(seq)`.
 
 **Examples:**
 
 ```cardinal
-[drop([1, 2, 3, 4], 2), drop("0891199", -2)]
+[Drop([1, 2, 3, 4], 2), Drop("0891199", -2)]
 // => [[3, 4], "08911"]
 ```
 
-*See also:* `take`, `rest`, `..`
+*See also:* `Take`, `Rest`, `..`
 
-### `reverse`
+### `Reverse`
 
 ```text
-reverse(seq)
+Reverse(seq)
 ```
 
 **Reverses top-level elements/rows of a `List` or Unicode scalar values of a `Str`.**
@@ -1110,165 +1129,166 @@ On packed 2D/N-D tensors, reverses axis 1 in `O(1)` via a negative-stride view.
 **Examples:**
 
 ```cardinal
-[reverse([1, 2, 3]), reverse("αβγ")]
+[Reverse([1, 2, 3]), Reverse("αβγ")]
 // => [[3, 2, 1], "γβα"]
 ```
 
-*See also:* `transpose`, `range`
+*See also:* `Transpose`, `Range`
 
-### `join`
+### `Join`
 
 ```text
-join(items_list, sep: ...)
-join(x1, x2, ..., sep: ...)
+Join(itemsList, separator: ...)
+Join(x1, x2, ..., separator: ...)
 ```
 
 **Concatenates `Str`s, `List`s, or positional `Expr`s sharing the exact same head (with zero automatic coercion).**
 
-Unary `join(xs, sep: ...)` joins the elements of `xs`; variadic `join(a, b, ...)` joins two or more arguments directly. Every item (and optional `sep:`) must have the same head/type (`Str -> Str`, `List -> List`, `Expr(h) -> Expr(h)`). Passing numbers (`join([1, 2])`) or mixed heads raises `TypeError`—convert scalars explicitly with `map(_, to_str)` first. Joining an empty list requires `sep:` (e.g. `join([], sep: "")` or `join([], sep: [])`) to disambiguate the target monoid.
+Unary `Join(xs, separator: ...)` joins the elements of `xs`; variadic `Join(a, b, ...)` joins two or more arguments directly. Every item (and optional `separator:`) must have the same head/type (`Str -> Str`, `List -> List`, `Expr(h) -> Expr(h)`). Passing numbers (`Join([1, 2])`) or mixed heads raises `TypeError`—convert scalars explicitly with `Map(_, ToString)` first. Joining an empty list requires `separator:` (e.g. `Join([], separator: "")` or `Join([], separator: [])`) to disambiguate the target monoid.
 
 **Examples:**
 
 ```cardinal
-[0, 8, 9, 1] | map(_, to_str) | join
+[0, 8, 9, 1] | Map(_, ToString) | Join
 // => "0891"
 
-join(["a", "b", "c"], sep: ", ")
+Join(["a", "b", "c"], separator: ", ")
 // => "a, b, c"
 
 sym f, a, b, c
-[join([1, 2], [3, 4]), join(f(a, b), f(c))]
+[Join([1, 2], [3, 4]), Join(f(a, b), f(c))]
 // => [[1, 2, 3, 4], f(a, b, c)]
 ```
 
-*See also:* `split`, `to_str`, `chars`, `flatten`
+*See also:* `Split`, `ToString`, `Characters`, `Flatten`
 
-### `pad_left`
+### `PadLeft`
 
 ```text
-pad_left(str, width, pad: " ")
-pad_left(list, width, pad: elem)
+PadLeft(str, width, padding: " ")
+PadLeft(list, width, padding: elem)
 ```
 
-**Left-pads a `Str` or `List` to at least `width` elements/characters (returning `seq` unchanged if `len(seq) >= width`).**
+**Left-pads a `Str` or `List` to at least `width` elements/characters (returning `seq` unchanged if `Length(seq) >= width`).**
 
-On `Str`, `pad` defaults to `" "` and must be a single-character `Str`. On `List`, `pad` is required.
+On `Str`, `padding` defaults to `" "` and must be a single-character `Str`. On `List`, `padding` is required.
 
 **Examples:**
 
 ```cardinal
-[pad_left("891", 5, pad: "0"), pad_left([8, 9, 1], 5, pad: 0)]
+[PadLeft("891", 5, padding: "0"), PadLeft([8, 9, 1], 5, padding: 0)]
 // => ["00891", [0, 0, 8, 9, 1]]
 ```
 
-*See also:* `pad_right`, `to_str`, `join`
+*See also:* `PadRight`, `ToString`, `Join`
 
-### `pad_right`
+### `PadRight`
 
 ```text
-pad_right(str, width, pad: " ")
-pad_right(list, width, pad: elem)
+PadRight(str, width, padding: " ")
+PadRight(list, width, padding: elem)
 ```
 
 **Right-pads a `Str` or `List` to at least `width` elements/characters.**
 
-On `Str`, `pad` defaults to `" "` and must be a single-character `Str`. On `List`, `pad` is required.
+On `Str`, `padding` defaults to `" "` and must be a single-character `Str`. On `List`, `padding` is required.
 
 **Examples:**
 
 ```cardinal
-[pad_right("hi", 5, pad: "."), pad_right([1, 2], 4, pad: 0)]
+[PadRight("hi", 5, padding: "."), PadRight([1, 2], 4, padding: 0)]
 // => ["hi...", [1, 2, 0, 0]]
 ```
 
-*See also:* `pad_left`
+*See also:* `PadLeft`
 
-### `split`
+### `Split`
 
 ```text
-split(str)
-split(str, sep)
-split(list, delim)
+Split(str)
+Split(str, separator)
+Split(str, separator: sep)
+Split(list, delimiter)
 ```
 
 **Splits a `Str` or `List` into a `List` of zero-copy slices.**
 
-On `Str`, `split(s)` splits on Unicode whitespace runs (dropping leading/trailing whitespace), while `split(s, sep)` splits on non-empty substring `sep` (inverse of `join(_, sep: sep)`). On `List`, `split(xs, delim)` splits at top-level elements logically equal (`==`) to `delim`.
+On `Str`, `Split(s)` splits on Unicode whitespace runs (dropping leading/trailing whitespace), while `Split(s, sep)` splits on non-empty substring `sep` (inverse of `Join(_, separator: sep)`). On `List`, `Split(xs, delim)` splits at top-level elements logically equal (`==`) to `delim`.
 
 **Examples:**
 
 ```cardinal
-[split("  a  b\tc "), split("x,y,,z", ",")]
+[Split("  a  b\tc "), Split("x,y,,z", ",")]
 // => [["a", "b", "c"], ["x", "y", "", "z"]]
 
-split([1, 0, 2, 3, 0, 4], 0)
+Split([1, 0, 2, 3, 0, 4], 0)
 // => [[1], [2, 3], [4]]
 ```
 
-*See also:* `join`, `chars`, `trim`, `chunk`
+*See also:* `Join`, `Characters`, `Trim`, `Chunk`
 
-### `to_str`
+### `ToString`
 
 ```text
-to_str(x)
+ToString(x)
 ```
 
-**Formats any value into its canonical `Str` representation (acting as the identity on `Str`).**
+**Formats any value into a human-readable `Str` (acting as the identity on `Str`, and `InputForm` on other values).**
 
-`to_str("abc")` returns `"abc"` without adding extra quotes, so `to_str` is idempotent (`to_str(to_str(x)) == to_str(x)`).
+`ToString("abc")` returns `"abc"` without adding extra quotes, so `ToString` is idempotent (`ToString(ToString(x)) == ToString(x)`). Use `InputForm(x)` when you want strings quoted as valid Cardinal literals.
 
 **Examples:**
 
 ```cardinal
 sym x
-[to_str(42), to_str(3/4), to_str(x + 1), to_str("hi")]
-// => ["42", "3/4", "1 + x", "hi"]
+[ToString(42), ToString(3/4), ToString(x - 1), ToString("hi")]
+// => ["42", "3/4", "-1 + x", "hi"]
 ```
 
-*See also:* `join`, `chars`, `is_str`
+*See also:* `InputForm`, `FullForm`, `Join`, `Characters`, `IsString`
 
-### `chars`
+### `Characters`
 
 ```text
-chars(str)
+Characters(str)
 ```
 
 **Splits a `Str` into a `List` of length-1 Unicode scalar `Str`s.**
 
-Satisfies `chars(s) | join(_, sep: "") == s` for every string `s`.
+Satisfies `Characters(s) | Join(_, separator: "") == s` for every string `s`.
 
 **Examples:**
 
 ```cardinal
-chars("αβγ")
+Characters("αβγ")
 // => ["α", "β", "γ"]
 ```
 
-*See also:* `join`, `bytes`, `len`
+*See also:* `Join`, `Bytes`, `Length`
 
-### `bytes`
+### `Bytes`
 
 ```text
-bytes(str)
+Bytes(str)
 ```
 
 **Returns the UTF-8 byte sequence (`0..=255`) of `str` as a packed `DenseInt` list.**
 
-Inverse of `from_bytes`.
+Inverse of `FromBytes`.
 
 **Examples:**
 
 ```cardinal
-[bytes("AZ"), bytes("π")]
+[Bytes("AZ"), Bytes("π")]
 // => [[65, 90], [207, 128]]
 ```
 
-*See also:* `from_bytes`, `chars`, `len`
+*See also:* `FromBytes`, `Characters`, `Length`
 
-### `from_bytes`
+### `FromBytes`
 
 ```text
-from_bytes(byte_list)
+FromBytes(byteList)
 ```
 
 **Constructs a validated UTF-8 `Str` from a 1D integer list of bytes (`0..=255`).**
@@ -1278,16 +1298,16 @@ Raises `DomainError` if any element is outside `0..=255` or if the byte sequence
 **Examples:**
 
 ```cardinal
-from_bytes([207, 128, 32, 61, 32, 51])
+FromBytes([207, 128, 32, 61, 32, 51])
 // => "π = 3"
 ```
 
-*See also:* `bytes`, `chars`
+*See also:* `Bytes`, `Characters`
 
-### `trim`
+### `Trim`
 
 ```text
-trim(str)
+Trim(str)
 ```
 
 **Removes leading and trailing Unicode whitespace as a zero-copy `Str` slice.**
@@ -1297,45 +1317,85 @@ Shares the parent string's backing `Arc<str>` buffer.
 **Examples:**
 
 ```cardinal
-trim("  \t hello cardinal \n ")
+Trim("  \t hello cardinal \n ")
 // => "hello cardinal"
 ```
 
-*See also:* `split`, `pad_left`, `pad_right`
+*See also:* `Split`, `PadLeft`, `PadRight`
+
+### `InputForm`
+
+```text
+InputForm(x)
+```
+
+**Formats `x` as a `Str` containing readable, valid Cardinal surface syntax.**
+
+Renders infix operators (`+`, `-`, `*`, `/`, `^`, `..`, `[...]`), quotes and escapes strings (`InputForm("hi") == "\"hi\""`), prints built-in callables by name (`Sin`), and formats declarative `=>` rules cleanly.
+
+**Examples:**
+
+```cardinal
+sym x, y
+[InputForm(x - 2*y / x^2), InputForm("hi")]
+// => ["x - 2*y/x^2", "\"hi\""]
+```
+
+*See also:* `FullForm`, `ToString`
+
+### `FullForm`
+
+```text
+FullForm(x)
+```
+
+**Formats `x` as a `Str` showing its zero-sugar canonical `Head(arg1, ...)` M-expression structure.**
+
+Every symbolic node, list (`List(...)`), exact fraction (`Rational(p, q)`), and arbitrary-precision float (`BigFloat("...", bits: p)`) is rendered explicitly without infix sugar—both revealing the exact canonical DAG seen by pattern matching and round-tripping as valid Cardinal input.
+
+**Examples:**
+
+```cardinal
+sym x
+[FullForm(1/3 - 2x^2), FullForm([1, 2])]
+// => ["Add(Rational(1, 3), Multiply(-2, Power(x, 2)))", "List(1, 2)"]
+```
+
+*See also:* `InputForm`, `ToString`, `Head`, `Arguments`
 
 ---
 
 ## 5. Vectors, Matrices & Tensors
 
-Eager numeric and symbolic array/matrix builders (`range`, `tabulate`, `eye`, `sym_mat`) and zero-copy strided restructuring.
+Eager numeric and symbolic array/matrix builders (`Range`, `Tabulate`, `IdentityMatrix`, `SymbolMatrix`) and zero-copy strided restructuring.
 
-### `range`
+### `Range`
 
 ```text
-range(start, stop)
-range(start, stop, step: 1)
+Range(start, stop)
+Range(start, stop, step: 1)
 ```
 
-**Generates an eager 1-based inclusive sequence from `start` through `stop` by `step`.**
+**Generates an eager 1-based inclusive sequence from `start` through `stop` by `step` (or lifts symbolically).**
 
-Supports `Int`, `BigInt`, `Rational`, `Float`, and `BigFloat` bounds/steps (producing unboxed `DenseInt` / `DenseFloat` when applicable). Inside `seq[...]`, a direct `range(a, b, step: k)` lowers to a strided slice without materializing an index vector. With inexact operands, `stop` is included (as exactly `stop`) when it is reached up to rounding error. Raises `DomainError` when `step == 0`.
+Supports `Int`, `BigInt`, `Rational`, `Float`, `BigFloat`, and symbolic bounds/steps (producing unboxed `DenseInt` / `DenseFloat` when concrete). Inside `seq[...]`, a direct `Range(a, b, step: k)` lowers to a strided slice without materializing an index vector. With inexact operands, `stop` is included (as exactly `stop`) when reached up to rounding error. Raises `DomainError` when `step == 0`.
 
 **Examples:**
 
 ```cardinal
-range(0.0, 0.3, step: 0.1)
+Range(0.0, 0.3, step: 0.1)
 // => [0.0, 0.1, 0.2, 0.3]
 
-[range(1, 10, step: 3), range(5, 1, step: -2), range(0, 1, step: 1/4)]
+[Range(1, 10, step: 3), Range(5, 1, step: -2), Range(0, 1, step: 1/4)]
 // => [[1, 4, 7, 10], [5, 3, 1], [0, 1/4, 1/2, 3/4, 1]]
 ```
 
-*See also:* `..`, `linspace`, `logspace`, `tabulate`
+*See also:* `..`, `LinearSpace`, `LogSpace`, `Tabulate`
 
-### `linspace`
+### `LinearSpace`
 
 ```text
-linspace(start, stop, n)
+LinearSpace(start, stop, n)
 ```
 
 **Generates `n` evenly spaced points from `start` to `stop` inclusive.**
@@ -1345,36 +1405,36 @@ Produces exact `Rational`/symbolic grids when `start` and `stop` are exact/symbo
 **Examples:**
 
 ```cardinal
-[linspace(0, 1, 5), linspace(0.0, 1.0, 3)]
+[LinearSpace(0, 1, 5), LinearSpace(0.0, 1.0, 3)]
 // => [[0, 1/4, 1/2, 3/4, 1], [0.0, 0.5, 1.0]]
 ```
 
-*See also:* `logspace`, `range`, `tabulate`
+*See also:* `LogSpace`, `Range`, `Tabulate`
 
-### `logspace`
+### `LogSpace`
 
 ```text
-logspace(a, b, n)
+LogSpace(a, b, n)
 ```
 
-**Generates `n` logarithmically spaced points `[10^x_1, ..., 10^x_n]` for `x` in `linspace(a, b, n)`.**
+**Generates `n` logarithmically spaced points `[10^x_1, ..., 10^x_n]` for `x` in `LinearSpace(a, b, n)`.**
 
-Stays exact (`1`, `10`, `1/10`) when `linspace(a, b, n)` produces exact integer exponents.
+Stays exact (`1`, `10`, `1/10`) when `LinearSpace(a, b, n)` produces exact integer exponents.
 
 **Examples:**
 
 ```cardinal
-logspace(-1, 2, 4)
+LogSpace(-1, 2, 4)
 // => [1/10, 1, 10, 100]
 ```
 
-*See also:* `linspace`, `Pow`
+*See also:* `LinearSpace`, `Power`
 
-### `tabulate`
+### `Tabulate`
 
 ```text
-tabulate(n, i => expr)
-tabulate([d1, d2, ...], (i1, i2, ...) => expr)
+Tabulate(n, i => expr)
+Tabulate([d1, d2, ...], (i1, i2, ...) => expr)
 ```
 
 **Eagerly builds a 1D `List` or packed N-D tensor by invoking a callable at 1-based coordinates.**
@@ -1384,20 +1444,20 @@ Pre-allocates a flat buffer in a single pass, optimistically packing unboxed `i6
 **Examples:**
 
 ```cardinal
-tabulate(4, i => i^2)
+Tabulate(4, i => i^2)
 // => [1, 4, 9, 16]
 
-tabulate([2, 3], (i, j) => 1 / (i + j - 1))
+Tabulate([2, 3], (i, j) => 1 / (i + j - 1))
 // => [[1, 1/2, 1/3], [1/2, 1/3, 1/4]]
 ```
 
-*See also:* `fill`, `zeros`, `ones`, `eye`, `outer`
+*See also:* `Fill`, `Zeros`, `Ones`, `IdentityMatrix`, `Outer`
 
-### `fill`
+### `Fill`
 
 ```text
-fill(n, val)
-fill([d1, d2, ...], val)
+Fill(n, val)
+Fill([d1, d2, ...], val)
 ```
 
 **Creates a 1D `List` or packed N-D tensor filled with `val`.**
@@ -1407,17 +1467,17 @@ Automatically selects `DenseInt`/`TensorInt`, `DenseFloat`/`TensorFloat`, or `Ge
 **Examples:**
 
 ```cardinal
-[fill(3, "x"), fill([2, 2], 7)]
+[Fill(3, "x"), Fill([2, 2], 7)]
 // => [["x", "x", "x"], [[7, 7], [7, 7]]]
 ```
 
-*See also:* `zeros`, `ones`, `tabulate`
+*See also:* `Zeros`, `Ones`, `Tabulate`
 
-### `zeros`
+### `Zeros`
 
 ```text
-zeros(n)
-zeros([d1, d2, ...])
+Zeros(n)
+Zeros([d1, d2, ...])
 ```
 
 **Creates a 1D vector or packed N-D tensor of exact `0` (`Int(0)`).**
@@ -1427,17 +1487,17 @@ Uses exact `0` (so `0 * x -> 0`), backed by unboxed `DenseInt` / `TensorInt`.
 **Examples:**
 
 ```cardinal
-zeros([2, 3])
+Zeros([2, 3])
 // => [[0, 0, 0], [0, 0, 0]]
 ```
 
-*See also:* `ones`, `eye`, `fill`
+*See also:* `Ones`, `IdentityMatrix`, `Fill`
 
-### `ones`
+### `Ones`
 
 ```text
-ones(n)
-ones([d1, d2, ...])
+Ones(n)
+Ones([d1, d2, ...])
 ```
 
 **Creates a 1D vector or packed N-D tensor of exact `1` (`Int(1)`).**
@@ -1447,16 +1507,16 @@ Backed by unboxed `DenseInt` / `TensorInt`.
 **Examples:**
 
 ```cardinal
-ones([2, 2])
+Ones([2, 2])
 // => [[1, 1], [1, 1]]
 ```
 
-*See also:* `zeros`, `eye`, `fill`
+*See also:* `Zeros`, `IdentityMatrix`, `Fill`
 
-### `eye`
+### `IdentityMatrix`
 
 ```text
-eye(n)
+IdentityMatrix(n)
 ```
 
 **Constructs the `n x n` exact identity matrix (`1` on diagonal, `0` off-diagonal).**
@@ -1466,38 +1526,38 @@ Backed by `TensorInt`.
 **Examples:**
 
 ```cardinal
-eye(3)
+IdentityMatrix(3)
 // => [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
 ```
 
-*See also:* `diag`, `zeros`, `ones`
+*See also:* `Diagonal`, `Zeros`, `Ones`
 
-### `diag`
+### `Diagonal`
 
 ```text
-diag(vec_or_mat)
-diag(vec_or_mat, k: 0)
+Diagonal(vecOrMat)
+Diagonal(vecOrMat, offset: 0)
 ```
 
-**Constructs a diagonal matrix from a 1D vector, or extracts the `k`-th diagonal of a 2D matrix.**
+**Constructs a diagonal matrix from a 1D vector, or extracts the `offset`-th diagonal of a 2D matrix.**
 
-`k > 0` selects super-diagonals; `k < 0` selects sub-diagonals. When building a matrix from an inexact `Float` vector, off-diagonal entries remain exact `Int(0)` (using `TensorGeneric` so `0` vs `0.0` is strictly preserved).
+`offset > 0` selects super-diagonals; `offset < 0` selects sub-diagonals. When building a matrix from an inexact `Float` vector, off-diagonal entries remain exact `Int(0)` (using `TensorGeneric` so `0` vs `0.0` is strictly preserved).
 
 **Examples:**
 
 ```cardinal
-let m = diag([10, 20], k: 1)
-[m, diag(m, k: 1)]
+let m = Diagonal([10, 20], offset: 1)
+[m, Diagonal(m, offset: 1)]
 // => [[[0, 10, 0], [0, 0, 20], [0, 0, 0]], [10, 20]]
 ```
 
-*See also:* `eye`, `transpose`
+*See also:* `IdentityMatrix`, `Transpose`
 
-### `sym_vec`
+### `SymbolVector`
 
 ```text
-sym_vec(prefix, n)
-sym_vec(prefix, n, domain: Complex)
+SymbolVector(prefix, n)
+SymbolVector(prefix, n, domain: Complex)
 ```
 
 **Allocates a 1-based vector `[prefix_1, ..., prefix_n]` of fresh symbolic atoms.**
@@ -1507,139 +1567,139 @@ sym_vec(prefix, n, domain: Complex)
 **Examples:**
 
 ```cardinal
-sym_vec("q", 3, domain: "Real")
+SymbolVector("q", 3, domain: "Real")
 // => [q_1, q_2, q_3]
 ```
 
-*See also:* `sym_mat`, `sym`, `tabulate`
+*See also:* `SymbolMatrix`, `sym`, `Tabulate`
 
-### `sym_mat`
+### `SymbolMatrix`
 
 ```text
-sym_mat(prefix, [m, n])
-sym_mat(prefix, [m, n], domain: Complex)
+SymbolMatrix(prefix, [m, n])
+SymbolMatrix(prefix, [m, n], domain: Complex)
 ```
 
-**Allocates an `m x n` packed `TensorGeneric` matrix of fresh symbolic atoms `prefix_{i,j}`.**
+**Allocates an `m x n` packed `TensorGeneric` matrix of fresh symbolic atoms `prefix_i_j`.**
 
-Supports `O(1)` strided `transpose` and submatrix slicing.
+Generates valid, parseable Cardinal identifiers (`a_1_1`..`a_m_n`) and supports `O(1)` strided `Transpose` and submatrix slicing.
 
 **Examples:**
 
 ```cardinal
-sym_mat("a", [2, 2])
-// => [[a_{1,1}, a_{1,2}], [a_{2,1}, a_{2,2}]]
+SymbolMatrix("a", [2, 2])
+// => [[a_1_1, a_1_2], [a_2_1, a_2_2]]
 ```
 
-*See also:* `sym_vec`, `sym`, `transpose`
+*See also:* `SymbolVector`, `sym`, `Transpose`
 
-### `shape`
+### `Shape`
 
 ```text
-shape(list_or_tensor)
+Shape(listOrTensor)
 ```
 
 **Returns the rectangular dimension list `[d1, d2, ...]` of a `List` or packed `Tensor`.**
 
-For ragged nested lists where row shapes differ, returns the outer length `[len(xs)]`.
+For ragged nested lists where row shapes differ, returns the outer length `[Length(xs)]`.
 
 **Examples:**
 
 ```cardinal
-[shape(1..5), shape(zeros([2, 3, 4])), shape([[1, 2], [3]])]
+[Shape(1..5), Shape(Zeros([2, 3, 4])), Shape([[1, 2], [3]])]
 // => [[5], [2, 3, 4], [2]]
 ```
 
-*See also:* `len`, `reshape`, `transpose`
+*See also:* `Length`, `Reshape`, `Transpose`
 
-### `flatten`
+### `Flatten`
 
 ```text
-flatten(list)
-flatten(list, depth: d)
+Flatten(list)
+Flatten(list, depth: d)
 ```
 
 **Flattens nested `List`s/tensors completely (`depth` omitted) or up to `d` nesting levels.**
 
-Never flattens `Str` characters (`Str` is atomic with respect to nested list flattening; use `chars(s)` to split strings). Preserves unboxed `DenseInt` / `DenseFloat` when homogeneous.
+Never flattens `Str` characters (`Str` is atomic with respect to nested list flattening; use `Characters(s)` to split strings). Preserves unboxed `DenseInt` / `DenseFloat` when homogeneous.
 
 **Examples:**
 
 ```cardinal
 let t = [[[1, 2], [3, 4]], [[5, 6], [7, 8]]]
-[flatten(t, depth: 1), flatten(t)]
+[Flatten(t, depth: 1), Flatten(t)]
 // => [[[1, 2], [3, 4], [5, 6], [7, 8]], [1, 2, 3, 4, 5, 6, 7, 8]]
 ```
 
-*See also:* `flatten_head`, `reshape`, `join`
+*See also:* `FlattenHead`, `Reshape`, `Join`
 
-### `reshape`
+### `Reshape`
 
 ```text
-reshape(list_or_tensor, new_shape)
+Reshape(listOrTensor, newShape)
 ```
 
-**Reshapes a `List` or `Tensor` into `new_shape` (in `O(1)` zero-copy when already contiguous).**
+**Reshapes a `List` or `Tensor` into `newShape` (in `O(1)` zero-copy when already contiguous).**
 
-Total element count `product(new_shape)` must equal the input element count (`DomainError` otherwise).
+Total element count `product(newShape)` must equal the input element count (`DomainError` otherwise).
 
 **Examples:**
 
 ```cardinal
-reshape(1..6, [2, 3])
+Reshape(1..6, [2, 3])
 // => [[1, 2, 3], [4, 5, 6]]
 ```
 
-*See also:* `shape`, `flatten`, `transpose`, `chunk`
+*See also:* `Shape`, `Flatten`, `Transpose`, `Chunk`
 
-### `transpose`
+### `Transpose`
 
 ```text
-transpose(mat_or_tensor)
+Transpose(matOrTensor)
 ```
 
 **Reverses all axes of a rank `>= 2` matrix or tensor in `O(1)` by permuting strides without copying data.**
 
-For custom axis permutations on rank `>= 3` tensors, use `permute_axes`.
+For custom axis permutations on rank `>= 3` tensors, use `PermuteAxes`.
 
 **Examples:**
 
 ```cardinal
-reshape(1..6, [2, 3]) | transpose
+Reshape(1..6, [2, 3]) | Transpose
 // => [[1, 4], [2, 5], [3, 6]]
 ```
 
-*See also:* `permute_axes`, `reshape`, `shape`
+*See also:* `PermuteAxes`, `Reshape`, `Shape`
 
-### `permute_axes`
+### `PermuteAxes`
 
 ```text
-permute_axes(tensor, axes_1based)
+PermuteAxes(tensor, axes1Based)
 ```
 
 **Permutes the axes of a packed N-D tensor in `O(1)` according to a 1-based permutation vector.**
 
-`axes_1based` must be a valid permutation of `1..=rank`.
+`axes1Based` must be a valid permutation of `1..=rank`.
 
 **Examples:**
 
 ```cardinal
-zeros([2, 3, 4]) | permute_axes(_, [3, 1, 2]) | shape
+Zeros([2, 3, 4]) | PermuteAxes(_, [3, 1, 2]) | Shape
 // => [4, 2, 3]
 ```
 
-*See also:* `transpose`, `shape`
+*See also:* `Transpose`, `Shape`
 
 ---
 
 ## 6. Higher-Order & Iterative Combinators
 
-Functional sequence/tensor transforms (`map`, `filter`, `fold`, `scan`, `zip*`, `outer`), fixed-count/conditional `nest*`, and DAG `collect`.
+Functional sequence/tensor transforms (`Map`, `Filter`, `Fold`, `Scan`, `Zip*`, `Outer`), fixed-count/conditional `Nest*`, and DAG `Collect`.
 
-### `zip`
+### `Zip`
 
 ```text
-zip(seq1, seq2, ...)
+Zip(seq1, seq2, ...)
 ```
 
 **Zips one or more `List` and/or `Str` sequences up to the shortest length.**
@@ -1649,16 +1709,16 @@ Automatically packs uniform numeric tuples into a 2D `TensorInt` / `TensorFloat`
 **Examples:**
 
 ```cardinal
-[zip([1, 2, 3], [10, 20]), zip("ab", [1, 2])]
+[Zip([1, 2, 3], [10, 20]), Zip("ab", [1, 2])]
 // => [[[1, 10], [2, 20]], [["a", 1], ["b", 2]]]
 ```
 
-*See also:* `zip_with`, `transpose`
+*See also:* `ZipWith`, `Transpose`
 
-### `zip_with`
+### `ZipWith`
 
 ```text
-zip_with(seq_a, seq_b, (a, b) => expr)
+ZipWith(seqA, seqB, (a, b) => expr)
 ```
 
 **Combines two `List` or `Str` sequences elementwise up to the shorter length in a single pass.**
@@ -1668,16 +1728,16 @@ Avoids allocating intermediate `[a, b]` tuple lists.
 **Examples:**
 
 ```cardinal
-zip_with([1, 2, 3], [10, 20, 30], Add)
+ZipWith([1, 2, 3], [10, 20, 30], Add)
 // => [11, 22, 33]
 ```
 
-*See also:* `zip`, `outer`, `map`
+*See also:* `Zip`, `Outer`, `Map`
 
-### `outer`
+### `Outer`
 
 ```text
-outer(list_a, list_b, (a, b) => expr)
+Outer(listA, listB, (a, b) => expr)
 ```
 
 **Generalized outer product producing an `m x n` matrix `[f(a_i, b_j)]`.**
@@ -1687,35 +1747,35 @@ Automatically packs homogeneous numeric/symbolic outputs into `TensorInt`, `Tens
 **Examples:**
 
 ```cardinal
-outer([1, 2], [10, 20, 30], Mul)
+Outer([1, 2], [10, 20, 30], Multiply)
 // => [[10, 20, 30], [20, 40, 60]]
 ```
 
-*See also:* `tabulate`, `zip_with`
+*See also:* `Tabulate`, `ZipWith`
 
-### `map`
+### `Map`
 
 ```text
-map(seq, f)
+Map(seq, f)
 ```
 
 **Maps unary callable `f` across top-level elements/rows of a `List` or characters of a `Str`, returning a `List`.**
 
-Always returns a `List` (auto-packing unboxed scalars or rectangular rows). To map over leaf scalars of an N-D matrix/tensor while preserving shape, use `map_elements`.
+Always returns a `List` (auto-packing unboxed scalars or rectangular rows). To map over leaf scalars of an N-D matrix/tensor while preserving shape, use `MapElements`.
 
 **Examples:**
 
 ```cardinal
-[map(1..4, x => x^2), map("abc", c => join(c, "!"))]
+[Map(1..4, x => x^2), Map("abc", c => Join(c, "!"))]
 // => [[1, 4, 9, 16], ["a!", "b!", "c!"]]
 ```
 
-*See also:* `map_elements`, `filter`, `fold`, `join`
+*See also:* `MapElements`, `Filter`, `Fold`, `Join`
 
-### `map_elements`
+### `MapElements`
 
 ```text
-map_elements(list_or_tensor, f)
+MapElements(listOrTensor, f)
 ```
 
 **Maps `f` across all leaf scalar elements of a nested `List` or N-D `Tensor`, preserving container shape.**
@@ -1725,16 +1785,16 @@ Executes flat contiguous buffer loops on packed tensors.
 **Examples:**
 
 ```cardinal
-eye(2) | map_elements(_, x => x + 10)
+IdentityMatrix(2) | MapElements(_, x => x + 10)
 // => [[11, 10], [10, 11]]
 ```
 
-*See also:* `map`, `tabulate`
+*See also:* `Map`, `Tabulate`
 
-### `filter`
+### `Filter`
 
 ```text
-filter(seq, pred)
+Filter(seq, pred)
 ```
 
 **Keeps elements of a `List` (`-> List`) or characters of a `Str` (`-> Str`) where `pred(item)` returns `true`.**
@@ -1744,35 +1804,35 @@ filter(seq, pred)
 **Examples:**
 
 ```cardinal
-[filter(1..6, x => mod(x, 2) == 0), filter("a-b-c", c => c != "-")]
+[Filter(1..6, x => Mod(x, 2) == 0), Filter("a-b-c", c => c != "-")]
 // => [[2, 4, 6], "abc"]
 ```
 
-*See also:* `map`, `fold`
+*See also:* `Map`, `Fold`
 
-### `fold`
+### `Fold`
 
 ```text
-fold(seq, init, (acc, item) => next_acc)
+Fold(seq, init, (acc, item) => nextAcc)
 ```
 
 **Left-folds a binary callable across a `List` or `Str` starting from `init`.**
 
-`fold(1..100, 0, Add)` sums `1..100` eagerly without deep recursion.
+`Fold(1..100, 0, Add)` sums `1..100` eagerly without deep recursion.
 
 **Examples:**
 
 ```cardinal
-[fold(1..5, 0, Add), fold("abc", ">", (a, c) => join(a, c))]
+[Fold(1..5, 0, Add), Fold("abc", ">", (a, c) => Join(a, c))]
 // => [15, ">abc"]
 ```
 
-*See also:* `scan`, `nest`, `map`
+*See also:* `Scan`, `Nest`, `Map`
 
-### `scan`
+### `Scan`
 
 ```text
-scan(seq, init, (state, item) => next_state)
+Scan(seq, init, (state, item) => nextState)
 ```
 
 **Prefix scan over a `List` or `Str`, returning `[acc_1, acc_2, ..., acc_n]`.**
@@ -1782,35 +1842,35 @@ Returns `[]` when `seq` is empty.
 **Examples:**
 
 ```cardinal
-scan(1..5, 0, Add)
+Scan(1..5, 0, Add)
 // => [1, 3, 6, 10, 15]
 ```
 
-*See also:* `fold`, `nest_list`
+*See also:* `Fold`, `NestList`
 
-### `nest`
+### `Nest`
 
 ```text
-nest(f, x, n)
+Nest(f, x, n)
 ```
 
 **Applies unary callable `f` `n` times starting from `x` (`f(f(...f(x)...))`).**
 
-`nest(f, x, 0)` returns `x`.
+`Nest(f, x, 0)` returns `x`.
 
 **Examples:**
 
 ```cardinal
-nest(x => 2x + 1, 1, 4)
+Nest(x => 2x + 1, 1, 4)
 // => 31
 ```
 
-*See also:* `nest_list`, `nest_while`, `fold`
+*See also:* `NestList`, `NestWhile`, `Fold`
 
-### `nest_list`
+### `NestList`
 
 ```text
-nest_list(f, x, n)
+NestList(f, x, n)
 ```
 
 **Returns the trajectory `[x, f(x), f(f(x)), ..., f^n(x)]` of length `n + 1`.**
@@ -1820,38 +1880,38 @@ Pre-allocates `n + 1` elements.
 **Examples:**
 
 ```cardinal
-nest_list(x => 2x, 1, 4)
+NestList(x => 2x, 1, 4)
 // => [1, 2, 4, 8, 16]
 ```
 
-*See also:* `nest`, `nest_while`, `scan`
+*See also:* `Nest`, `NestWhile`, `Scan`
 
-### `nest_while`
+### `NestWhile`
 
 ```text
-nest_while(f, x, cond)
-nest_while(f, x, cond, max_steps: 1000)
+NestWhile(f, x, cond)
+NestWhile(f, x, cond, maxSteps: 1000)
 ```
 
-**Repeatedly updates `x = f(x)` while `cond(x)` evaluates to `true`, bounded by `max_steps`.**
+**Repeatedly updates `x = f(x)` while `cond(x)` evaluates to `true`, bounded by `maxSteps`.**
 
-Raises `StepLimitExceeded` if `cond(x)` is still `true` after `max_steps` iterations (preventing runaway infinite loops).
+Raises `StepLimitExceeded` if `cond(x)` is still `true` after `maxSteps` iterations (preventing runaway infinite loops).
 
 **Examples:**
 
 ```cardinal
-let s = bf(2, digits: 30)
-let r = nest_while(x => (x + s / x) / 2, bf(1, digits: 30), x => abs(x^2 - s) > bf("1e-25", digits: 30))
-chop(r^2 - 2, tol: bf("1e-24", digits: 30))
+let s = BigFloat(2, digits: 30)
+let r = NestWhile(x => (x + s / x) / 2, BigFloat(1, digits: 30), x => Abs(x^2 - s) > BigFloat("1e-25", digits: 30))
+Chop(r^2 - 2, tolerance: BigFloat("1e-24", digits: 30))
 // => 0
 ```
 
-*See also:* `nest`, `nest_list`
+*See also:* `Nest`, `NestList`
 
-### `collect`
+### `Collect`
 
 ```text
-collect(expr_or_list, rule_or_ruleset)
+Collect(exprOrList, ruleOrRuleset)
 ```
 
 **Extracts all transformed matches of `rule` across an expression/list DAG in postorder.**
@@ -1862,80 +1922,17 @@ Memoizes visited `ExprId`s so shared subgraphs are traversed once without expone
 
 ```cardinal
 sym x, y
-collect(sin(x)^2 + sin(2y), sin(u) => u)
+Collect(Sin(x)^2 + Sin(2y), Sin(u) => u)
 // => [x, 2*y]
 ```
 
-*See also:* `symbols`, `rewrite`
+*See also:* `Symbols`, `Rewrite`
 
 ---
 
 ## 7. AST Inspection, Pattern Guards & Rewriting
 
-Expression heads/arguments, structural `part` / `set_part`, symbolic relations (`Eq`..`Ge`), hoisted `where` predicates, `subst`, and bounded `rewrite*`.
-
-### `Index`
-
-```text
-Index(target, idx1, ...)
-```
-
-**Canonical expression head representing symbolic indexing and slicing (`target[idx1, ...]`).**
-
-Evaluates concretely when `target` (`List` or `Str`) and all indices/slice bounds are concrete; lifts to `Index(...)` when symbolic, enabling pattern matching on subscripted expressions (`a[i] => ...`).
-
-**Examples:**
-
-```cardinal
-sym v, i
-let e = v[i + 1]
-[e.head, e.args]
-// => ["Index", [v, 1 + i]]
-```
-
-*See also:* `part`, `set_part`, `end`, `..`
-
-### `List`
-
-```text
-List(x1, x2, ...)
-```
-
-**Canonical head of all 1D lists, rulesets, and N-D packed tensors (`[x1, x2, ...]`).**
-
-`head([1, 2, 3])` resolves to `"List"`, and `with_head(f(a, b), "List")` converts an expression's arguments into `[a, b]`.
-
-**Examples:**
-
-```cardinal
-sym f, a, b
-with_head(f(a, b), "List")
-// => [a, b]
-```
-
-*See also:* `head`, `with_head`, `is_list`
-
-### `Range`
-
-```text
-Range(start, stop)
-Range(start, stop, step)
-```
-
-**Canonical symbolic head representing lifted `start..stop` ranges and symbolic slice bounds.**
-
-Evaluates eagerly to a `List` when bounds are concrete numbers; remains symbolic (`0..pi`, `1..n`) when any bound is symbolic.
-
-**Examples:**
-
-```cardinal
-sym n
-let r = 1..n
-subst(r, ^n => 4)
-// => [1, 2, 3, 4]
-```
-
-*See also:* `..`, `range`, `Index`
+Expression heads/arguments, structural `Part` / `SetPart`, symbolic relations (`Equal`..`GreaterEqual`), hoisted `where` predicates, `Substitute`, and bounded `Rewrite*`.
 
 ### `Add`
 
@@ -1956,62 +1953,63 @@ Add(3x, 1, -x, 4)
 // => 5 + 2*x
 
 sym x
-with_head([1, x, x^2], Add)
+WithHead([1, x, x^2], Add)
 // => 1 + x + x^2
 ```
 
-*See also:* `Sub`, `Mul`, `chop`
+*See also:* `Subtract`, `Multiply`, `Chop`, `FullForm`
 
-### `Sub`
+### `Subtract`
 
 ```text
-Sub(a, b)
+Subtract(a, b)
+Subtract(x)
 a - b
 ```
 
-**Binary subtraction callable (`a - b`, lowered canonically to `Add(a, Mul(-1, b))`).**
+**Subtraction / unary negation callable (`a - b`, lowered canonically to `Add(a, Multiply(-1, b))`).**
 
-Handy with `_` partial application in pipelines (`xs | map(_, Sub(_, 1))`). Exact cancellation (`x - x`) simplifies to exact `0`.
+Handy with `_` partial application in pipelines (`xs | Map(_, Subtract(_, 1))`). Exact cancellation (`x - x`) simplifies to exact `0`.
 
 **Examples:**
 
 ```cardinal
 sym x
-[Sub(10, 3), Sub(x + 2, x)]
+[Subtract(10, 3), Subtract(x + 2, x)]
 // => [7, 2]
 ```
 
-*See also:* `Add`, `Neg`
+*See also:* `Add`, `Negate`
 
-### `Mul`
+### `Multiply`
 
 ```text
-Mul(x1, x2, ...)
+Multiply(x1, x2, ...)
 a * b
 ```
 
 **Associative/commutative canonical product head (`*`).**
 
-Flattens nested products, folds numeric factors, annihilates immediately on exact `0` (`0 * x -> 0`) while preserving symbolic structure on inexact `0.0` (`0.0 * x -> 0.0*x`), drops exact `1`, and merges equal-base exponents (`x * x^2 -> x^3`). `Mul()` is `1`.
+Flattens nested products, folds numeric factors, annihilates immediately on exact `0` (`0 * x -> 0`) while preserving symbolic structure on inexact `0.0` (`0.0 * x -> 0.0*x`), drops exact `1`, and merges equal-base exponents (`x * x^2 -> x^3`). `Multiply()` is `1`.
 
 **Examples:**
 
 ```cardinal
 sym x
-[0 * x, 0.0 * x, Mul(2, x, x^2)]
+[0 * x, 0.0 * x, Multiply(2, x, x^2)]
 // => [0, 0.0*x, 2*x^3]
 ```
 
-*See also:* `Div`, `Pow`, `Add`, `chop`
+*See also:* `Divide`, `Power`, `Add`, `Chop`
 
-### `Div`
+### `Divide`
 
 ```text
-Div(a, b)
+Divide(a, b)
 a / b
 ```
 
-**Exact/numeric division (`a / b`), producing reduced `Rational`s on integers and `Mul(a, b^-1)` symbolically.**
+**Exact/numeric division (`a / b`), producing reduced `Rational`s on integers and `Multiply(a, Power(b, -1))` symbolically.**
 
 Exact integer division constructs reduced `Rational`s (`6 / 8 -> 3/4`, `6 / 3 -> 2`). Dividing by exact `0` or inexact `0.0` raises `DivisionByZero`.
 
@@ -2019,16 +2017,16 @@ Exact integer division constructs reduced `Rational`s (`6 / 8 -> 3/4`, `6 / 3 ->
 
 ```cardinal
 sym x
-[6 / 8, Div(x^3, x)]
+[6 / 8, Divide(x^3, x)]
 // => [3/4, x^2]
 ```
 
-*See also:* `Mul`, `Pow`, `mod`, `rem`
+*See also:* `Rational`, `Multiply`, `Power`, `Mod`, `Remainder`
 
-### `Pow`
+### `Power`
 
 ```text
-Pow(base, exp)
+Power(base, exp)
 base ^ exp
 ```
 
@@ -2044,156 +2042,156 @@ sym x, p: Positive
 // => [x^6, (x^2)^(1/2), p]
 ```
 
-*See also:* `^`, `sqrt`, `cbrt`, `exp`
+*See also:* `^`, `Sqrt`, `CubeRoot`, `Exp`
 
-### `Neg`
+### `Negate`
 
 ```text
-Neg(x)
+Negate(x)
 -x
 ```
 
-**Unary negation callable (`-x`, lowered canonically to `Mul(-1, x)`).**
+**Unary negation callable (`-x`, lowered canonically to `Multiply(-1, x)`).**
 
 Negates concrete numbers across all numeric tiers (keeping `-0.0` canonicalized to `0.0`) and multiplies symbolic expressions by `-1`.
 
 **Examples:**
 
 ```cardinal
-[1, -2, 3] | map(_, Neg)
+[1, -2, 3] | Map(_, Negate)
 // => [-1, 2, -3]
 ```
 
-*See also:* `Sub`, `Mul`
+*See also:* `Subtract`, `Multiply`
 
-### `Eq`
+### `Equal`
 
 ```text
-Eq(lhs, rhs)
+Equal(lhs, rhs)
 ```
 
 **Symbolic equality relation constructor.**
 
-Folds to concrete `Bool` when both arguments are concrete numbers (by mathematical value, so `Eq(0, 0.0) -> true` whereas concrete `0 == 0.0` is `false`) or identical canonical values, and compares lists element by element; otherwise interns a canonically ordered `Eq(a, b)` node for `piecewise` or equation solving.
+Folds to concrete `Bool` when both arguments are concrete numbers (by mathematical value, so `Equal(0, 0.0) -> true` whereas concrete `0 == 0.0` is `false`) or identical canonical values, and compares lists element by element; otherwise interns a canonically ordered `Equal(a, b)` node for `Piecewise` or equation solving.
 
 **Examples:**
 
 ```cardinal
 sym x
-[Eq(2, 4/2), Eq(x, x), Eq(x^2, 1)]
-// => [true, true, Eq(1, x^2)]
+[Equal(2, 4/2), Equal(x, x), Equal(x^2, 1)]
+// => [true, true, Equal(1, x^2)]
 ```
 
-*See also:* `Ne`, `Lt`, `Le`, `Gt`, `Ge`, `piecewise`
+*See also:* `Unequal`, `Less`, `LessEqual`, `Greater`, `GreaterEqual`, `Piecewise`
 
-### `Ne`
+### `Unequal`
 
 ```text
-Ne(lhs, rhs)
+Unequal(lhs, rhs)
 ```
 
 **Symbolic inequality (`!=`) relation constructor.**
 
-Folds to `Bool` on concrete numbers, `Bool`s, `Str`s, or identical canonical expressions; otherwise constructs `Ne(a, b)`.
+Folds to `Bool` on concrete numbers, `Bool`s, `Str`s, or identical canonical expressions; otherwise constructs `Unequal(a, b)`.
 
 **Examples:**
 
 ```cardinal
 sym x
-[Ne(1, 2), Ne(x, x), Ne(x, 0)]
-// => [true, false, Ne(0, x)]
+[Unequal(1, 2), Unequal(x, x), Unequal(x, 0)]
+// => [true, false, Unequal(0, x)]
 ```
 
-*See also:* `Eq`, `piecewise`
+*See also:* `Equal`, `Piecewise`
 
-### `Lt`
+### `Less`
 
 ```text
-Lt(lhs, rhs)
+Less(lhs, rhs)
 ```
 
 **Symbolic strict less-than (`<`) relation constructor.**
 
-Evaluates to concrete `Bool` when both arguments are finite concrete numbers; otherwise constructs `Lt(lhs, rhs)` for `piecewise` guards and symbolic rewriting.
+Evaluates to concrete `Bool` when both arguments are finite concrete numbers; otherwise constructs `Less(lhs, rhs)` for `Piecewise` guards and symbolic rewriting.
 
 **Examples:**
 
 ```cardinal
 sym x
-[Lt(1/3, 0.5), Lt(x, 0)]
-// => [true, Lt(x, 0)]
+[Less(1/3, 0.5), Less(x, 0)]
+// => [true, Less(x, 0)]
 ```
 
-*See also:* `Le`, `Gt`, `Ge`, `Eq`, `piecewise`
+*See also:* `LessEqual`, `Greater`, `GreaterEqual`, `Equal`, `Piecewise`
 
-### `Le`
+### `LessEqual`
 
 ```text
-Le(lhs, rhs)
+LessEqual(lhs, rhs)
 ```
 
 **Symbolic less-than-or-equal (`<=`) relation constructor.**
 
-Evaluates to concrete `Bool` on concrete numbers; otherwise constructs `Le(lhs, rhs)`.
+Evaluates to concrete `Bool` on concrete numbers; otherwise constructs `LessEqual(lhs, rhs)`.
 
 **Examples:**
 
 ```cardinal
 sym x
-[Le(3, 3), Le(x, 1)]
-// => [true, Le(x, 1)]
+[LessEqual(3, 3), LessEqual(x, 1)]
+// => [true, LessEqual(x, 1)]
 ```
 
-*See also:* `Lt`, `Gt`, `Ge`, `piecewise`
+*See also:* `Less`, `Greater`, `GreaterEqual`, `Piecewise`
 
-### `Gt`
+### `Greater`
 
 ```text
-Gt(lhs, rhs)
+Greater(lhs, rhs)
 ```
 
 **Symbolic strict greater-than (`>`) relation constructor.**
 
-Evaluates to concrete `Bool` on concrete numbers; otherwise constructs `Gt(lhs, rhs)`.
+Evaluates to concrete `Bool` on concrete numbers; otherwise constructs `Greater(lhs, rhs)`.
 
 **Examples:**
 
 ```cardinal
 sym x
-[Gt(5, 2), Gt(x, 0)]
-// => [true, Gt(x, 0)]
+[Greater(5, 2), Greater(x, 0)]
+// => [true, Greater(x, 0)]
 ```
 
-*See also:* `Ge`, `Lt`, `Le`, `piecewise`
+*See also:* `GreaterEqual`, `Less`, `LessEqual`, `Piecewise`
 
-### `Ge`
+### `GreaterEqual`
 
 ```text
-Ge(lhs, rhs)
+GreaterEqual(lhs, rhs)
 ```
 
 **Symbolic greater-than-or-equal (`>=`) relation constructor.**
 
-Evaluates to concrete `Bool` on concrete numbers; otherwise constructs `Ge(lhs, rhs)`.
+Evaluates to concrete `Bool` on concrete numbers; otherwise constructs `GreaterEqual(lhs, rhs)`.
 
 **Examples:**
 
 ```cardinal
 sym x
-[Ge(2, 5), Ge(x, 0)]
-// => [false, Ge(x, 0)]
+[GreaterEqual(2, 5), GreaterEqual(x, 0)]
+// => [false, GreaterEqual(x, 0)]
 ```
 
-*See also:* `Gt`, `Lt`, `Le`, `piecewise`
+*See also:* `Greater`, `Less`, `LessEqual`, `Piecewise`
 
-### `head`
+### `Head`
 
 ```text
-head(expr_or_list)
+Head(exprOrList)
 expr.head
 ```
 
-**Returns the head of an `Expr` or `List` (as a `Builtin` when built-in, or head name `Str` for `List` and user heads).**
+**Returns the head of an `Expr` or `List` (as a `Builtin` when built-in, including `List` and `Index`, or head name `Str` for user heads).**
 
 Raises `TypeError` on atomic values (`Int`, `Float`, `Str`, `Sym`, `Bool`).
 
@@ -2201,17 +2199,17 @@ Raises `TypeError` on atomic values (`Int`, `Float`, `Str`, `Sym`, `Bool`).
 
 ```cardinal
 sym f, x
-[head(x + 1), head(sin(x)), head(f(x)), head([1, 2])]
-// => [<builtin:Add>, <builtin:sin>, "f", "List"]
+[Head(x + 1), Head(Sin(x)), Head(f(x)), Head([1, 2])]
+// => [Add, Sin, "f", List]
 ```
 
-*See also:* `args`, `kwargs`, `with_head`
+*See also:* `Arguments`, `KeywordArguments`, `WithHead`, `FullForm`
 
-### `args`
+### `Arguments`
 
 ```text
-args(expr_or_list)
-expr.args
+Arguments(exprOrList)
+expr.arguments
 ```
 
 **Returns the 1-based positional arguments `List` of an `Expr` (or `list` itself for a `List`).**
@@ -2222,20 +2220,20 @@ Raises `TypeError` on atomic values.
 
 ```cardinal
 sym x, y
-(2x + y).args
+(2x + y).arguments
 // => [2*x, y]
 ```
 
-*See also:* `head`, `kwargs`, `part`
+*See also:* `Head`, `KeywordArguments`, `Part`
 
-### `kwargs`
+### `KeywordArguments`
 
 ```text
-kwargs(expr_or_list)
-expr.kwargs
+KeywordArguments(exprOrList)
+expr.keywordArguments
 ```
 
-**Returns the canonically key-sorted `[[key_str, val], ...]` keyword-argument pairs of an `Expr`.**
+**Returns the canonically key-sorted `[[keyStr, val], ...]` keyword-argument pairs of an `Expr`.**
 
 Returns `[]` on `List`s or `Expr`s with no keyword arguments.
 
@@ -2243,80 +2241,80 @@ Returns `[]` on `List`s or `Expr`s with no keyword arguments.
 
 ```cardinal
 sym h, x
-[h(x, a: 1, b: 2) == h(x, b: 2, a: 1), h(x, a: 1, b: 2).kwargs]
+[h(x, a: 1, b: 2) == h(x, b: 2, a: 1), h(x, a: 1, b: 2).keywordArguments]
 // => [true, [["a", 1], ["b", 2]]]
 ```
 
-*See also:* `head`, `args`
+*See also:* `Head`, `Arguments`
 
-### `with_head`
+### `WithHead`
 
 ```text
-with_head(expr_or_list, new_head)
+WithHead(exprOrList, newHead)
 ```
 
-**Replaces the head of `expr_or_list` with `new_head` (`Builtin`, `Sym`, or `Str`) and re-canonicalizes.**
+**Replaces the head of `exprOrList` with `newHead` (`Builtin`, `Sym`, or `Str`) and re-canonicalizes.**
 
-`with_head([a, b, c], Add)` sums a list symbolically or numerically (`a + b + c`).
+`WithHead([a, b, c], Add)` sums a list symbolically or numerically (`a + b + c`).
 
 **Examples:**
 
 ```cardinal
 sym x
-[with_head([1, 2, 3], Mul), with_head(x + 2, Mul)]
+[WithHead([1, 2, 3], Multiply), WithHead(x + 2, Multiply)]
 // => [6, 2*x]
 ```
 
-*See also:* `head`, `args`, `join`
+*See also:* `Head`, `Arguments`, `Join`, `List`
 
-### `symbols`
+### `Symbols`
 
 ```text
-symbols(val)
+Symbols(val)
 ```
 
 **Returns the sorted list of distinct leaf `Sym` atoms appearing in `val`.**
 
-Collects variable/indeterminate `Sym` leaves (excluding applied function heads `f(...)`, whereas `contains` / `free_of` check both leaves and applied heads). Uses 64-bit `sym_bloom` filters and DAG memoization.
+Collects variable/indeterminate `Sym` leaves (excluding applied function heads `f(...)`, whereas `Contains` / `FreeOf` check both leaves and applied heads). Uses 64-bit `sym_bloom` filters and DAG memoization.
 
 **Examples:**
 
 ```cardinal
 sym x, y, z
-symbols([y + x^2, sin(x)])
+Symbols([y + x^2, Sin(x)])
 // => [x, y]
 ```
 
-*See also:* `contains`, `free_of`, `is_sym`
+*See also:* `Contains`, `FreeOf`, `IsSymbol`
 
-### `part`
+### `Part`
 
 ```text
-part(val, index)
-part(val, [i1, i2, ...])
+Part(val, index)
+Part(val, [i1, i2, ...])
 ```
 
 **Extracts a 1-based element or nested sub-part across `List`, `Tensor`, `Str`, and `Expr`.**
 
-Handy in pipelines (`xs | part(_, 1)`) where postfix `_[1]` is disallowed.
+Handy in pipelines (`xs | Part(_, 1)`) where postfix `_[1]` is disallowed.
 
 **Examples:**
 
 ```cardinal
 sym x, y
-[part([10, 20], 2), part("abc", 3), part(sin(x + y), [1, 2])]
+[Part([10, 20], 2), Part("abc", 3), Part(Sin(x + y), [1, 2])]
 // => [20, "c", y]
 ```
 
-*See also:* `set_part`, `update_part`, `first`
+*See also:* `SetPart`, `UpdatePart`, `First`
 
-### `set_part`
+### `SetPart`
 
 ```text
-set_part(target, index_or_path, new_val)
+SetPart(target, indexOrPath, newVal)
 ```
 
-**Functionally returns `target` with the 1-based `index_or_path` replaced by `new_val`.**
+**Functionally returns `target` with the 1-based `indexOrPath` replaced by `newVal`.**
 
 Uses compacting copy-on-write on `List`/`Tensor` buffers (transparently demoting tensors to ragged lists on shape-changing updates), requires a length-1 `Str` when updating a character inside `Str`, and re-canonicalizes updated `Expr` nodes.
 
@@ -2324,35 +2322,35 @@ Uses compacting copy-on-write on `List`/`Tensor` buffers (transparently demoting
 
 ```cardinal
 sym x
-[set_part([1, 2, 3], 2, 99), set_part("cat", 1, "b"), set_part(x + 1, 1, 10)]
+[SetPart([1, 2, 3], 2, 99), SetPart("cat", 1, "b"), SetPart(x + 1, 1, 10)]
 // => [[1, 99, 3], "bat", 10 + x]
 ```
 
-*See also:* `update_part`, `part`
+*See also:* `UpdatePart`, `Part`
 
-### `update_part`
+### `UpdatePart`
 
 ```text
-update_part(target, index_or_path, f)
+UpdatePart(target, indexOrPath, f)
 ```
 
-**Functionally replaces `part(target, path)` with `f(part(target, path))`.**
+**Functionally replaces `Part(target, path)` with `f(Part(target, path))`.**
 
-Equivalent to `set_part(target, path, f(part(target, path)))`.
+Equivalent to `SetPart(target, path, f(Part(target, path)))`.
 
 **Examples:**
 
 ```cardinal
-update_part([[1, 2], [3, 4]], [2, 1], x => 10x)
+UpdatePart([[1, 2], [3, 4]], [2, 1], x => 10x)
 // => [[1, 2], [30, 4]]
 ```
 
-*See also:* `set_part`, `part`
+*See also:* `SetPart`, `Part`
 
-### `flatten_head`
+### `FlattenHead`
 
 ```text
-flatten_head(expr, head)
+FlattenHead(expr, head)
 ```
 
 **Flattens nested applications of `head` across an expression DAG with `ExprId` memoization.**
@@ -2363,78 +2361,78 @@ Useful for custom associative user heads `f(f(a, b), c) -> f(a, b, c)`.
 
 ```cardinal
 sym f, a, b, c
-flatten_head(f(a, f(b, c)), f)
+FlattenHead(f(a, f(b, c)), f)
 // => f(a, b, c)
 ```
 
-*See also:* `flatten`, `join`, `with_head`
+*See also:* `Flatten`, `Join`, `WithHead`
 
-### `subst`
+### `Substitute`
 
 ```text
-subst(expr, ^x => v1, ^y => v2, ...)
-subst(expr, [^x => v1, ^y => v2])
+Substitute(expr, ^x => v1, ^y => v2, ...)
+Substitute(expr, [^x => v1, ^y => v2])
 ```
 
 **Simultaneous outermost-first substitution of pinned symbols or concrete subexpressions.**
 
-Validates that every rule LHS is a concrete/pinned target (`^x`, literals, or compound patterns with zero unpinned wildcards), raising `UnpinnedSubstTarget` on bare `x => v` so forgotten `^` pins never wipe out `expr`. Matches original subtrees outermost-first without descending into replacements or re-matching rebuilt parents, runs as a single pass with no size or depth budget, and skips `piecewise` branches whose guard becomes `false`.
+Validates that every rule LHS is a concrete/pinned target (`^x`, literals, or compound patterns with zero unpinned wildcards), raising `UnpinnedSubstTarget` on bare `x => v` so forgotten `^` pins never wipe out `expr`. Matches original subtrees outermost-first without descending into replacements or re-matching rebuilt parents, runs as a single pass with no size or depth budget, and skips `Piecewise` branches whose guard becomes `false`.
 
 **Examples:**
 
 ```cardinal
 sym x, y
-subst(x^2 + 2y, ^x => y, ^y => x)
+Substitute(x^2 + 2y, ^x => y, ^y => x)
 // => 2*x + y^2
 ```
 
-*See also:* `^`, `rewrite`, `rewrite_bottom_up`
+*See also:* `^`, `Rewrite`, `RewriteBottomUp`
 
-### `rewrite`
+### `Rewrite`
 
 ```text
-rewrite(expr, rules, max_steps: 10000, max_nodes: 100000, max_depth: 512)
+Rewrite(expr, rules, maxSteps: 10000, maxNodes: 100000, maxDepth: 512)
 ```
 
-**Bounded fixpoint term rewriting (`alias` for `rewrite_fixpoint`).**
+**Bounded fixpoint term rewriting (alias for `RewriteFixpoint`).**
 
-Applies `rules` (`Rule` or `List<Rule>`) bottom-up until fixpoint, halting immediately with a minimal loop diagnostic (`CycleDetected`) on cycles or budget error (`StepBudgetExceeded`, `NodeBudgetExceeded`, `DepthBudgetExceeded`) on blowup. Include `+ ..rest` / `* ..rest` when matching a subset of summands/factors inside larger `Add`/`Mul` expressions.
+Applies `rules` (`Rule` or `List<Rule>`) bottom-up until fixpoint, halting immediately with a minimal loop diagnostic (`CycleDetected`) on cycles or budget error (`StepBudgetExceeded`, `NodeBudgetExceeded`, `DepthBudgetExceeded`) on blowup. Include `+ ..rest` / `* ..rest` when matching a subset of summands/factors inside larger `Add`/`Multiply` expressions.
 
 **Examples:**
 
 ```cardinal
 sym x
-let pyth = sin(a)^2 + cos(a)^2 + ..rest => 1 + rest
-rewrite(5 + sin(2x)^2 + cos(2x)^2, pyth)
+let pyth = Sin(a)^2 + Cos(a)^2 + ..rest => 1 + rest
+Rewrite(5 + Sin(2x)^2 + Cos(2x)^2, pyth)
 // => 6
 ```
 
-*See also:* `rewrite_fixpoint`, `rewrite_once`, `rewrite_bottom_up`, `rewrite_top_down`, `subst`
+*See also:* `RewriteFixpoint`, `RewriteOnce`, `RewriteBottomUp`, `RewriteTopDown`, `Substitute`
 
-### `rewrite_once`
+### `RewriteOnce`
 
 ```text
-rewrite_once(expr, rules)
+RewriteOnce(expr, rules)
 ```
 
 **Attempts at most one root-level rule replacement on `expr`, returning `expr` unchanged on miss.**
 
-Unlike a direct call `rules(expr)` (which raises `MatchError` if no clause matches), `rewrite_once` returns `expr` untouched when unmatched. For full tree passes, use `rewrite_bottom_up`, `rewrite_top_down`, or `rewrite`.
+Unlike a direct call `rules(expr)` (which raises `MatchError` if no clause matches), `RewriteOnce` returns `expr` untouched when unmatched. For full tree passes, use `RewriteBottomUp`, `RewriteTopDown`, or `Rewrite`.
 
 **Examples:**
 
 ```cardinal
 sym f, x
-[rewrite_once(f(f(x)), f(u) => u), rewrite_once(x + 1, f(u) => u)]
+[RewriteOnce(f(f(x)), f(u) => u), RewriteOnce(x + 1, f(u) => u)]
 // => [f(x), 1 + x]
 ```
 
-*See also:* `rewrite`, `rewrite_top_down`, `rewrite_bottom_up`
+*See also:* `Rewrite`, `RewriteTopDown`, `RewriteBottomUp`
 
-### `rewrite_bottom_up`
+### `RewriteBottomUp`
 
 ```text
-rewrite_bottom_up(expr, rules, max_steps: 10000, max_nodes: 100000, max_depth: 512)
+RewriteBottomUp(expr, rules, maxSteps: 10000, maxNodes: 100000, maxDepth: 512)
 ```
 
 **Single-pass postorder (children-before-parent) DAG rewrite with shared-subgraph memoization.**
@@ -2445,134 +2443,116 @@ Visits each unique DAG node once, rewriting children first and then attempting `
 
 ```cardinal
 sym h, x
-rewrite_bottom_up(h(h(x)), h(u) => [u])
+RewriteBottomUp(h(h(x)), h(u) => [u])
 // => [[x]]
 ```
 
-*See also:* `rewrite_top_down`, `rewrite_fixpoint`, `subst`
+*See also:* `RewriteTopDown`, `RewriteFixpoint`, `Substitute`
 
-### `rewrite_top_down`
+### `RewriteTopDown`
 
 ```text
-rewrite_top_down(expr, rules, max_steps: 10000, max_nodes: 100000, max_depth: 512)
+RewriteTopDown(expr, rules, maxSteps: 10000, maxNodes: 100000, maxDepth: 512)
 ```
 
 **Single-pass preorder (outermost-first) DAG rewrite with shared-subgraph memoization.**
 
-Attempts `rules` at each node before descending into its children; once a node matches, its replacement is left untouched within the pass (use `rewrite` / `rewrite_fixpoint` for repeated application).
+Attempts `rules` at each node before descending into its children; once a node matches, its replacement is left untouched within the pass (use `Rewrite` / `RewriteFixpoint` for repeated application).
 
 **Examples:**
 
 ```cardinal
 sym g, x
-[rewrite_top_down(g(g(x)) + 1, g(u) => [u]), rewrite_top_down(x + 1, ^x => sin(x))]
-// => [1 + [g(x)], 1 + sin(x)]
+[RewriteTopDown(g(g(x)) + 1, g(u) => [u]), RewriteTopDown(x + 1, ^x => Sin(x))]
+// => [1 + [g(x)], 1 + Sin(x)]
 ```
 
-*See also:* `rewrite_bottom_up`, `rewrite_fixpoint`, `rewrite_once`
+*See also:* `RewriteBottomUp`, `RewriteFixpoint`, `RewriteOnce`
 
-### `rewrite_fixpoint`
+### `RewriteFixpoint`
 
 ```text
-rewrite_fixpoint(expr, rules, max_steps: 10000, max_nodes: 100000, max_depth: 512)
+RewriteFixpoint(expr, rules, maxSteps: 10000, maxNodes: 100000, maxDepth: 512)
 ```
 
 **Iterates bottom-up DAG rewriting until `expr` reaches a normal form or hits an explicit safety bound.**
 
-Identical to `rewrite(expr, rules, ...)`.
+Identical to `Rewrite(expr, rules, ...)`.
 
 **Examples:**
 
 ```cardinal
 sym f, x
-rewrite_fixpoint(f(f(f(x))), f(u) => u)
+RewriteFixpoint(f(f(f(x))), f(u) => u)
 // => x
 ```
 
-*See also:* `rewrite`, `rewrite_bottom_up`, `rewrite_top_down`, `rewrite_once`
+*See also:* `Rewrite`, `RewriteBottomUp`, `RewriteTopDown`, `RewriteOnce`
 
-### `piecewise`
+### `Piecewise`
 
 ```text
-piecewise([guard1 => val1, guard2 => val2, ...])
+Piecewise([guard1 => val1, guard2 => val2, ...])
+Piecewise([[guard1, val1], [guard2, val2], ...])
 ```
 
 **Symbolic/concrete guarded conditional expression.**
 
-Drops `false` branches, returns `val` immediately when the first remaining branch guard is `true`, truncates unreachable branches after `true`, and lifts unresolved symbolic guards (`Ge(x, 0)`) into a canonical `piecewise` node that re-evaluates automatically under `subst`.
+Drops `false` branches, returns `val` immediately when the first remaining branch guard is `true`, truncates unreachable branches after `true`, and lifts unresolved symbolic guards (`GreaterEqual(x, 0)`) into a canonical `Piecewise` node that re-evaluates automatically under `Substitute`.
 
 **Examples:**
 
 ```cardinal
 sym x
-let p = piecewise([Ge(x, 0) => x, true => -x])
-[p, subst(p, ^x => -7)]
-// => [piecewise([Ge(x, 0) => x, true => -1*x]), 7]
+let p = Piecewise([GreaterEqual(x, 0) => x, true => -x])
+[p, Substitute(p, ^x => -7)]
+// => [Piecewise([GreaterEqual(x, 0) => x, true => -x]), 7]
 ```
 
-*See also:* `if`, `Eq`, `Lt`, `Ge`, `subst`
+*See also:* `if`, `Equal`, `Less`, `GreaterEqual`, `Substitute`
 
-### `is_number`
+### `IsNumber`
 
 ```text
-is_number(x)
+IsNumber(x)
 ```
 
 **Returns `true` iff `x` is a concrete number (`Int`, `BigInt`, `Rational`, `Float`, or `BigFloat`).**
 
-Note that symbolic constants like `pi` and `sqrt(2)` are `Expr` nodes (`is_number(pi) == false`). Auto-hoisted when used in `where` guards.
+Note that symbolic constants like `Pi` and `Sqrt(2)` are `Expr` nodes (`IsNumber(Pi) == false`). Auto-hoisted when used in `where` guards.
 
 **Examples:**
 
 ```cardinal
-[is_number(42), is_number(1/3), is_number(1.5), is_number(pi)]
+[IsNumber(42), IsNumber(1/3), IsNumber(1.5), IsNumber(Pi)]
 // => [true, true, true, false]
 ```
 
-*See also:* `is_exact_int`, `is_rational`, `is_float`, `is_real`
+*See also:* `IsInteger`, `IsRational`, `IsFloat`, `IsReal`
 
-### `is_int_lit`
-
-```text
-is_int_lit(x)
-```
-
-**Alias for `is_exact_int(x)` (`true` iff `x` is a concrete `Int` or `BigInt`).**
-
-Auto-hoisted onto pattern slot bindings in `where` guards.
-
-**Examples:**
-
-```cardinal
-[is_int_lit(5), is_int_lit(10^30), is_int_lit(5.0), is_int_lit(1/2)]
-// => [true, true, false, false]
-```
-
-*See also:* `is_exact_int`, `is_rational`, `is_number`
-
-### `is_exact_int`
+### `IsInteger`
 
 ```text
-is_exact_int(x)
+IsInteger(x)
 ```
 
 **Returns `true` iff `x` is a concrete exact integer (`Int` or `BigInt`).**
 
-Because reduced rationals with denominator `1` demote canonically (`6 / 3 -> 2`), `is_exact_int(6 / 3)` is `true` while `is_exact_int(2.0)` is `false`.
+Because reduced rationals with denominator `1` demote canonically (`6 / 3 -> 2`), `IsInteger(6 / 3)` is `true` while `IsInteger(2.0)` and `IsInteger(1/2)` are `false`. Auto-hoisted onto pattern slot bindings in `where` guards.
 
 **Examples:**
 
 ```cardinal
-[is_exact_int(6 / 3), is_exact_int(2.0)]
-// => [true, false]
+[IsInteger(5), IsInteger(10^30), IsInteger(6 / 3), IsInteger(5.0), IsInteger(1/2)]
+// => [true, true, true, false, false]
 ```
 
-*See also:* `is_int_lit`, `is_rational`, `floor`
+*See also:* `IsRational`, `IsNumber`, `Floor`
 
-### `is_rational`
+### `IsRational`
 
 ```text
-is_rational(x)
+IsRational(x)
 ```
 
 **Returns `true` iff `x` is an exact rational number (`Int`, `BigInt`, or `Rational`).**
@@ -2582,16 +2562,16 @@ Auto-hoisted in `where` guards.
 **Examples:**
 
 ```cardinal
-[is_rational(7), is_rational(3/4), is_rational(0.75)]
+[IsRational(7), IsRational(3/4), IsRational(0.75)]
 // => [true, true, false]
 ```
 
-*See also:* `is_exact_int`, `is_float`, `is_number`
+*See also:* `Rational`, `IsInteger`, `IsFloat`, `IsNumber`
 
-### `is_float`
+### `IsFloat`
 
 ```text
-is_float(x)
+IsFloat(x)
 ```
 
 **Returns `true` iff `x` is an inexact floating-point number (`Float` or `BigFloat`).**
@@ -2601,116 +2581,116 @@ Auto-hoisted in `where` guards.
 **Examples:**
 
 ```cardinal
-[is_float(0.0), is_float(bf(1)), is_float(0)]
+[IsFloat(0.0), IsFloat(BigFloat(1)), IsFloat(0)]
 // => [true, true, false]
 ```
 
-*See also:* `prec_bits`, `bf`, `is_number`
+*See also:* `PrecisionBits`, `BigFloat`, `IsNumber`
 
-### `is_sym`
+### `IsSymbol`
 
 ```text
-is_sym(x)
+IsSymbol(x)
 ```
 
 **Returns `true` iff `x` is a symbolic atom (`Sym`).**
 
-Auto-hoisted in `where` guards (e.g. `diff` rules verifying the differentiation variable is a symbol).
+Auto-hoisted in `where` guards (e.g. `Diff` rules verifying the differentiation variable is a symbol).
 
 **Examples:**
 
 ```cardinal
 sym x
-[is_sym(x), is_sym(x + 1), is_sym(pi)]
+[IsSymbol(x), IsSymbol(x + 1), IsSymbol(Pi)]
 // => [true, false, false]
 ```
 
-*See also:* `sym`, `symbols`, `free_of`
+*See also:* `sym`, `Symbols`, `FreeOf`
 
-### `is_positive`
+### `IsPositive`
 
 ```text
-is_positive(x)
+IsPositive(x)
 ```
 
 **Returns `true` if `x` is statically known to be strictly positive (`> 0`).**
 
-Recognizes positive numbers, `sym p: Positive`, `pi`, `exp(r)` / `cosh(r)` for known-real `r`, positive sums/products, and positive-base real powers. Auto-hoisted in `where` guards.
+Recognizes positive numbers, `sym p: Positive`, `Pi`, `Exp(r)` / `Cosh(r)` for known-real `r`, positive sums/products, and positive-base real powers. Auto-hoisted in `where` guards.
 
 **Examples:**
 
 ```cardinal
 sym p: Positive, x: Real
-[is_positive(p + 1), is_positive(exp(x)), is_positive(x)]
+[IsPositive(p + 1), IsPositive(Exp(x)), IsPositive(x)]
 // => [true, true, false]
 ```
 
-*See also:* `is_real`, `sym`, `abs`
+*See also:* `IsReal`, `sym`, `Abs`
 
-### `is_real`
+### `IsReal`
 
 ```text
-is_real(x)
+IsReal(x)
 ```
 
 **Returns `true` if `x` is statically known to be real-valued.**
 
-Recognizes finite numbers, `Real` / `Positive` / `Integer` symbols, `pi`, real-preserving elementary/rounding heads, and closed sums/products/integer powers. Auto-hoisted in `where` guards.
+Recognizes finite numbers, `Real` / `Positive` / `Integer` symbols, `Pi`, real-preserving elementary/rounding heads, and closed sums/products/integer powers. Auto-hoisted in `where` guards.
 
 **Examples:**
 
 ```cardinal
 sym r: Real, z
-[is_real(sin(r) + pi), is_real(z)]
+[IsReal(Sin(r) + Pi), IsReal(z)]
 // => [true, false]
 ```
 
-*See also:* `is_positive`, `sym`
+*See also:* `IsPositive`, `sym`
 
-### `contains`
+### `Contains`
 
 ```text
-contains(val, sym_atom)
+Contains(val, symAtom)
 ```
 
-**Returns `true` iff `sym_atom` occurs inside `val` as a leaf or applied head (`O(1)` bloom-filtered fast path).**
+**Returns `true` iff `symAtom` occurs inside `val` as a leaf or applied head (`O(1)` bloom-filtered fast path).**
 
-Second argument must evaluate to a `Sym`. Dual of `free_of`.
+Second argument must evaluate to a `Sym`. Dual of `FreeOf`.
 
 **Examples:**
 
 ```cardinal
 sym x, y
-[contains(sin(x^2 + 1), x), contains(sin(x^2 + 1), y)]
+[Contains(Sin(x^2 + 1), x), Contains(Sin(x^2 + 1), y)]
 // => [true, false]
 ```
 
-*See also:* `free_of`, `symbols`
+*See also:* `FreeOf`, `Symbols`
 
-### `free_of`
+### `FreeOf`
 
 ```text
-free_of(val, sym_atom)
+FreeOf(val, symAtom)
 ```
 
-**Returns `true` iff `sym_atom` does not occur anywhere inside `val` (`!contains(val, sym_atom)`).**
+**Returns `true` iff `symAtom` does not occur anywhere inside `val` (`!Contains(val, symAtom)`).**
 
-Uses 64-bit `sym_bloom` filters for 1-cycle absence checks; essential in symbolic differentiation/integration guards (`(c, v) => 0 where free_of(c, v)`).
+Uses 64-bit `sym_bloom` filters for 1-cycle absence checks; essential in symbolic differentiation/integration guards (`(c, v) => 0 where FreeOf(c, v)`).
 
 **Examples:**
 
 ```cardinal
 sym x, t
-[free_of(2x + 1, t), free_of(2x + t, t)]
+[FreeOf(2x + 1, t), FreeOf(2x + t, t)]
 // => [true, false]
 ```
 
-*See also:* `contains`, `symbols`
+*See also:* `Contains`, `Symbols`
 
-### `is_str`
+### `IsString`
 
 ```text
-is_str(x)
+IsString(x)
 ```
 
 **Returns `true` iff `x` is a `Str`.**
@@ -2720,16 +2700,16 @@ Auto-hoisted onto pattern slot bindings in `where` guards.
 **Examples:**
 
 ```cardinal
-[is_str("hi"), is_str(["hi"]), is_str(42)]
+[IsString("hi"), IsString(["hi"]), IsString(42)]
 // => [true, false, false]
 ```
 
-*See also:* `to_str`, `is_list`
+*See also:* `ToString`, `IsList`
 
-### `is_list`
+### `IsList`
 
 ```text
-is_list(x)
+IsList(x)
 ```
 
 **Returns `true` iff `x` is a `List` (1D vector, ruleset, nested list, or packed N-D tensor).**
@@ -2739,9 +2719,52 @@ Auto-hoisted onto pattern slot bindings in `where` guards.
 **Examples:**
 
 ```cardinal
-[is_list([1, 2]), is_list(eye(2)), is_list("ab")]
+[IsList([1, 2]), IsList(IdentityMatrix(2)), IsList("ab")]
 // => [true, true, false]
 ```
 
-*See also:* `List`, `is_str`, `len`, `shape`
+*See also:* `List`, `IsString`, `Length`, `Shape`
+
+### `List`
+
+```text
+List(x1, x2, ...)
+[x1, x2, ...]
+```
+
+**Variadic constructor and canonical head of all 1D lists, rulesets, and N-D packed tensors.**
+
+`List(a, b, c)` evaluates to `[a, b, c]`, `Head([1, 2, 3])` returns `List`, and `WithHead(f(a, b), List)` converts an expression's arguments into `[a, b]`.
+
+**Examples:**
+
+```cardinal
+sym f, a, b
+[List(1, 2, 3), Head([1, 2]), WithHead(f(a, b), List)]
+// => [[1, 2, 3], List, [a, b]]
+```
+
+*See also:* `Head`, `WithHead`, `IsList`, `FullForm`
+
+### `Index`
+
+```text
+Index(target, idx1, ...)
+target[idx1, ...]
+```
+
+**Canonical constructor and expression head for 1-based indexing and slicing (`target[idx1, ...]`).**
+
+Evaluates concretely (supporting `end` and `Range` zero-copy views) when `target` (`List` or `Str`) and all indices/slice bounds are concrete; lifts to `Index(...)` when symbolic, enabling pattern matching on subscripted expressions (`a[i] => ...` or `Index(a, i) => ...`).
+
+**Examples:**
+
+```cardinal
+sym v, i
+let e = v[i + 1]
+[e.head, e.arguments, Index([10, 20, 30], 2..end)]
+// => [Index, [v, 1 + i], [20, 30]]
+```
+
+*See also:* `Part`, `SetPart`, `end`, `..`, `FullForm`
 

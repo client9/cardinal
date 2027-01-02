@@ -43,7 +43,7 @@ fn division_and_literal_product_patterns_match_canonical_expressions() {
     let cases = [
         ("(1/u => u)(1/x)", "x"),
         ("(u/2 => u)(x/2)", "x"),
-        ("rewrite_bottom_up(x/2, u/2 => u)", "x"),
+        ("RewriteBottomUp(x/2, u/2 => u)", "x"),
         ("(2*3*u => u)(6x)", "x"),
         ("(-u/2 => u)(-x/2)", "x"),
         ("(u/v => [u, v])(x/y)", "[x, y]"),
@@ -53,7 +53,7 @@ fn division_and_literal_product_patterns_match_canonical_expressions() {
         ("((2.0/3.0)*u => u)((2.0/3.0)*x)", "x"),
         ("(1*u => u)(x)", "x"),
         ("((u + 3)/2 => u)((x + 3)/2)", "x"),
-        ("(x/2 + y) | rewrite_bottom_up(_, u/2 => u)", "x + y"),
+        ("(x/2 + y) | RewriteBottomUp(_, u/2 => u)", "x + y"),
     ];
     for (src, expected) in cases {
         assert_eq!(run(&format!("sym x, y; {src}")), expected, "{src}");
@@ -126,7 +126,7 @@ fn deep_recursion_succeeds_and_runaway_recursion_reports_an_error() {
     );
     // Indirect recursion through builtins and guards is bounded too.
     for src in [
-        "fn f(n) => map([n], f); f(1)",
+        "fn f(n) => Map([n], f); f(1)",
         "fn f = [n => 1 where f(n + 1) == 1]; f(1)",
     ] {
         assert!(
@@ -175,8 +175,8 @@ fn excessive_source_nesting_is_a_compile_error() {
 
 #[test]
 fn inexact_ranges_include_their_endpoint_exactly_once() {
-    assert_eq!(run("range(0.0, 0.3, step: 0.1)"), "[0.0, 0.1, 0.2, 0.3]");
-    assert_eq!(run("range(0, 3/10, step: 0.1)"), "[0.0, 0.1, 0.2, 0.3]");
+    assert_eq!(run("Range(0.0, 0.3, step: 0.1)"), "[0.0, 0.1, 0.2, 0.3]");
+    assert_eq!(run("Range(0, 3/10, step: 0.1)"), "[0.0, 0.1, 0.2, 0.3]");
     // Every `n`-step decimal range has `n + 1` elements and ends at exactly `stop`.
     for n in 1..=200i32 {
         let tenths = format!("{}.{}", n / 10, n % 10);
@@ -191,10 +191,10 @@ fn inexact_ranges_include_their_endpoint_exactly_once() {
             for wrap in ["", "bf"] {
                 let lit = |s: &str| match wrap {
                     "" => s.to_string(),
-                    _ => format!("bf(\"{s}\", digits: 30)"),
+                    _ => format!("BigFloat(\"{s}\", digits: 30)"),
                 };
                 let (a, b, s) = (lit(&start), lit(&stop), lit(step));
-                let src = format!("let r = range({a}, {b}, step: {s}); [len(r), r[end] == {b}]");
+                let src = format!("let r = Range({a}, {b}, step: {s}); [Length(r), r[end] == {b}]");
                 assert_eq!(run(&src), format!("[{}, true]", n + 1), "{src}");
             }
         }
@@ -203,13 +203,13 @@ fn inexact_ranges_include_their_endpoint_exactly_once() {
 
 #[test]
 fn inexact_ranges_do_not_overshoot_a_stop_between_steps() {
-    assert_eq!(run("range(0.0, 1.0, step: 0.4)"), "[0.0, 0.4, 0.8]");
-    assert_eq!(run("range(0.0, 0.29, step: 0.1)"), "[0.0, 0.1, 0.2]");
-    assert_eq!(run("range(0.0, 0.29999999, step: 0.1)"), "[0.0, 0.1, 0.2]");
-    assert_eq!(run("range(1.0, 1.0, step: 0.1)"), "[1.0]");
-    assert_eq!(run("range(1.0, 0.0, step: 0.1)"), "[]");
+    assert_eq!(run("Range(0.0, 1.0, step: 0.4)"), "[0.0, 0.4, 0.8]");
+    assert_eq!(run("Range(0.0, 0.29, step: 0.1)"), "[0.0, 0.1, 0.2]");
+    assert_eq!(run("Range(0.0, 0.29999999, step: 0.1)"), "[0.0, 0.1, 0.2]");
+    assert_eq!(run("Range(1.0, 1.0, step: 0.1)"), "[1.0]");
+    assert_eq!(run("Range(1.0, 0.0, step: 0.1)"), "[]");
     assert_eq!(
-        run_err("range(0.0, 1e20, step: 1e-5)"),
+        run_err("Range(0.0, 1e20, step: 1e-5)"),
         RuntimeError::Eval(EvalError::SizeLimitExceeded { max: MAX_LIST_LEN })
     );
 }
@@ -231,17 +231,17 @@ fn nonzero_literals_never_become_zero_or_infinity() {
         );
     }
     assert!(matches!(
-        run_err("bf(\"1e-99999999999\", 53)"),
+        run_err("BigFloat(\"1e-99999999999\", 53)"),
         RuntimeError::Eval(EvalError::DomainError(_))
     ));
 }
 
-// --- `agm` ---
+// --- `Agm` ---
 
 #[test]
 fn agm_handles_the_full_f64_range() {
     for x in ["1e200", "1e-200", "1e308", "3.0"] {
-        assert_eq!(run(&format!("agm({x}, {x}) == {x}")), "true", "{x}");
+        assert_eq!(run(&format!("Agm({x}, {x}) == {x}")), "true", "{x}");
     }
     // `f64` results agree with a 200-bit computation.
     for (x, y) in [
@@ -253,7 +253,7 @@ fn agm_handles_the_full_f64_range() {
         ("24.0", "6.0"),
     ] {
         let src = format!(
-            "let want = agm(bf({x}, 200), bf({y}, 200)); abs(agm({x}, {y}) / want - 1) < 1e-15"
+            "let want = Agm(BigFloat({x}, 200), BigFloat({y}, 200)); Abs(Agm({x}, {y}) / want - 1) < 1e-15"
         );
         assert_eq!(run(&src), "true", "{src}");
     }
@@ -267,8 +267,8 @@ fn printed_index_and_range_expressions_parse_back_to_the_same_value() {
         ("(x + y)[1]", "(x + y)[1]"),
         ("(x^2)[1]", "(x^2)[1]"),
         ("(2*x)[1]", "(2*x)[1]"),
-        ("(-x)[1]", "(-1*x)[1]"),
-        ("(1/x)[1]", "(x^(-1))[1]"),
+        ("(-x)[1]", "(-x)[1]"),
+        ("(1/x)[1]", "(1/x)[1]"),
         ("(x + y)[1][2]", "(x + y)[1][2]"),
         ("(x + y)[1..n, 2]", "(x + y)[1..n, 2]"),
         ("x + y[1]", "x + y[1]"),
@@ -276,7 +276,7 @@ fn printed_index_and_range_expressions_parse_back_to_the_same_value() {
         ("(1..n) + x", "x + (1..n)"),
         // No redundant parentheses around targets that already bind tightly:
         ("x[1][2]", "x[1][2]"),
-        ("sin(x + y)[1]", "sin(x + y)[1]"),
+        ("Sin(x + y)[1]", "Sin(x + y)[1]"),
         ("x[n + 1]", "x[1 + n]"),
     ];
     for (src, expected) in cases {
@@ -290,39 +290,39 @@ fn printed_index_and_range_expressions_parse_back_to_the_same_value() {
     }
 }
 
-// --- `piecewise` branches behind false guards ---
+// --- `Piecewise` branches behind false guards ---
 
 #[test]
 fn dead_piecewise_branches_are_not_evaluated_by_traversals() {
-    let inv = "sym x, y; let f = piecewise([Ne(x, 0) => 1/x, true => 0]); ";
+    let inv = "sym x, y; let f = Piecewise([Unequal(x, 0) => 1/x, true => 0]); ";
     let cases = [
-        ("subst(f, ^x => 0)", "0"),
-        ("subst(f, ^x => 4)", "1/4"),
-        ("subst([f, f + 1], ^x => 0)", "[0, 1]"),
-        ("rewrite_bottom_up(f, ^x => 0)", "0"),
-        ("rewrite_top_down(f, ^x => 0)", "0"),
-        ("rewrite(f, ^x => 0)", "0"),
+        ("Substitute(f, ^x => 0)", "0"),
+        ("Substitute(f, ^x => 4)", "1/4"),
+        ("Substitute([f, f + 1], ^x => 0)", "[0, 1]"),
+        ("RewriteBottomUp(f, ^x => 0)", "0"),
+        ("RewriteTopDown(f, ^x => 0)", "0"),
+        ("Rewrite(f, ^x => 0)", "0"),
         // A live symbolic guard keeps its branch:
-        ("subst(f, ^x => y)", "piecewise([Ne(0, y) => y^(-1), true => 0])"),
-        ("subst(f, ^y => 0) == f", "true"),
+        ("Substitute(f, ^x => y)", "Piecewise([Unequal(0, y) => 1/y, true => 0])"),
+        ("Substitute(f, ^y => 0) == f", "true"),
         // Branches after one that becomes `true` are dead as well:
         (
-            "subst(piecewise([Eq(x, 0) => 1, Gt(y, 0) => 1/x, true => 2]), ^x => 0)",
+            "Substitute(Piecewise([Equal(x, 0) => 1, Greater(y, 0) => 1/x, true => 2]), ^x => 0)",
             "1",
         ),
-        ("chop(piecewise([Ne(1e-15*x, 0) => 1/(1e-15*x), true => 7]))", "7"),
-        ("eval_f64(piecewise([Lt(pi, 3) => ln(-1), true => 2]))", "2.0"),
+        ("Chop(Piecewise([Unequal(1e-15*x, 0) => 1/(1e-15*x), true => 7]))", "7"),
+        ("EvaluateFloat64(Piecewise([Less(Pi, 3) => Ln(-1), true => 2]))", "2.0"),
     ];
     for (src, expected) in cases {
         assert_eq!(run(&format!("{inv}{src}")), expected, "{src}");
     }
     assert!(matches!(
-        run_err("sym x; subst(piecewise([Ne(x, 0) => 1/x]), ^x => 0)"),
+        run_err("sym x; Substitute(Piecewise([Unequal(x, 0) => 1/x]), ^x => 0)"),
         RuntimeError::Eval(EvalError::MatchError { .. })
     ));
     // A live branch still reports its error.
     assert_eq!(
-        run_err("sym x, y; subst(piecewise([Ne(y, 0) => 1/x, true => 0]), ^x => 0)"),
+        run_err("sym x, y; Substitute(Piecewise([Unequal(y, 0) => 1/x, true => 0]), ^x => 0)"),
         RuntimeError::Eval(EvalError::DivisionByZero)
     );
 }
@@ -332,16 +332,16 @@ fn dead_piecewise_branches_are_not_evaluated_by_traversals() {
 #[test]
 fn numeric_evaluation_keeps_indices_exact() {
     let cases = [
-        ("eval_f64(x[1])", "x[1]"),
-        ("eval_f64(2*x[1] + 1/2)", "0.5 + 2.0*x[1]"),
-        ("eval_f64(x[n + 1, 2])", "x[1 + n, 2]"),
-        ("eval_f64(x[1..n])", "x[1..n]"),
-        ("eval_f64(x[y[1]])", "x[y[1]]"),
-        ("eval_f64(x[floor(pi)])", "x[3]"),
-        ("eval_bf(x[1], 64)", "x[1]"),
-        ("eval_bf(x[1] + pi, 64) - x[1] == eval_bf(pi, 64)", "true"),
+        ("EvaluateFloat64(x[1])", "x[1]"),
+        ("EvaluateFloat64(2*x[1] + 1/2)", "0.5 + 2.0*x[1]"),
+        ("EvaluateFloat64(x[n + 1, 2])", "x[1 + n, 2]"),
+        ("EvaluateFloat64(x[1..n])", "x[1..n]"),
+        ("EvaluateFloat64(x[y[1]])", "x[y[1]]"),
+        ("EvaluateFloat64(x[Floor(Pi)])", "x[3]"),
+        ("EvaluateBigFloat(x[1], 64)", "x[1]"),
+        ("EvaluateBigFloat(x[1] + Pi, 64) - x[1] == EvaluateBigFloat(Pi, 64)", "true"),
         // The same integer is still converted outside the index:
-        ("eval_f64(1 + x[1])", "1.0 + x[1]"),
+        ("EvaluateFloat64(1 + x[1])", "1.0 + x[1]"),
     ];
     for (src, expected) in cases {
         assert_eq!(run(&format!("sym x, y, n; {src}")), expected, "{src}");
@@ -353,30 +353,30 @@ fn numeric_evaluation_keeps_indices_exact() {
 #[test]
 fn guards_wait_for_parameters_pinned_by_nested_rules() {
     let cases = [
-        ("((xs, a) => 1 where subst(xs, ^a => 0) == 0)(2, 2)", "1"),
-        ("((xs, a) => 1 where subst(xs, [^a => 0]) == [0, 3])([2, 3], 2)", "1"),
+        ("((xs, a) => 1 where Substitute(xs, ^a => 0) == 0)(2, 2)", "1"),
+        ("((xs, a) => 1 where Substitute(xs, [^a => 0]) == [0, 3])([2, 3], 2)", "1"),
         (
-            "((xs, a) => 1 where map(xs, [[^a, k] => k, _ => 0]) == [5])([[2, 5]], 2)",
+            "((xs, a) => 1 where Map(xs, [[^a, k] => k, _ => 0]) == [5])([[2, 5]], 2)",
             "1",
         ),
-        ("((e, a) => 1 where subst(e, sin(^a) => 0) == 0)(sin(x), x)", "1"),
+        ("((e, a) => 1 where Substitute(e, Sin(^a) => 0) == 0)(Sin(x), x)", "1"),
     ];
     for (src, expected) in cases {
         assert_eq!(run(&format!("sym x; {src}")), expected, "{src}");
     }
 }
 
-// --- `subst` on large inputs ---
+// --- `Substitute` on large inputs ---
 
 #[test]
 fn subst_has_no_size_or_depth_limit() {
-    assert_eq!(run("sym x; len(subst(1..200000, ^x => 1))"), "200000");
+    assert_eq!(run("sym x; Length(Substitute(1..200000, ^x => 1))"), "200000");
     assert_eq!(
-        run("sym x; let e = nest(t => sin(t), x, 2000); subst(e, ^x => 0)"),
+        run("sym x; let e = Nest(t => Sin(t), x, 2000); Substitute(e, ^x => 0)"),
         "0"
     );
     assert_eq!(
-        run("sym x; let xs = map(1..20000, k => x + k); subst(xs, ^x => 0) == (1..20000)"),
+        run("sym x; let xs = Map(1..20000, k => x + k); Substitute(xs, ^x => 0) == (1..20000)"),
         "true"
     );
 }
@@ -389,30 +389,30 @@ fn oversized_results_are_errors_not_panics() {
     for src in [
         format!("1..{max}"),
         "1..100000001".to_string(),
-        format!("range({max}, 1, step: -1)"),
-        format!("range(-{max}, {max})"),
-        "range(0, 1, step: 1/10^12)".to_string(),
-        "range(0, 10^30)".to_string(),
-        "range(bf(0, 64), bf(1, 64), step: bf(\"1e-15\", 64))".to_string(),
-        "range(0.0, 1.0, step: 1e-300)".to_string(),
-        format!("zeros({max})"),
-        "ones(1000000000000)".to_string(),
-        "zeros([1000000, 1000000])".to_string(),
-        format!("zeros([{max}, {max}])"),
-        format!("zeros([{max}, 0])"),
-        format!("eye({max})"),
-        "eye(1000000)".to_string(),
-        format!("diag([1, 2], {max})"),
-        format!("tabulate({max}, i => i)"),
-        format!("linspace(0, 1, {max})"),
-        format!("linspace(0.0, 1.0, {max})"),
-        format!("logspace(0, 1, {max})"),
-        format!("sym_vec(\"x\", {max})"),
-        format!("sym_mat(\"x\", [{max}, 2])"),
-        format!("nest_list(x => x, 0, {max})"),
-        format!("pad_left(\"a\", {max})"),
-        format!("pad_right([1], {max}, pad: 0)"),
-        "outer(1..100000, 1..100000, (a, b) => 1)".to_string(),
+        format!("Range({max}, 1, step: -1)"),
+        format!("Range(-{max}, {max})"),
+        "Range(0, 1, step: 1/10^12)".to_string(),
+        "Range(0, 10^30)".to_string(),
+        "Range(BigFloat(0, 64), BigFloat(1, 64), step: BigFloat(\"1e-15\", 64))".to_string(),
+        "Range(0.0, 1.0, step: 1e-300)".to_string(),
+        format!("Zeros({max})"),
+        "Ones(1000000000000)".to_string(),
+        "Zeros([1000000, 1000000])".to_string(),
+        format!("Zeros([{max}, {max}])"),
+        format!("Zeros([{max}, 0])"),
+        format!("IdentityMatrix({max})"),
+        "IdentityMatrix(1000000)".to_string(),
+        format!("Diagonal([1, 2], {max})"),
+        format!("Tabulate({max}, i => i)"),
+        format!("LinearSpace(0, 1, {max})"),
+        format!("LinearSpace(0.0, 1.0, {max})"),
+        format!("LogSpace(0, 1, {max})"),
+        format!("SymbolVector(\"x\", {max})"),
+        format!("SymbolMatrix(\"x\", [{max}, 2])"),
+        format!("NestList(x => x, 0, {max})"),
+        format!("PadLeft(\"a\", {max})"),
+        format!("PadRight([1], {max}, padding: 0)"),
+        "Outer(1..100000, 1..100000, (a, b) => 1)".to_string(),
     ] {
         assert_eq!(
             run_err(&src),
@@ -421,8 +421,8 @@ fn oversized_results_are_errors_not_panics() {
         );
     }
     for src in [
-        format!("real_digits(1.5, at: {max})"),
-        format!("real_digits(1/4, at: {max})"),
+        format!("RealDigits(1.5, at: {max})"),
+        format!("RealDigits(1/4, at: {max})"),
     ] {
         assert!(
             matches!(
@@ -438,16 +438,16 @@ fn oversized_results_are_errors_not_panics() {
 fn huge_arguments_with_small_results_still_work() {
     let max = i64::MAX;
     let cases = [
-        (format!("range(1, {max}, step: {})", max - 1), format!("[1, {max}]")),
-        (format!("zeros([0, {max}])"), "[]".to_string()),
-        (format!("chunk([1, 2, 3], {max})"), "[[1, 2, 3]]".to_string()),
-        (format!("chunk(\"abc\", {max})"), "[\"abc\"]".to_string()),
-        (format!("chunk([1, 2, 3], 2, step: {max})"), "[[1, 2]]".to_string()),
-        (format!("chunk([[1], 2, 3], 2, step: {max})"), "[[[1], 2]]".to_string()),
-        (format!("chunk(\"abc\", 2, step: {max})"), "[\"ab\"]".to_string()),
-        ("len(1..2000000)".to_string(), "2000000".to_string()),
-        ("real_digits(1/4, at: 1)".to_string(), "[[0, 0, 2, 5], 2]".to_string()),
-        (format!("real_digits(1/4, at: -{max})"), format!("[[], -{}]", max - 1)),
+        (format!("Range(1, {max}, step: {})", max - 1), format!("[1, {max}]")),
+        (format!("Zeros([0, {max}])"), "[]".to_string()),
+        (format!("Chunk([1, 2, 3], {max})"), "[[1, 2, 3]]".to_string()),
+        (format!("Chunk(\"abc\", {max})"), "[\"abc\"]".to_string()),
+        (format!("Chunk([1, 2, 3], 2, step: {max})"), "[[1, 2]]".to_string()),
+        (format!("Chunk([[1], 2, 3], 2, step: {max})"), "[[[1], 2]]".to_string()),
+        (format!("Chunk(\"abc\", 2, step: {max})"), "[\"ab\"]".to_string()),
+        ("Length(1..2000000)".to_string(), "2000000".to_string()),
+        ("RealDigits(1/4, at: 1)".to_string(), "[[0, 0, 2, 5], 2]".to_string()),
+        (format!("RealDigits(1/4, at: -{max})"), format!("[[], -{}]", max - 1)),
     ];
     for (src, expected) in cases {
         assert_eq!(run(&src), expected, "{src}");
@@ -464,7 +464,7 @@ fn defaults_may_use_names_bound_by_earlier_patterns() {
         ("fn f([a, ..r], k: r, j: k) => j; f([1, 2, 3])", "[2, 3]"),
         ("fn f(x, [a, b], k: a + x) => k; f(10, [1, 2])", "11"),
         ("fn f([a, b], k: (x => x + a)) => k(5); f([1, 2])", "6"),
-        ("sym x; rewrite_once([x, 2], ([a, b], k: b) => k)", "2"),
+        ("sym x; RewriteOnce([x, 2], ([a, b], k: b) => k)", "2"),
         ("fn f(a, k: a) => k; f(7)", "7"),
         // A clause whose pattern misses never evaluates its defaults.
         ("[([a, b], k: 1/0) => k, (x) => \"other\"](5)", "\"other\""),
@@ -479,9 +479,9 @@ fn defaults_may_use_names_bound_by_earlier_patterns() {
 #[test]
 fn repeated_variables_never_absorb_several_operands() {
     let cases = [
-        ("rewrite(x + y + z, u + u => 1)", "x + y + z"),
-        ("rewrite(x*y*z, u*u => 1)", "x*y*z"),
-        ("rewrite(x + y + z, u + u + v => 1)", "x + y + z"),
+        ("Rewrite(x + y + z, u + u => 1)", "x + y + z"),
+        ("Rewrite(x*y*z, u*u => 1)", "x*y*z"),
+        ("Rewrite(x + y + z, u + u + v => 1)", "x + y + z"),
         ("[(u + u => 1), (_ => \"miss\")](x + y + z)", "\"miss\""),
         ("(f(u) + u + v => [u, v])(f(x) + x + y + z)", "[x, y + z]"),
         ("(u + v => \"hit\")(x + y + z)", "\"hit\""),
@@ -496,15 +496,15 @@ fn repeated_variables_never_absorb_several_operands() {
 #[test]
 fn subst_never_rewrites_its_own_results() {
     let cases = [
-        ("subst(a*x, [^a => 1, ^x => y, ^y => x])", "y"),
-        ("subst(x + y, [^x => y, ^y => 0])", "y"),
-        ("subst(x + y, [^x => 0, ^y => x])", "x"),
-        ("subst(f(f(x)), f(^x) => x)", "f(x)"),
-        ("subst([x, y], [^x => y, ^y => x])", "[y, x]"),
-        ("subst(piecewise([a => x, true => 0]), [^a => true, ^x => y, ^y => x])", "y"),
+        ("Substitute(a*x, [^a => 1, ^x => y, ^y => x])", "y"),
+        ("Substitute(x + y, [^x => y, ^y => 0])", "y"),
+        ("Substitute(x + y, [^x => 0, ^y => x])", "x"),
+        ("Substitute(f(f(x)), f(^x) => x)", "f(x)"),
+        ("Substitute([x, y], [^x => y, ^y => x])", "[y, x]"),
+        ("Substitute(Piecewise([a => x, true => 0]), [^a => true, ^x => y, ^y => x])", "y"),
         // Unchanged compound nodes and single rules still match.
-        ("subst(f(x) + y, [f(^x) => 3, ^y => 4])", "7"),
-        ("subst(x^2 + 2y, ^x => y, ^y => x)", "2*x + y^2"),
+        ("Substitute(f(x) + y, [f(^x) => 3, ^y => 4])", "7"),
+        ("Substitute(x^2 + 2y, ^x => y, ^y => x)", "2*x + y^2"),
     ];
     for (src, expected) in cases {
         assert_eq!(run(&format!("sym a, f, x, y; {src}")), expected, "{src}");
@@ -539,15 +539,15 @@ fn applied_symbols_with_the_same_name_stay_distinct() {
         ("f(t) == f(t)", "true"),
         ("let g = { sym f; f(t) }; [f(u) => \"outer\", _ => \"other\"](g)", "\"other\""),
         ("(f(u) => u)(f(t))", "t"),
-        ("free_of(f(t), f)", "false"),
-        ("free_of([1, t + f(1)], f)", "false"),
-        ("{ sym g; free_of(f(t), g) }", "true"),
+        ("FreeOf(f(t), f)", "false"),
+        ("FreeOf([1, t + f(1)], f)", "false"),
+        ("{ sym g; FreeOf(f(t), g) }", "true"),
         // Heads are still reported and accepted by name.
-        ("head(f(t))", "\"f\""),
-        ("with_head(f(t), head(f(t))) == f(t)", "true"),
-        ("with_head([t], f) == f(t)", "true"),
-        ("with_head([t], \"f\") == f(t)", "true"),
-        ("{ sym sin; with_head([t], sin) == sin(t) }", "true"),
+        ("Head(f(t))", "\"f\""),
+        ("WithHead(f(t), Head(f(t))) == f(t)", "true"),
+        ("WithHead([t], f) == f(t)", "true"),
+        ("WithHead([t], \"f\") == f(t)", "true"),
+        ("{ sym sin; WithHead([t], sin) == sin(t) }", "true"),
     ];
     for (src, expected) in cases {
         assert_eq!(run(&format!("sym f, t; {src}")), expected, "{src}");
@@ -559,8 +559,8 @@ fn many_applied_symbols_do_not_collide() {
     // More heads than fit in 16 bits.
     let src = "fn fresh(i) => { sym f; f(i) }\n\
                let a = fresh(0)\n\
-               map(1..70000, fresh)\n\
-               [a == fresh(0), head(fresh(1)), args(fresh(2))]";
+               Map(1..70000, fresh)\n\
+               [a == fresh(0), Head(fresh(1)), Arguments(fresh(2))]";
     assert_eq!(run(src), "[false, \"f\", [2]]");
 }
 
@@ -584,11 +584,11 @@ fn nested_plain_piecewise_calls_parse_quickly() {
         let nest = |open: &str, core: &str, close: &str| {
             format!("{}{core}{}", open.repeat(60), close.repeat(60))
         };
-        assert_eq!(run(&nest("piecewise([[true, ", "7", "]])")), "7");
-        assert_eq!(run(&nest("piecewise([[true, piecewise([true => ", "7", "])]])")), "7");
+        assert_eq!(run(&nest("Piecewise([[true, ", "7", "]])")), "7");
+        assert_eq!(run(&nest("Piecewise([[true, Piecewise([true => ", "7", "])]])")), "7");
         // A syntax error at the innermost level makes every level rewind.
         assert!(matches!(
-            run_err(&nest("piecewise([[true, ", "7 +", "]])")),
+            run_err(&nest("Piecewise([[true, ", "7 +", "]])")),
             RuntimeError::Compile(_)
         ));
     });
@@ -599,8 +599,8 @@ fn comparing_shared_expressions_with_lists_is_fast() {
     within_seconds(20, || {
         let pair = |x: &str, y: &str| {
             format!(
-                "sym f; let a = nest(e => f(e, e), take({x}, 2), 200); \
-                 let b = nest(e => f(e, e), take({y}, 2), 200); "
+                "sym f; let a = Nest(e => f(e, e), Take({x}, 2), 200); \
+                 let b = Nest(e => f(e, e), Take({y}, 2), 200); "
             )
         };
         let same = pair("[1, 2, 3]", "[1, 2, 9]");
@@ -611,7 +611,7 @@ fn comparing_shared_expressions_with_lists_is_fast() {
         assert_eq!(run(&format!("{same} a - b")), "0");
         // The same through nested lists.
         assert_eq!(
-            run("let g = (s) => nest(e => [e, e, 0.5], take(s, 2), 200)\n\
+            run("let g = (s) => Nest(e => [e, e, 0.5], Take(s, 2), 200)\n\
                  [g([1, 2, 3]) == g([1, 2, 9]), g([1, 2, 3]) == g([1, 5, 9])]"),
             "[true, false]"
         );
@@ -621,9 +621,9 @@ fn comparing_shared_expressions_with_lists_is_fast() {
 #[test]
 fn printing_a_huge_shared_expression_fails_cleanly() {
     within_seconds(20, || {
-        let huge = "sym f, x; let big = nest(e => f(e, e), x, 200);";
+        let huge = "sym f, x; let big = Nest(e => f(e, e), x, 200);";
         assert_eq!(
-            run_err(&format!("{huge} to_str(big)")),
+            run_err(&format!("{huge} ToString(big)")),
             RuntimeError::Eval(EvalError::SizeLimitExceeded { max: MAX_LIST_LEN })
         );
         let mut arena = DagArena::new();
@@ -640,7 +640,7 @@ fn printing_a_huge_shared_expression_fails_cleanly() {
 #[test]
 fn printing_a_deep_expression_uses_linear_memory() {
     within_seconds(20, || {
-        let text = run("sym f, x; nest(e => f(e), x, 50000)");
+        let text = run("sym f, x; Nest(e => f(e), x, 50000)");
         assert_eq!(text, format!("{}x{}", "f(".repeat(50_000), ")".repeat(50_000)));
     });
 }
@@ -656,7 +656,7 @@ fn printing_places_separators_and_parentheses() {
         ("f()", "f()"),
         ("x*(x + y)^2", "x*(x + y)^2"),
         ("(x + y)[1, 2]", "(x + y)[1, 2]"),
-        ("x^(-1)", "x^(-1)"),
+        ("x^(-1)", "1/x"),
     ];
     for (src, expected) in cases {
         assert_eq!(run(&format!("sym f, x, y; {src}")), expected, "{src}");
@@ -668,19 +668,19 @@ fn printing_places_separators_and_parentheses() {
 #[test]
 fn eq_and_ne_on_lists_only_decide_what_is_certain() {
     let cases = [
-        ("Eq([sqrt(2)*sqrt(3)], [sqrt(6)])", "Eq([2^(1/2)*3^(1/2)], [6^(1/2)])"),
-        ("Ne([sqrt(2)*sqrt(3)], [sqrt(6)])", "Ne([2^(1/2)*3^(1/2)], [6^(1/2)])"),
-        ("Eq([1, sqrt(2)], [2, sqrt(3)])", "false"),
-        ("Ne([sqrt(2), 1], [sqrt(3), 2])", "true"),
-        ("Eq([x, 1], [x, 1])", "true"),
-        ("Eq([x, 1], [y, 1])", "Eq([x, 1], [y, 1])"),
-        ("Eq([1, 2], [1.0, 2.0])", "true"),
-        ("Eq([[1, 2], [3, 4]], [[1, 2], [3, 5]])", "false"),
-        ("Eq([[1, 2], [3, 4]], [x, [3, 4]])", "Eq([x, [3, 4]], [[1, 2], [3, 4]])"),
-        ("Eq([[1, 2], [3, 4]], [1, 2])", "false"),
-        ("Eq([1, 2], [1, 2, 3])", "false"),
-        ("Eq([1, \"a\"], [1, \"b\"])", "false"),
-        ("Eq([1], [\"a\"])", "false"),
+        ("Equal([Sqrt(2)*Sqrt(3)], [Sqrt(6)])", "Equal([2^(1/2)*3^(1/2)], [6^(1/2)])"),
+        ("Unequal([Sqrt(2)*Sqrt(3)], [Sqrt(6)])", "Unequal([2^(1/2)*3^(1/2)], [6^(1/2)])"),
+        ("Equal([1, Sqrt(2)], [2, Sqrt(3)])", "false"),
+        ("Unequal([Sqrt(2), 1], [Sqrt(3), 2])", "true"),
+        ("Equal([x, 1], [x, 1])", "true"),
+        ("Equal([x, 1], [y, 1])", "Equal([x, 1], [y, 1])"),
+        ("Equal([1, 2], [1.0, 2.0])", "true"),
+        ("Equal([[1, 2], [3, 4]], [[1, 2], [3, 5]])", "false"),
+        ("Equal([[1, 2], [3, 4]], [x, [3, 4]])", "Equal([x, [3, 4]], [[1, 2], [3, 4]])"),
+        ("Equal([[1, 2], [3, 4]], [1, 2])", "false"),
+        ("Equal([1, 2], [1, 2, 3])", "false"),
+        ("Equal([1, \"a\"], [1, \"b\"])", "false"),
+        ("Equal([1], [\"a\"])", "false"),
     ];
     for (src, expected) in cases {
         assert_eq!(run(&format!("sym x, y; {src}")), expected, "{src}");
@@ -692,14 +692,14 @@ fn eq_and_ne_on_lists_only_decide_what_is_certain() {
 #[test]
 fn exact_roots_fold_however_the_power_is_built() {
     let cases = [
-        ("subst(sqrt(x), ^x => 4)", "2"),
-        ("subst(sqrt(x), ^x => 4) == 2", "true"),
-        ("4^(1/2) == sqrt(4)", "true"),
+        ("Substitute(Sqrt(x), ^x => 4)", "2"),
+        ("Substitute(Sqrt(x), ^x => 4) == 2", "true"),
+        ("4^(1/2) == Sqrt(4)", "true"),
         ("4^(-1/2)", "1/2"),
         ("8^(2/3)", "4"),
         ("(4/9)^(3/2)", "8/27"),
         ("(10^40)^(1/2) == 10^20", "true"),
-        ("sqrt(0)", "0"),
+        ("Sqrt(0)", "0"),
         ("2^(1/2)", "2^(1/2)"),
         ("(4/3)^(1/2)", "(4/3)^(1/2)"),
         ("3^(1/10^30)", "3^(1/1000000000000000000000000000000)"),
@@ -740,9 +740,9 @@ fn exact_numbers_outside_the_float_range_keep_their_value() {
         ("10^400 * 1.0", "1.0e400"),
         ("10^400 + 0.5", "1.0e400"),
         ("10^(-400) * 1.0 == 0.0", "false"),
-        ("mod(5.0, 10^400)", "5.0"),
-        ("atan2(10^400, -1.0) == atan2(1.0, 0.0)", "true"),
-        ("agm(10^400, 1.0) > 10^300", "true"),
+        ("Mod(5.0, 10^400)", "5.0"),
+        ("ArcTan2(10^400, -1.0) == ArcTan2(1.0, 0.0)", "true"),
+        ("Agm(10^400, 1.0) > 10^300", "true"),
         // In range, results are still plain `f64`s.
         ("10^300 * 0.5 == 5e299", "true"),
         ("1/3 * 3.0", "1.0"),
@@ -752,7 +752,7 @@ fn exact_numbers_outside_the_float_range_keep_their_value() {
     }
     // `1e200` is not exactly `10^200`, so allow for rounding.
     for src in ["10^400 / 1e200", "(10^400)^0.5"] {
-        assert_eq!(run(&format!("abs({src} / 10^200 - 1) < 1e-15")), "true", "{src}");
+        assert_eq!(run(&format!("Abs({src} / 10^200 - 1) < 1e-15")), "true", "{src}");
     }
 }
 
@@ -761,14 +761,14 @@ fn exact_numbers_outside_the_float_range_keep_their_value() {
 #[test]
 fn flatten_depth_does_not_depend_on_matrix_packing() {
     let cases = [
-        ("flatten([[[1, 2], [3, 4]], [5]], depth: 1)", "[[1, 2], [3, 4], 5]"),
-        ("flatten([[[1, 2], [3]], [5]], depth: 1)", "[[1, 2], [3], 5]"),
-        ("flatten([[[1], [2, 3]], [[4], [5]]], depth: 1)", "[[1], [2, 3], [4], [5]]"),
-        ("flatten([[[1, 2], [3, 4]], [5]], depth: 2)", "[1, 2, 3, 4, 5]"),
-        ("flatten([[[[1, 2], [3, 4]]], [5]], depth: 1)", "[[[1, 2], [3, 4]], 5]"),
-        ("flatten([[[[1, 2], [3, 4]]], [5]], depth: 2)", "[[1, 2], [3, 4], 5]"),
-        ("flatten([[[\"a\", x], [1, 2]], [0.5]], depth: 1)", "[[\"a\", x], [1, 2], 0.5]"),
-        ("flatten([take([1, [2]], 1), [3]], depth: 1)", "[1, 3]"),
+        ("Flatten([[[1, 2], [3, 4]], [5]], depth: 1)", "[[1, 2], [3, 4], 5]"),
+        ("Flatten([[[1, 2], [3]], [5]], depth: 1)", "[[1, 2], [3], 5]"),
+        ("Flatten([[[1], [2, 3]], [[4], [5]]], depth: 1)", "[[1], [2, 3], [4], [5]]"),
+        ("Flatten([[[1, 2], [3, 4]], [5]], depth: 2)", "[1, 2, 3, 4, 5]"),
+        ("Flatten([[[[1, 2], [3, 4]]], [5]], depth: 1)", "[[[1, 2], [3, 4]], 5]"),
+        ("Flatten([[[[1, 2], [3, 4]]], [5]], depth: 2)", "[[1, 2], [3, 4], 5]"),
+        ("Flatten([[[\"a\", x], [1, 2]], [0.5]], depth: 1)", "[[\"a\", x], [1, 2], 0.5]"),
+        ("Flatten([Take([1, [2]], 1), [3]], depth: 1)", "[1, 3]"),
     ];
     for (src, expected) in cases {
         assert_eq!(run(&format!("sym x; {src}")), expected, "{src}");
@@ -780,26 +780,26 @@ fn flatten_depth_does_not_depend_on_matrix_packing() {
 #[test]
 fn symmetric_heads_match_in_either_order() {
     let cases = [
-        ("rewrite(Eq(x, 0), Eq(u, 0) => 1)", "1"),
-        ("rewrite(Eq(x, 0), Eq(0, u) => 1)", "1"),
-        ("(Eq(u, 0) => u)(Eq(x, 0))", "x"),
-        ("(Ne(u, 0) => u)(Ne(0, x))", "x"),
-        ("(agm(u, 2) => u)(agm(2, x))", "x"),
-        ("(agm(u, 1) => u)(agm(1, 2))", "2"),
+        ("Rewrite(Equal(x, 0), Equal(u, 0) => 1)", "1"),
+        ("Rewrite(Equal(x, 0), Equal(0, u) => 1)", "1"),
+        ("(Equal(u, 0) => u)(Equal(x, 0))", "x"),
+        ("(Unequal(u, 0) => u)(Unequal(0, x))", "x"),
+        ("(Agm(u, 2) => u)(Agm(2, x))", "x"),
+        ("(Agm(u, 1) => u)(Agm(1, 2))", "2"),
         // Stored order is preferred when both fit.
-        ("(Eq(a, b) => [a, b])(Eq(y, x))", "[x, y]"),
-        ("(Eq(a, f(u)) => [a, u])(Eq(f(x), f(y)))", "[f(x), y]"),
+        ("(Equal(a, b) => [a, b])(Equal(y, x))", "[x, y]"),
+        ("(Equal(a, f(u)) => [a, u])(Equal(f(x), f(y)))", "[f(x), y]"),
         // Guards and the rest of the pattern can force the swapped order.
-        ("(Eq(a, b) => [a, b] where is_sym(a))(Eq(x, 0))", "[x, 0]"),
-        ("([Eq(a, b), a] => b)([Eq(x, y), y])", "x"),
-        ("((Eq(a, b), a) => b)(Eq(x, y), y)", "x"),
-        ("([Eq(a, b), Eq(b, c), c] => a)([Eq(x, y), Eq(x, z), z])", "y"),
-        ("(f(Eq(u, 0)) + v => [u, v])(f(Eq(x, 0)) + y)", "[x, y]"),
-        ("subst(f(Eq(x, 0)), Eq(^x, 0) => y)", "f(y)"),
-        ("[(Eq(u, u) => 1), (_ => 2)](Eq(x, y))", "2"),
-        ("[(Eq(u, 1) => 1), (_ => 2)](Eq(x, 0))", "2"),
+        ("(Equal(a, b) => [a, b] where IsSymbol(a))(Equal(x, 0))", "[x, 0]"),
+        ("([Equal(a, b), a] => b)([Equal(x, y), y])", "x"),
+        ("((Equal(a, b), a) => b)(Equal(x, y), y)", "x"),
+        ("([Equal(a, b), Equal(b, c), c] => a)([Equal(x, y), Equal(x, z), z])", "y"),
+        ("(f(Equal(u, 0)) + v => [u, v])(f(Equal(x, 0)) + y)", "[x, y]"),
+        ("Substitute(f(Equal(x, 0)), Equal(^x, 0) => y)", "f(y)"),
+        ("[(Equal(u, u) => 1), (_ => 2)](Equal(x, y))", "2"),
+        ("[(Equal(u, 1) => 1), (_ => 2)](Equal(x, 0))", "2"),
         // Ordered relations still match in written order only.
-        ("[(Lt(u, 0) => 1), (_ => 2)](Lt(0, x))", "2"),
+        ("[(Less(u, 0) => 1), (_ => 2)](Less(0, x))", "2"),
     ];
     for (src, expected) in cases {
         assert_eq!(run(&format!("sym f, x, y, z; {src}")), expected, "{src}");
@@ -811,21 +811,21 @@ fn symmetric_heads_match_in_either_order() {
 #[test]
 fn repeated_terms_and_factors_match_their_merged_form() {
     let cases = [
-        ("rewrite(x*x, u*u => \"sq\")", "\"sq\""),
-        ("rewrite(x + x, u + u => \"dbl\")", "\"dbl\""),
+        ("Rewrite(x*x, u*u => \"sq\")", "\"sq\""),
+        ("Rewrite(x + x, u + u => \"dbl\")", "\"dbl\""),
         ("(u*u*v => [u, v])(x^2*y)", "[x, y]"),
         ("(u + u + v => [u, v])(2*x + y)", "[x, y]"),
         ("(u^2*u => u)(x^3)", "x"),
         ("(2*u + 3*u => u)(5*x)", "x"),
         ("(u - 3*u => u)(-2*x)", "x"),
-        ("(sin(u)*sin(u) + cos(u)*cos(u) => u)(sin(x)^2 + cos(x)^2)", "x"),
+        ("(Sin(u)*Sin(u) + Cos(u)*Cos(u) => u)(Sin(x)^2 + Cos(x)^2)", "x"),
         ("(3*u*u => u)(3*x^2)", "x"),
         ("(f(u)/f(u)^3 => u)(f(x)^(-2))", "x"),
         // Independent wildcards must not be merged.
         ("(f(_)*f(_) => \"hit\")(f(x)*f(y))", "\"hit\""),
         ("(_ + _ => \"hit\")(x + y)", "\"hit\""),
         // Merging must not turn these into patterns that match everything.
-        ("[(sqrt(u)*sqrt(u) => 1), (_ => 2)](y)", "2"),
+        ("[(Sqrt(u)*Sqrt(u) => 1), (_ => 2)](y)", "2"),
         ("[(u - u => 1), (_ => 2)](y)", "2"),
     ];
     for (src, expected) in cases {
@@ -838,44 +838,44 @@ fn repeated_terms_and_factors_match_their_merged_form() {
 #[test]
 fn slices_of_mixed_lists_act_like_the_same_list_written_out() {
     let cases = [
-        ("transpose(take([[1, 2], [3, 4], [5]], 2))", "[[1, 3], [2, 4]]"),
-        ("transpose(([[5], [1, 2], [3, 4]])[2..end])", "[[1, 3], [2, 4]]"),
-        ("transpose(set_part([[1, 2]], [1], [1, 2, 3]))", "[[1], [2], [3]]"),
-        ("transpose(chunk([[1, 2], [3, 4], [5], [6]], 2)[1])", "[[1, 3], [2, 4]]"),
-        ("transpose(reverse([[1, 2], [3, x], [5]])[2..3])", "[[3, 1], [x, 2]]"),
-        ("([..r, _] => transpose(r))([[1, 2], [3, 4], 5])", "[[1, 3], [2, 4]]"),
-        ("let fs = [7, 1 => \"a\", 2 => \"b\"]; rest(fs)(2)", "\"b\""),
-        ("let fs = [7, 1 => \"a\", 2 => \"b\"]; rewrite_once(1, fs[2..2])", "\"a\""),
-        ("free_of(take([[1, 2], [3, 4], [x]], 2), x)", "true"),
+        ("Transpose(Take([[1, 2], [3, 4], [5]], 2))", "[[1, 3], [2, 4]]"),
+        ("Transpose(([[5], [1, 2], [3, 4]])[2..end])", "[[1, 3], [2, 4]]"),
+        ("Transpose(SetPart([[1, 2]], [1], [1, 2, 3]))", "[[1], [2], [3]]"),
+        ("Transpose(Chunk([[1, 2], [3, 4], [5], [6]], 2)[1])", "[[1, 3], [2, 4]]"),
+        ("Transpose(Reverse([[1, 2], [3, x], [5]])[2..3])", "[[3, 1], [x, 2]]"),
+        ("([..r, _] => Transpose(r))([[1, 2], [3, 4], 5])", "[[1, 3], [2, 4]]"),
+        ("let fs = [7, 1 => \"a\", 2 => \"b\"]; Rest(fs)(2)", "\"b\""),
+        ("let fs = [7, 1 => \"a\", 2 => \"b\"]; RewriteOnce(1, fs[2..2])", "\"a\""),
+        ("FreeOf(Take([[1, 2], [3, 4], [x]], 2), x)", "true"),
         // Still ragged or mixed: unchanged.
-        ("take([[1, 2], [3], 4], 2)", "[[1, 2], [3]]"),
-        ("set_part([[1, 2], [3, 4]], [1], 0)", "[0, [3, 4]]"),
+        ("Take([[1, 2], [3], 4], 2)", "[[1, 2], [3]]"),
+        ("SetPart([[1, 2], [3, 4]], [1], 0)", "[0, [3, 4]]"),
     ];
     for (src, expected) in cases {
         assert_eq!(run(&format!("sym x; {src}")), expected, "{src}");
     }
 }
 
-// --- `rewrite_top_down` leaves replacements untouched within a pass ---
+// --- `RewriteTopDown` leaves replacements untouched within a pass ---
 
 #[test]
 fn rewrite_top_down_does_not_descend_into_replacements() {
     let cases = [
         // Self-embedding rules terminate in a single step instead of looping:
-        ("rewrite_top_down(x, ^x => sin(x))", "sin(x)"),
-        ("rewrite_top_down(x + y, ^x => sin(x))", "y + sin(x)"),
-        ("rewrite_top_down([x, x + 1], ^x => x + dx)", "[x + dx, 1 + x + dx]"),
-        // Outermost match stops along each spine, contrasting with `rewrite_bottom_up`:
-        ("rewrite_top_down(f(f(x)), f(u) => g(u))", "g(f(x))"),
-        ("rewrite_bottom_up(f(f(x)), f(u) => g(u))", "g(g(x))"),
+        ("RewriteTopDown(x, ^x => Sin(x))", "Sin(x)"),
+        ("RewriteTopDown(x + y, ^x => Sin(x))", "y + Sin(x)"),
+        ("RewriteTopDown([x, x + 1], ^x => x + dx)", "[x + dx, 1 + x + dx]"),
+        // Outermost match stops along each spine, contrasting with `RewriteBottomUp`:
+        ("RewriteTopDown(f(f(x)), f(u) => g(u))", "g(f(x))"),
+        ("RewriteBottomUp(f(f(x)), f(u) => g(u))", "g(g(x))"),
         // Outer rule shields inner subtrees from fallback rules in the same pass:
         (
-            "rewrite_top_down(h(x) + x, [h(u) => h(u), ^x => y])",
+            "RewriteTopDown(h(x) + x, [h(u) => h(u), ^x => y])",
             "y + h(x)",
         ),
         (
-            "rewrite_top_down(sin(2*x) + sin(y), [sin(2*u) => 2*sin(u)*cos(u), sin(u) => u])",
-            "y + 2*sin(x)*cos(x)",
+            "RewriteTopDown(Sin(2*x) + Sin(y), [Sin(2*u) => 2*Sin(u)*Cos(u), Sin(u) => u])",
+            "y + 2*Sin(x)*Cos(x)",
         ),
     ];
     for (src, expected) in cases {
@@ -883,15 +883,15 @@ fn rewrite_top_down_does_not_descend_into_replacements() {
     }
 }
 
-// --- Post-review fixes: compound `subst`, heads, patterns, grids, DAG flatten, and packing ---
+// --- Post-review fixes: compound `Substitute`, heads, patterns, grids, DAG flatten, and packing ---
 
 #[test]
 fn subst_matches_compound_targets_before_subexpressions() {
     let cases = [
-        ("subst(f(x) + x, [f(^x) => y, ^x => 0])", "y"),
-        ("subst(x^2 + x, [^x^2 => y, ^x => 3])", "3 + y"),
-        ("subst(f(f(x)), [f(f(^x)) => y, f(^x) => 0])", "y"),
-        ("subst(sin(x) + cos(x) + x, [sin(^x) => y, ^x => 0])", "1 + y"),
+        ("Substitute(f(x) + x, [f(^x) => y, ^x => 0])", "y"),
+        ("Substitute(x^2 + x, [^x^2 => y, ^x => 3])", "3 + y"),
+        ("Substitute(f(f(x)), [f(f(^x)) => y, f(^x) => 0])", "y"),
+        ("Substitute(Sin(x) + Cos(x) + x, [Sin(^x) => y, ^x => 0])", "1 + y"),
     ];
     for (src, expected) in cases {
         assert_eq!(run(&format!("sym f, x, y; {src}")), expected, "{src}");
@@ -901,11 +901,11 @@ fn subst_matches_compound_targets_before_subexpressions() {
 #[test]
 fn head_by_name_resolves_to_symbol_even_if_interned_earlier() {
     assert_eq!(
-        run("let e = with_head([1], \"f\"); sym f; [e == f(1), with_head(f(1), head(f(1))) == f(1)]"),
+        run("let e = WithHead([1], \"f\"); sym f; [e == f(1), WithHead(f(1), Head(f(1))) == f(1)]"),
         "[false, true]"
     );
     assert_eq!(
-        run("sym f, t; [free_of(f(t), f), contains(f(t), f), symbols(f(t))]"),
+        run("sym f, t; [FreeOf(f(t), f), Contains(f(t), f), Symbols(f(t))]"),
         "[false, true, [t]]"
     );
 }
@@ -935,37 +935,37 @@ fn add_patterns_fold_numeric_literals_and_bigfloat_div_avoids_double_rounding() 
 #[test]
 fn range_and_linspace_handle_equal_bounds_tiny_steps_and_extreme_exponents() {
     within_seconds(10, || {
-        assert_eq!(run("range(1.0, 1.0, step: 1e-20)"), "[1.0]");
+        assert_eq!(run("Range(1.0, 1.0, step: 1e-20)"), "[1.0]");
         assert_eq!(
-            run("range(bf(1, 53), bf(1, 53), step: bf(\"1e-100\", 53))"),
+            run("Range(BigFloat(1, 53), BigFloat(1, 53), step: BigFloat(\"1e-100\", 53))"),
             "[1.0]"
         );
         assert_eq!(
-            run("range(bf(1, 53), bf(1, 200) + bf(\"1e-50\", 200), step: bf(\"1e-55\", 200))"),
+            run("Range(BigFloat(1, 53), BigFloat(1, 200) + BigFloat(\"1e-50\", 200), step: BigFloat(\"1e-55\", 200))"),
             "[1.0]"
         );
         assert_eq!(
-            run_err("range(bf(1, 53), bf(2, 53), step: bf(\"1e-100\", 53))"),
+            run_err("Range(BigFloat(1, 53), BigFloat(2, 53), step: BigFloat(\"1e-100\", 53))"),
             RuntimeError::Eval(EvalError::SizeLimitExceeded { max: MAX_LIST_LEN })
         );
         assert_eq!(
-            run("linspace(0.0, 10^(-400), 3)"),
+            run("LinearSpace(0.0, 10^(-400), 3)"),
             "[0.0, 5.0e-401, 1.0e-400]"
         );
         assert_eq!(
-            run("linspace(0.0, 10^400, 3)"),
+            run("LinearSpace(0.0, 10^400, 3)"),
             "[0.0, 5.0e399, 1.0e400]"
         );
         assert_eq!(
-            run("range(0.0, 3*10^(-400), step: 10^(-400))"),
+            run("Range(0.0, 3*10^(-400), step: 10^(-400))"),
             "[0.0, 1.0e-400, 2.0e-400, 3.0e-400]"
         );
         assert_eq!(
-            run("linspace(-1e308, 1e308, 3) == [-1e308, 0.0, 1e308]"),
+            run("LinearSpace(-1e308, 1e308, 3) == [-1e308, 0.0, 1e308]"),
             "true"
         );
         assert_eq!(
-            run("range(-1e308, 1e308, step: 1.5e308) == [-1e308, 0.5e308]"),
+            run("Range(-1e308, 1e308, step: 1.5e308) == [-1e308, 0.5e308]"),
             "true"
         );
     });
@@ -975,7 +975,7 @@ fn range_and_linspace_handle_equal_bounds_tiny_steps_and_extreme_exponents() {
 fn flatten_on_shared_dag_enforces_size_limit_quickly() {
     within_seconds(10, || {
         assert_eq!(
-            run_err("let big = nest(x => [x, x, 0.5], [1], 200); flatten(big)"),
+            run_err("let big = Nest(x => [x, x, 0.5], [1], 200); Flatten(big)"),
             RuntimeError::Eval(EvalError::SizeLimitExceeded { max: MAX_LIST_LEN })
         );
     });
@@ -984,14 +984,14 @@ fn flatten_on_shared_dag_enforces_size_limit_quickly() {
 #[test]
 fn eval_bf_guard_rounding_skips_dead_piecewise_and_compound_indices_reduce() {
     assert_eq!(
-        run("sym f; let s = 1 + 1/2^66; eval_bf(piecewise([Ne(f(s), f(1)) => piecewise([Ne(f(s), f(1)) => 1]), true => 7]), 64)"),
+        run("sym f; let s = 1 + 1/2^66; EvaluateBigFloat(Piecewise([Unequal(f(s), f(1)) => Piecewise([Unequal(f(s), f(1)) => 1]), true => 7]), 64)"),
         "7.0"
     );
     let idx_cases = [
-        ("eval_f64(x[floor(pi) + 1])", "x[4]"),
-        ("eval_f64(x[2*ceil(sqrt(2)) - 1])", "x[3]"),
-        ("eval_bf(x[10^30 + floor(pi)], 53)", "x[1000000000000000000000000000003]"),
-        ("eval_f64(x[piecewise([Lt(pi, 3) => ln(-1), true => 2])])", "x[2]"),
+        ("EvaluateFloat64(x[Floor(Pi) + 1])", "x[4]"),
+        ("EvaluateFloat64(x[2*Ceiling(Sqrt(2)) - 1])", "x[3]"),
+        ("EvaluateBigFloat(x[10^30 + Floor(Pi)], 53)", "x[1000000000000000000000000000003]"),
+        ("EvaluateFloat64(x[Piecewise([Less(Pi, 3) => Ln(-1), true => 2])])", "x[2]"),
     ];
     for (src, expected) in idx_cases {
         assert_eq!(run(&format!("sym x; {src}")), expected, "{src}");
@@ -1001,15 +1001,15 @@ fn eval_bf_guard_rounding_skips_dead_piecewise_and_compound_indices_reduce() {
 #[test]
 fn tabulated_and_reshaped_rulesets_and_single_chunk_matrices_stay_packed() {
     assert_eq!(
-        run("let M = tabulate([2, 2], (i, j) => (x => x + i + j)); M[1](10)"),
+        run("let M = Tabulate([2, 2], (i, j) => (x => x + i + j)); M[1](10)"),
         "12"
     );
     assert_eq!(
-        run("let M = reshape([1 => \"a\", 2 => \"b\", 3 => \"c\", 4 => \"d\"], [2, 2]); [M[1](2), M[2](4)]"),
+        run("let M = Reshape([1 => \"a\", 2 => \"b\", 3 => \"c\", 4 => \"d\"], [2, 2]); [M[1](2), M[2](4)]"),
         "[\"b\", \"d\"]"
     );
     assert_eq!(
-        run("transpose(chunk([1, 2, 3], 5))"),
+        run("Transpose(Chunk([1, 2, 3], 5))"),
         "[[1], [2], [3]]"
     );
 

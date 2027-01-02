@@ -362,7 +362,7 @@ impl CompiledGuard {
                         Ok(if *negated { !has } else { has })
                     }
                     _ => Err(EvalError::TypeError(
-                        "`contains` / `free_of` second argument must evaluate to a symbol",
+                        "`Contains` / `FreeOf` second argument must evaluate to a symbol",
                     )),
                 }
             }
@@ -1246,6 +1246,7 @@ pub struct CompiledRule {
     pub id: RuleId,
     pub name: String,
     pub is_concrete_subst: bool,
+    pub(crate) spec: Rule,
     pub(crate) sig: RuleSignature,
     pub(crate) slot_names: HashMap<String, Slot>,
     pub(crate) prog: MatchProgram,
@@ -1399,11 +1400,13 @@ impl CompiledRule {
 
         let rhs = compiler.compile_rhs_checked(&spec.rhs, None)?;
         let slot_names = compiler.slot_names;
+        let name = spec.name.clone();
 
         Ok(Self {
             id,
-            name: spec.name,
+            name,
             is_concrete_subst,
+            spec,
             sig,
             slot_names,
             prog,

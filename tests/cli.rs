@@ -9,7 +9,7 @@ fn cardinal_bin() -> &'static str {
 }
 
 #[test]
-fn cli_eval_inline_pure_last_value_and_empty_declaration_output() {
+fn cli_eval_inline_pure_last_value_full_form_and_empty_declaration_output() {
     let out = Command::new(cardinal_bin())
         .args(["-e", "sym x; 2(x + 1) + 3x - 2"])
         .output()
@@ -17,6 +17,18 @@ fn cli_eval_inline_pure_last_value_and_empty_declaration_output() {
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(String::from_utf8_lossy(&out.stdout), "5*x\n");
     assert!(out.stderr.is_empty());
+
+    // `--full-form` emits zero-sugar canonical M-expression:
+    let ff_out = Command::new(cardinal_bin())
+        .args(["--full-form", "-e", "sym x; 1/3 - 2x^2"])
+        .output()
+        .expect("run cardinal --full-form -e");
+    assert_eq!(ff_out.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&ff_out.stdout),
+        "Add(Rational(1, 3), Multiply(-2, Power(x, 2)))\n"
+    );
+    assert!(ff_out.stderr.is_empty());
 
     // Ending in a declaration produces empty stdout:
     let decl_only = Command::new(cardinal_bin())
@@ -27,11 +39,11 @@ fn cli_eval_inline_pure_last_value_and_empty_declaration_output() {
     assert!(decl_only.stdout.is_empty());
     assert!(decl_only.stderr.is_empty());
 
-    // Arbitrary-precision `eval_bf` through CLI:
+    // Arbitrary-precision `EvaluateBigFloat` through CLI:
     let bf_out = Command::new(cardinal_bin())
-        .args(["-e", "eval_bf(pi, digits: 30)"])
+        .args(["-e", "EvaluateBigFloat(Pi, digits: 30)"])
         .output()
-        .expect("run cardinal -e eval_bf");
+        .expect("run cardinal -e EvaluateBigFloat");
     assert_eq!(bf_out.status.code(), Some(0));
     assert_eq!(
         String::from_utf8_lossy(&bf_out.stdout),
@@ -47,14 +59,14 @@ fn cli_file_and_piped_stdin_execution() {
     ));
     let source = "\
 sym x
-fn diff = [
-  (c, v)     => 0                       where is_sym(v) && free_of(c, v),
-  (v, v)     => 1                       where is_sym(v),
-  (u + w, v) => diff(u, v) + diff(w, v) where is_sym(v),
-  (u * w, v) => diff(u, v) * w + u * diff(w, v) where is_sym(v),
-  (u^n, v)   => n * u^(n - 1) * diff(u, v) where is_sym(v) && is_int_lit(n),
+fn Diff = [
+  (c, v)     => 0                       where IsSymbol(v) && FreeOf(c, v),
+  (v, v)     => 1                       where IsSymbol(v),
+  (u + w, v) => Diff(u, v) + Diff(w, v) where IsSymbol(v),
+  (u * w, v) => Diff(u, v) * w + u * Diff(w, v) where IsSymbol(v),
+  (u^n, v)   => n * u^(n - 1) * Diff(u, v) where IsSymbol(v) && IsInteger(n),
 ]
-x^4 + 3x^2 | diff(_, x) | subst(_, ^x => 2)
+x^4 + 3x^2 | Diff(_, x) | Substitute(_, ^x => 2)
 ";
     fs::write(&script_path, source).expect("write temp .cdl script");
 
@@ -79,7 +91,7 @@ x^4 + 3x^2 | diff(_, x) | subst(_, ^x => 2)
         .stdin
         .as_mut()
         .unwrap()
-        .write_all(b"1..5 | map(_, k => k^3)\n")
+        .write_all(b"1..5 | Map(_, k => k^3)\n")
         .expect("write to stdin");
     let piped_out = child.wait_with_output().expect("wait piped cardinal");
     assert_eq!(piped_out.status.code(), Some(0));
@@ -145,8 +157,8 @@ fn cli_doc_index_category_symbol_and_unknown_suggestions() {
     assert_eq!(idx_out.status.code(), Some(0));
     let idx_txt = String::from_utf8_lossy(&idx_out.stdout);
     assert!(idx_txt.contains("Syntax, Bindings & Operators"));
-    assert!(idx_txt.contains("real_digits"));
-    assert!(idx_txt.contains("join"));
+    assert!(idx_txt.contains("RealDigits"));
+    assert!(idx_txt.contains("Join"));
 
     // 2. `cardinal --doc sequences` lists the category:
     let cat_out = Command::new(cardinal_bin())
@@ -155,17 +167,18 @@ fn cli_doc_index_category_symbol_and_unknown_suggestions() {
         .unwrap();
     assert_eq!(cat_out.status.code(), Some(0));
     let cat_txt = String::from_utf8_lossy(&cat_out.stdout);
-    assert!(cat_txt.contains("pad_left"));
-    assert!(cat_txt.contains("from_bytes"));
+    assert!(cat_txt.contains("PadLeft"));
+    assert!(cat_txt.contains("FromBytes"));
+    assert!(cat_txt.contains("FullForm"));
 
-    // 3. `cardinal --doc real_digits` and `cardinal --doc =>` print full reference cards:
+    // 3. `cardinal --doc RealDigits` and `cardinal --doc =>` print full reference cards:
     let fn_out = Command::new(cardinal_bin())
-        .args(["--doc", "real_digits"])
+        .args(["--doc", "RealDigits"])
         .output()
         .unwrap();
     assert_eq!(fn_out.status.code(), Some(0));
     let fn_txt = String::from_utf8_lossy(&fn_out.stdout);
-    assert!(fn_txt.contains("real_digits(x, len, base: 10, at: exp - 1)"));
+    assert!(fn_txt.contains("RealDigits(x, length, base: 10, at: exp - 1)"));
     assert!(fn_txt.contains("See also:"));
 
     let op_out = Command::new(cardinal_bin())
@@ -177,11 +190,11 @@ fn cli_doc_index_category_symbol_and_unknown_suggestions() {
 
     // 4. Unknown topic prints suggestion on stderr and exits with code 2:
     let miss_out = Command::new(cardinal_bin())
-        .args(["--doc", "real_dig"])
+        .args(["--doc", "RealDig"])
         .output()
         .unwrap();
     assert_eq!(miss_out.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&miss_out.stderr).contains("did you mean: real_digits"));
+    assert!(String::from_utf8_lossy(&miss_out.stderr).contains("did you mean: RealDigits"));
 }
 
 #[test]

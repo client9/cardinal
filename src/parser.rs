@@ -267,10 +267,12 @@ impl Parser {
         match &self.peek().kind {
             TokenKind::Let => self.parse_let_decl(),
             TokenKind::Sym => self.parse_sym_decl(),
-            TokenKind::Fn => self.parse_fn_decl(false, self.peek().span),
-            TokenKind::Pub => {
-                let pub_tok = self.advance();
-                self.parse_fn_decl(true, pub_tok.span)
+            TokenKind::Fn => self.parse_fn_decl(),
+            TokenKind::Import => {
+                let import_tok = self.advance();
+                Err(CompileError::ImportNotSupportedYet {
+                    span: import_tok.span,
+                })
             }
             _ => {
                 let expr = self.parse_expr_bp(BP_NONE)?;
@@ -319,9 +321,9 @@ impl Parser {
         Ok(Stmt::Sym { bindings, span })
     }
 
-    fn parse_fn_decl(&mut self, is_pub: bool, start_span: Span) -> Result<Stmt, CompileError> {
+    fn parse_fn_decl(&mut self) -> Result<Stmt, CompileError> {
         let fn_tok = self.expect_kind(&TokenKind::Fn, "`fn`")?;
-        let begin = if is_pub { start_span } else { fn_tok.span };
+        let begin = fn_tok.span;
         let name = self.expect_ident("function name after `fn`")?;
 
         if self.at(&TokenKind::LParen) {
@@ -329,7 +331,6 @@ impl Parser {
             self.expect_kind(&TokenKind::FatArrow, "`=>` after function parameter list")?;
             let (body, guard, end_span) = self.parse_rule_body()?;
             Ok(Stmt::Fn(FnDecl {
-                is_pub,
                 name,
                 def: FnDef::SingleClause {
                     params,
@@ -342,7 +343,6 @@ impl Parser {
             let expr = self.parse_expr_bp(BP_NONE)?;
             let span = begin.merge(expr.span);
             Ok(Stmt::Fn(FnDecl {
-                is_pub,
                 name,
                 def: FnDef::Expr(Box::new(expr)),
                 span,
@@ -805,9 +805,9 @@ impl Parser {
     }
 
     fn parse_call_suffix(&mut self, callee: Expr) -> Result<Expr, CompileError> {
-        // Check for inline `piecewise([ guard_1 => val_1, ... ])` (`SPEC.md` §6) so branch guards
-        // parse as full expressions (including `<`, `==`, `&&`, `Ge(x, 0)`) in enclosing scope!
-        if matches!(&callee.kind, ExprKind::Ident(name) if name == "piecewise")
+        // Check for inline `Piecewise([ guard_1 => val_1, ... ])` (`SPEC.md` §6) so branch guards
+        // parse as full expressions (including `<`, `==`, `&&`, `GreaterEqual(x, 0)`) in enclosing scope!
+        if matches!(&callee.kind, ExprKind::Ident(name) if name == "Piecewise")
             && self.peek().kind == TokenKind::LParen
             && self.peek_at(1).kind == TokenKind::LBracket
         {
@@ -912,7 +912,7 @@ impl Parser {
             return Ok(None);
         }
 
-        // Committed to `piecewise([ guard => val, ... ])` syntax!
+        // Committed to `Piecewise([ guard => val, ... ])` syntax!
         let res = (|| {
             let first_val = self.parse_expr_bp(BP_NONE)?;
             let mut arms = vec![(first_cond, first_val)];
@@ -922,13 +922,13 @@ impl Parser {
                     break;
                 }
                 let cond = self.parse_expr_bp(BP_PIPE)?;
-                self.expect_kind(&TokenKind::FatArrow, "`=>` in `piecewise` branch")?;
+                self.expect_kind(&TokenKind::FatArrow, "`=>` in `Piecewise` branch")?;
                 let val = self.parse_expr_bp(BP_NONE)?;
                 arms.push((cond, val));
             }
 
-            self.expect_kind(&TokenKind::RBracket, "`]` closing `piecewise` branch list")?;
-            let close = self.expect_kind(&TokenKind::RParen, "`)` closing `piecewise(...)`")?;
+            self.expect_kind(&TokenKind::RBracket, "`]` closing `Piecewise` branch list")?;
+            let close = self.expect_kind(&TokenKind::RParen, "`)` closing `Piecewise(...)`")?;
             Ok(Some(Expr::new(
                 ExprKind::Piecewise(arms),
                 callee.span.merge(close.span),
@@ -1204,7 +1204,7 @@ fn expr_to_pat(expr: Expr) -> Result<PatAst, CompileError> {
             | BinaryOp::Le
             | BinaryOp::Gt
             | BinaryOp::Ge => Err(CompileError::InvalidPattern {
-                reason: "concrete comparison operators cannot appear in a pattern; use `Eq(a, b)`..`Ge(a, b)` for symbolic relations or move comparisons to `where`",
+                reason: "concrete comparison operators cannot appear in a pattern; use `Equal(a, b)`..`GreaterEqual(a, b)` for symbolic relations or move comparisons to `where`",
                 span,
             }),
             BinaryOp::And | BinaryOp::Or => Err(CompileError::InvalidPattern {
@@ -1269,10 +1269,7 @@ fn expr_to_pat(expr: Expr) -> Result<PatAst, CompileError> {
             }
             Ok(PatAst::new(PatAstKind::List(pats), span))
         }
-        ExprKind::End => Err(CompileError::InvalidPattern {
-            reason: "`end` cannot be used in a pattern",
-            span,
-        }),
+        ExprKind::End => Ok(PatAst::new(PatAstKind::End, span)),
         ExprKind::Field { .. } => Err(CompileError::InvalidPattern {
             reason: "field access `.field` cannot appear in a pattern",
             span,

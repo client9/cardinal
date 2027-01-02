@@ -21,9 +21,9 @@ use crate::builtin::call_builtin_impl;
 use crate::matcher::SlotValues;
 use crate::pattern::{CmpOp, Guard, Param, Pat, PatternCompileError, Rhs, Rule, RuleLhs};
 use crate::resolve::{
-    compile_expr, compile_module, LocalId, PreludeId, ResolvedBlock, ResolvedCallArg,
-    ResolvedExpr, ResolvedExprKind, ResolvedModule, ResolvedPat, ResolvedPatHead, ResolvedPatKind,
-    ResolvedRule, ResolvedRuleId, ResolvedRuleLhs, ResolvedStmt, VarRef,
+    compile_expr, compile_module, is_exported_ident, LocalId, PreludeId, ResolvedBlock,
+    ResolvedCallArg, ResolvedExpr, ResolvedExprKind, ResolvedModule, ResolvedPat, ResolvedPatHead,
+    ResolvedPatKind, ResolvedRule, ResolvedRuleId, ResolvedRuleLhs, ResolvedStmt, VarRef,
 };
 use crate::stack::with_large_stack;
 use crate::tensor::IndexArg;
@@ -78,8 +78,8 @@ pub struct ModuleEvalOutput {
     pub last_value: Option<Value>,
     /// Top-level lexical bindings (`let`, `sym`, `fn`) mapped by identifier name.
     pub bindings: HashMap<String, Value>,
-    /// Subset of top-level `pub fn` exports mapped by identifier name.
-    pub pub_exports: HashMap<String, Value>,
+    /// Subset of top-level Go-style uppercase-initial declarations (`let`, `sym`, `fn`).
+    pub exports: HashMap<String, Value>,
     /// Static compiler warnings (e.g., `CompileWarning::PatternShadowsSymbol`).
     pub warnings: Vec<CompileWarning>,
 }
@@ -164,7 +164,7 @@ impl Evaluator {
         self.error_span = None;
         let mut last_value = None;
         let mut bindings = HashMap::new();
-        let mut pub_exports = HashMap::new();
+        let mut exports = HashMap::new();
 
         for stmt in &module.stmts {
             let stmt_span = match stmt {
@@ -180,6 +180,9 @@ impl Evaluator {
                     let val = self.eval_resolved_expr(arena, value)?;
                     self.env.locals.insert(*id, LocalBinding::Val(val));
                     bindings.insert(name.clone(), val);
+                    if is_exported_ident(name) {
+                        exports.insert(name.clone(), val);
+                    }
                     last_value = None;
                     Ok(())
                 }
@@ -188,21 +191,23 @@ impl Evaluator {
                         let sym_val = arena.decl_sym(d.name.clone(), d.domain);
                         self.env.locals.insert(d.id, LocalBinding::Val(sym_val));
                         bindings.insert(d.name.clone(), sym_val);
+                        if is_exported_ident(&d.name) {
+                            exports.insert(d.name.clone(), sym_val);
+                        }
                     }
                     last_value = None;
                     Ok(())
                 }
                 ResolvedStmt::Fn {
                     id,
-                    is_pub,
                     name,
                     value,
                     ..
                 } => {
                     let callable = self.eval_fn_binding(arena, *id, name, value)?;
                     bindings.insert(name.clone(), callable);
-                    if *is_pub {
-                        pub_exports.insert(name.clone(), callable);
+                    if is_exported_ident(name) {
+                        exports.insert(name.clone(), callable);
                     }
                     last_value = None;
                     Ok(())
@@ -222,7 +227,7 @@ impl Evaluator {
         Ok(ModuleEvalOutput {
             last_value,
             bindings,
-            pub_exports,
+            exports,
             warnings: Vec::new(),
         })
     }
@@ -298,9 +303,6 @@ impl Evaluator {
         match pid {
             PreludeId::Builtin(bid) => Value::Builtin(bid),
             PreludeId::Pi => arena.pi(),
-            PreludeId::RangeHead => Value::Builtin(BuiltinId::RANGE),
-            PreludeId::IndexHead => arena.intern_str("Index"),
-            PreludeId::ListHead => arena.intern_str("List"),
         }
     }
 
@@ -375,8 +377,10 @@ impl Evaluator {
                 let tv = self.eval_resolved_expr(arena, target)?;
                 match field.as_str() {
                     "head" => Ok(call_builtin_impl(arena, BuiltinId::HEAD, &[tv], &[])?),
-                    "args" => Ok(call_builtin_impl(arena, BuiltinId::ARGS, &[tv], &[])?),
-                    "kwargs" => Ok(call_builtin_impl(arena, BuiltinId::KWARGS, &[tv], &[])?),
+                    "arguments" => Ok(call_builtin_impl(arena, BuiltinId::ARGS, &[tv], &[])?),
+                    "keywordArguments" => {
+                        Ok(call_builtin_impl(arena, BuiltinId::KWARGS, &[tv], &[])?)
+                    }
                     other => Err(RuntimeError::Eval(EvalError::UnknownField {
                         field: other.to_string(),
                     })),
@@ -465,29 +469,30 @@ impl Evaluator {
         callee: &ResolvedExpr,
         args: &[ResolvedCallArg],
     ) -> Result<Value, RuntimeError> {
-        // Structural constructor fast-paths for `Index(...)` and `List(...)` prelude heads:
-        if let ResolvedExprKind::Var(VarRef::Prelude(pid)) = &callee.kind {
-            match pid {
-                PreludeId::IndexHead => {
-                    let (pos_vals, kw_vals) = self.eval_call_args(arena, args)?;
-                    if let Some((k, _)) = kw_vals.first() {
-                        return Err(RuntimeError::Eval(EvalError::UnknownKeywordArg {
-                            key: arena.resolve_key(*k).to_string(),
-                        }));
-                    }
-                    return Ok(arena.app(HeadId::INDEX, pos_vals)?);
+        // Structural constructor fast-path for `Index(target, i1, ...)` so `end` and `Range`
+        // zero-copy slices behave identically to `target[i1, ...]`:
+        if matches!(
+            callee.kind,
+            ResolvedExprKind::Var(VarRef::Prelude(PreludeId::Builtin(BuiltinId::INDEX)))
+        ) {
+            for a in args {
+                if let Some(kname) = &a.name {
+                    return Err(RuntimeError::Eval(EvalError::UnknownKeywordArg {
+                        key: kname.clone(),
+                    }));
                 }
-                PreludeId::ListHead => {
-                    let (pos_vals, kw_vals) = self.eval_call_args(arena, args)?;
-                    if let Some((k, _)) = kw_vals.first() {
-                        return Err(RuntimeError::Eval(EvalError::UnknownKeywordArg {
-                            key: arena.resolve_key(*k).to_string(),
-                        }));
-                    }
-                    return Ok(arena.make_list(pos_vals));
-                }
-                _ => {}
             }
+            if args.len() < 2 {
+                return Err(RuntimeError::Eval(EvalError::ArityMismatch {
+                    callable: "Index".to_string(),
+                    expected_min: 2,
+                    expected_max: None,
+                    found: args.len(),
+                }));
+            }
+            let axis_exprs: Vec<ResolvedExpr> =
+                args[1..].iter().map(|a| a.value.clone()).collect();
+            return self.eval_index(arena, &args[0].value, &axis_exprs);
         }
 
         let callee_val = self.eval_resolved_expr(arena, callee)?;
@@ -561,13 +566,13 @@ impl Evaluator {
                 let stop = self.eval_resolved_expr(arena, rhs)?;
                 Ok(IndexArg::Range { start, stop })
             }
-            // Direct `range(start, stop, step: s)` in `[...]` -> `IndexArg::SteppedRange` (`SPEC.md` §4.2)
+            // Direct `Range(start, stop, step: s)` in `[...]` -> `IndexArg::SteppedRange` (`SPEC.md` §4.2)
             ResolvedExprKind::Call { callee, args }
                 if matches!(
                     callee.kind,
-                    ResolvedExprKind::Var(VarRef::Prelude(
-                        PreludeId::Builtin(BuiltinId::RANGE) | PreludeId::RangeHead
-                    ))
+                    ResolvedExprKind::Var(VarRef::Prelude(PreludeId::Builtin(
+                        BuiltinId::RANGE
+                    )))
                 ) =>
             {
                 let (pos_vals, kw_vals) = self.eval_call_args(arena, args)?;
@@ -586,22 +591,29 @@ impl Evaluator {
                     || (pos_vals.len() == 3 && kw_step.is_some())
                 {
                     return Err(RuntimeError::Eval(EvalError::ArityMismatch {
-                        callable: "range".to_string(),
+                        callable: "Range".to_string(),
                         expected_min: 2,
                         expected_max: Some(3),
                         found: pos_vals.len(),
                     }));
                 }
-                let step = if pos_vals.len() == 3 {
-                    pos_vals[2]
+                let step = if pos_vals.len() == 3 && kw_step.is_none() {
+                    Some(pos_vals[2])
                 } else {
-                    kw_step.unwrap_or(Value::Int(1))
+                    kw_step
                 };
-                Ok(IndexArg::SteppedRange {
-                    start: pos_vals[0],
-                    stop: pos_vals[1],
-                    step,
-                })
+                if let Some(s) = step {
+                    Ok(IndexArg::SteppedRange {
+                        start: pos_vals[0],
+                        stop: pos_vals[1],
+                        step: s,
+                    })
+                } else {
+                    Ok(IndexArg::Range {
+                        start: pos_vals[0],
+                        stop: pos_vals[1],
+                    })
+                }
             }
             _ => {
                 let scalar = self.eval_resolved_expr(arena, arg_expr)?;
@@ -621,7 +633,7 @@ impl Evaluator {
     ) -> Result<Value, RuntimeError> {
         if arms.is_empty() {
             return Err(RuntimeError::Eval(EvalError::DomainError(
-                "`piecewise` requires at least one `guard => value` branch",
+                "`Piecewise` requires at least one `guard => value` branch",
             )));
         }
 
@@ -630,7 +642,7 @@ impl Evaluator {
             let cond_val = self.eval_resolved_expr(arena, cond_expr)?;
             match cond_val {
                 Value::Bool(false) => {
-                    // Dead branch: do NOT evaluate `val_expr` (so `piecewise([Ne(x, 0) => 1/x, true => 0])` at `x = 0` is safe!).
+                    // Dead branch: do NOT evaluate `val_expr` (so `Piecewise([Unequal(x, 0) => 1/x, true => 0])` at `x = 0` is safe!).
                     continue;
                 }
                 Value::Bool(true) => {
@@ -647,7 +659,7 @@ impl Evaluator {
                 }
                 _ => {
                     return Err(RuntimeError::Eval(EvalError::TypeError(
-                        "`piecewise` branch condition must evaluate to `Bool` or a symbolic relation",
+                        "`Piecewise` branch condition must evaluate to `Bool` or a symbolic relation",
                     )));
                 }
             }
@@ -723,6 +735,7 @@ impl Evaluator {
             ResolvedPatKind::Bool(b) => Ok(Pat::Lit(Value::Bool(*b))),
             ResolvedPatKind::Str(s) => Ok(Pat::Lit(arena.intern_str(s))),
             ResolvedPatKind::Rest(opt) => Ok(Pat::Rest(opt.as_ref().map(|(_, n)| n.clone()))),
+            ResolvedPatKind::End => Ok(Pat::app(HeadId::END, Vec::new())),
             ResolvedPatKind::Add(items) => {
                 let mut out = Vec::with_capacity(items.len());
                 for it in items {
@@ -761,10 +774,28 @@ impl Evaluator {
                 }
 
                 match head {
+                    ResolvedPatHead::Builtin(HeadId::POW) => {
+                        if let Some((kid, _)) = r_kwargs.first() {
+                            return Err(RuntimeError::Eval(EvalError::UnknownKeywordArg {
+                                key: arena.resolve_key(*kid).to_string(),
+                            }));
+                        }
+                        if r_args.len() != 2 {
+                            return Err(RuntimeError::Eval(EvalError::ArityError {
+                                head: "Power",
+                                expected: 2,
+                                found: r_args.len(),
+                            }));
+                        }
+                        let mut it = r_args.into_iter();
+                        let b = it.next().unwrap();
+                        let e = it.next().unwrap();
+                        canonical_pow_pat(arena, b, e)
+                    }
                     ResolvedPatHead::Builtin(hid) => {
                         Ok(Pat::app_with_kwargs(*hid, r_args, r_kwargs))
                     }
-                    ResolvedPatHead::NamedIntrinsic("sqrt") => {
+                    ResolvedPatHead::NamedIntrinsic("Sqrt") => {
                         if let Some((kid, _)) = r_kwargs.first() {
                             return Err(RuntimeError::Eval(EvalError::UnknownKeywordArg {
                                 key: arena.resolve_key(*kid).to_string(),
@@ -772,7 +803,7 @@ impl Evaluator {
                         }
                         if r_args.len() != 1 {
                             return Err(RuntimeError::Eval(EvalError::ArityError {
-                                head: "sqrt",
+                                head: "Sqrt",
                                 expected: 1,
                                 found: r_args.len(),
                             }));
@@ -780,6 +811,115 @@ impl Evaluator {
                         let base = r_args.pop().unwrap();
                         let half = arena.rational(1, 2)?;
                         canonical_pow_pat(arena, base, Pat::Lit(half))
+                    }
+                    ResolvedPatHead::NamedIntrinsic("Negate") => {
+                        if let Some((kid, _)) = r_kwargs.first() {
+                            return Err(RuntimeError::Eval(EvalError::UnknownKeywordArg {
+                                key: arena.resolve_key(*kid).to_string(),
+                            }));
+                        }
+                        if r_args.len() != 1 {
+                            return Err(RuntimeError::Eval(EvalError::ArityError {
+                                head: "Negate",
+                                expected: 1,
+                                found: r_args.len(),
+                            }));
+                        }
+                        let inner = r_args.pop().unwrap();
+                        canonical_mul_pat(arena, vec![Pat::Lit(Value::Int(-1)), inner])
+                    }
+                    ResolvedPatHead::NamedIntrinsic("Subtract") => {
+                        if let Some((kid, _)) = r_kwargs.first() {
+                            return Err(RuntimeError::Eval(EvalError::UnknownKeywordArg {
+                                key: arena.resolve_key(*kid).to_string(),
+                            }));
+                        }
+                        if r_args.len() == 1 {
+                            let inner = r_args.pop().unwrap();
+                            canonical_mul_pat(arena, vec![Pat::Lit(Value::Int(-1)), inner])
+                        } else if r_args.len() == 2 {
+                            let mut it = r_args.into_iter();
+                            let a = it.next().unwrap();
+                            let b = it.next().unwrap();
+                            let neg_b = canonical_mul_pat(arena, vec![Pat::Lit(Value::Int(-1)), b])?;
+                            canonical_add_pat(arena, vec![a, neg_b])
+                        } else {
+                            Err(RuntimeError::Eval(EvalError::ArityMismatch {
+                                callable: "Subtract".to_string(),
+                                expected_min: 1,
+                                expected_max: Some(2),
+                                found: r_args.len(),
+                            }))
+                        }
+                    }
+                    ResolvedPatHead::NamedIntrinsic("Divide") => {
+                        if let Some((kid, _)) = r_kwargs.first() {
+                            return Err(RuntimeError::Eval(EvalError::UnknownKeywordArg {
+                                key: arena.resolve_key(*kid).to_string(),
+                            }));
+                        }
+                        if r_args.len() != 2 {
+                            return Err(RuntimeError::Eval(EvalError::ArityError {
+                                head: "Divide",
+                                expected: 2,
+                                found: r_args.len(),
+                            }));
+                        }
+                        let mut it = r_args.into_iter();
+                        let a = it.next().unwrap();
+                        let b = it.next().unwrap();
+                        let inv_b = canonical_pow_pat(arena, b, Pat::Lit(Value::Int(-1)))?;
+                        canonical_mul_pat(arena, vec![a, inv_b])
+                    }
+                    ResolvedPatHead::NamedIntrinsic("Rational") => {
+                        if let Some((kid, _)) = r_kwargs.first() {
+                            return Err(RuntimeError::Eval(EvalError::UnknownKeywordArg {
+                                key: arena.resolve_key(*kid).to_string(),
+                            }));
+                        }
+                        if r_args.len() != 2 {
+                            return Err(RuntimeError::Eval(EvalError::ArityError {
+                                head: "Rational",
+                                expected: 2,
+                                found: r_args.len(),
+                            }));
+                        }
+                        match (&r_args[0], &r_args[1]) {
+                            (Pat::Lit(na), Pat::Lit(nb))
+                                if na.is_exact_integer() && nb.is_exact_integer() =>
+                            {
+                                Ok(Pat::Lit(arena.div(*na, *nb)?))
+                            }
+                            _ => Err(RuntimeError::Eval(EvalError::TypeError(
+                                "`Rational` in a pattern expects two concrete integer literals",
+                            ))),
+                        }
+                    }
+                    ResolvedPatHead::NamedIntrinsic("BigFloat") => {
+                        let mut pos_vals = Vec::with_capacity(r_args.len());
+                        for p in &r_args {
+                            match p {
+                                Pat::Lit(v) => pos_vals.push(*v),
+                                _ => {
+                                    return Err(RuntimeError::Eval(EvalError::TypeError(
+                                        "`BigFloat` in a pattern expects concrete literal arguments",
+                                    )))
+                                }
+                            }
+                        }
+                        let mut kw_vals = Vec::with_capacity(r_kwargs.len());
+                        for (kid, kp) in &r_kwargs {
+                            match kp {
+                                Pat::Lit(v) => kw_vals.push((*kid, *v)),
+                                _ => {
+                                    return Err(RuntimeError::Eval(EvalError::TypeError(
+                                        "`BigFloat` in a pattern expects concrete literal arguments",
+                                    )))
+                                }
+                            }
+                        }
+                        let bf_val = call_builtin_impl(arena, BuiltinId::BF, &pos_vals, &kw_vals)?;
+                        Ok(Pat::Lit(bf_val))
                     }
                     ResolvedPatHead::NamedIntrinsic(other) => {
                         let hid = arena.intern_head(other);
@@ -846,7 +986,7 @@ impl Evaluator {
                 VarRef::PatSlot { rule_id, name, .. } if *rule_id == current_rule_id => {
                     Some(Rhs::Var(name.clone()))
                 }
-                VarRef::Prelude(PreludeId::IndexHead | PreludeId::ListHead) => None,
+                VarRef::Prelude(PreludeId::Builtin(BuiltinId::INDEX)) => None,
                 VarRef::Prelude(pid) => Some(Rhs::Lit(self.resolve_prelude_value(arena, *pid))),
                 VarRef::Local { id, .. } => match self.env.locals.get(id)? {
                     LocalBinding::Val(v) => Some(Rhs::Lit(*v)),
@@ -883,9 +1023,7 @@ impl Evaluator {
             ResolvedExprKind::Call { callee, args } => {
                 if matches!(
                     callee.kind,
-                    ResolvedExprKind::Var(VarRef::Prelude(
-                        PreludeId::IndexHead | PreludeId::ListHead
-                    ))
+                    ResolvedExprKind::Var(VarRef::Prelude(PreludeId::Builtin(BuiltinId::INDEX)))
                 ) {
                     return None;
                 }
@@ -988,7 +1126,7 @@ impl Evaluator {
                             if rule_id == current_rule_id {
                                 match bid {
                                     BuiltinId::IS_NUMBER => return Guard::IsNumber(name.clone()),
-                                    BuiltinId::IS_INT_LIT | BuiltinId::IS_EXACT_INT => {
+                                    BuiltinId::IS_INTEGER => {
                                         return Guard::IsExactInt(name.clone())
                                     }
                                     BuiltinId::IS_RATIONAL => {
@@ -1423,7 +1561,8 @@ fn collect_pinned_slots_mask(pat: &ResolvedPat, target_rule_id: ResolvedRuleId) 
         | ResolvedPatKind::BigFloat(_)
         | ResolvedPatKind::Bool(_)
         | ResolvedPatKind::Str(_)
-        | ResolvedPatKind::Rest(_) => 0,
+        | ResolvedPatKind::Rest(_)
+        | ResolvedPatKind::End => 0,
     }
 }
 
@@ -1452,24 +1591,24 @@ mod tests {
     fn stage4_required_v04_pipes_placeholders_and_zero_copy_slicing() {
         let mut arena = DagArena::new();
 
-        // 1. `x | sin | exp` and `expr | diff(_, t) | subst(_, ^t => 0.5)` (`ARCHITECTURE_HANDOFF.md` §7.3)
+        // 1. `x | Sin | Exp` and `expr | Diff(_, t) | Substitute(_, ^t => 0.5)` (`ARCHITECTURE_HANDOFF.md` §7.3)
         let out = eval_module(
             &mut arena,
             "\
             sym x, t
-            pub fn diff = [
-              (c, v)      => 0                               where is_sym(v) && free_of(c, v),
-              (v, v)      => 1                               where is_sym(v),
-              (u + w, v)  => diff(u, v) + diff(w, v)         where is_sym(v),
-              (u * w, v)  => diff(u, v) * w + u * diff(w, v) where is_sym(v),
-              (u^n, v)    => n * u^(n - 1) * diff(u, v)      where is_sym(v) && is_int_lit(n),
-              (sin(u), v) => cos(u) * diff(u, v)             where is_sym(v),
+            fn Diff = [
+              (c, v)      => 0                               where IsSymbol(v) && FreeOf(c, v),
+              (v, v)      => 1                               where IsSymbol(v),
+              (u + w, v)  => Diff(u, v) + Diff(w, v)         where IsSymbol(v),
+              (u * w, v)  => Diff(u, v) * w + u * Diff(w, v) where IsSymbol(v),
+              (u^n, v)    => n * u^(n - 1) * Diff(u, v)      where IsSymbol(v) && IsInteger(n),
+              (Sin(u), v) => Cos(u) * Diff(u, v)             where IsSymbol(v),
             ]
-            let p1 = x | sin | exp
+            let p1 = x | Sin | Exp
             let expr = x * t^2 + 3 * t
-            let p2 = expr | diff(_, t) | subst(_, ^t => 1/2)
+            let p2 = expr | Diff(_, t) | Substitute(_, ^t => 1/2)
             let pairs = [[3, 4], [5, 9]]
-            let p3 = pairs | map(_, p => p[1]^2)
+            let p3 = pairs | Map(_, p => p[1]^2)
             let xs = 1..5
             let sub = xs[2..end-1]
             let empty_sub = [10, 20][2..end-1]
@@ -1481,7 +1620,7 @@ mod tests {
         assert!(out.warnings.is_empty());
         assert_eq!(
             arena.format_value(out.bindings["p1"]),
-            "exp(sin(x))"
+            "Exp(Sin(x))"
         );
         // d/dt (x * t^2 + 3 * t) = 2 * x * t + 3; at t = 1/2 -> x + 3 (`3 + x`)
         assert_eq!(arena.format_value(out.bindings["p2"]), "3 + x");
@@ -1506,18 +1645,18 @@ mod tests {
         assert_eq!(child_sb.offset, 1);
         assert_eq!(child_sb.len, 3);
 
-        // Compile-time rejection of nested `_` (`pairs | map(_, _[1]^2)`):
+        // Compile-time rejection of nested `_` (`pairs | Map(_, _[1]^2)`):
         assert!(matches!(
-            eval_module(&mut arena, "let pairs = [[1, 2]]; pairs | map(_, _[1]^2)"),
+            eval_module(&mut arena, "let pairs = [[1, 2]]; pairs | Map(_, _[1]^2)"),
             Err(RuntimeError::Compile(CompileError::NestedPlaceholder { .. }))
         ));
 
-        // N-D strided zero-copy slicing with `range(1, end, step: 2)` & symbolic slice lifting:
+        // N-D strided zero-copy slicing with `Range(1, end, step: 2)` & symbolic slice lifting:
         let nd_out = eval_module(
             &mut arena,
             "\
-            let M = reshape(1..12, [3, 4])
-            let view = M[1..end, range(2, end, step: 2)]
+            let M = Reshape(1..12, [3, 4])
+            let view = M[1..end, Range(2, end, step: 2)]
             let ragged = [[10, 20, 30], [40, 50]][1..end, 2..end]
             sym v, A, n, j
             let sym_1d = v[2..end-1]
@@ -1567,29 +1706,34 @@ mod tests {
         let out = eval_module(
             &mut arena,
             "\
-            sym x, y
+            sym x, y, ExportedSym
+            let ExportedConst = 99
             let pythagorean = [
-              sin(a)^2 + cos(a)^2 => 1,
-              c * sin(a)^2 + c * cos(a)^2 + ..rest => c + rest,
+              Sin(a)^2 + Cos(a)^2 => 1,
+              c * Sin(a)^2 + c * Cos(a)^2 + ..rest => c + rest,
             ]
-            pub fn diff = [
-              (c, v)      => 0                               where is_sym(v) && free_of(c, v),
-              (v, v)      => 1                               where is_sym(v),
-              (u + w, v)  => diff(u, v) + diff(w, v)         where is_sym(v),
-              (u * w, v)  => diff(u, v) * w + u * diff(w, v) where is_sym(v),
-              (u^n, v)    => n * u^(n - 1) * diff(u, v)      where is_sym(v) && is_int_lit(n),
-              (sin(u), v) => cos(u) * diff(u, v)             where is_sym(v),
-              (cos(u), v) => -sin(u) * diff(u, v)            where is_sym(v),
+            fn Diff = [
+              (c, v)      => 0                               where IsSymbol(v) && FreeOf(c, v),
+              (v, v)      => 1                               where IsSymbol(v),
+              (u + w, v)  => Diff(u, v) + Diff(w, v)         where IsSymbol(v),
+              (u * w, v)  => Diff(u, v) * w + u * Diff(w, v) where IsSymbol(v),
+              (u^n, v)    => n * u^(n - 1) * Diff(u, v)      where IsSymbol(v) && IsInteger(n),
+              (Sin(u), v) => Cos(u) * Diff(u, v)             where IsSymbol(v),
+              (Cos(u), v) => -Sin(u) * Diff(u, v)            where IsSymbol(v),
             ]
-            let trig_id = diff(sin(2x)^2 + cos(2x)^2, x)
-            let poly_d = diff(x^3 + 3x^2 - 5x + 7, x)
-            let simp = (5 * sin(3x)^2 + 5 * cos(3x)^2 + y) | rewrite(_, pythagorean)
-            let sub_ok = subst(2x + 3y, ^x => 10, ^y => -4)
+            let trig_id = Diff(Sin(2x)^2 + Cos(2x)^2, x)
+            let poly_d = Diff(x^3 + 3x^2 - 5x + 7, x)
+            let simp = (5 * Sin(3x)^2 + 5 * Cos(3x)^2 + y) | Rewrite(_, pythagorean)
+            let sub_ok = Substitute(2x + 3y, ^x => 10, ^y => -4)
             ",
         )
         .expect("symbolic diff & rewrite module");
 
-        assert!(out.pub_exports.contains_key("diff"));
+        assert!(out.exports.contains_key("Diff"));
+        assert!(out.exports.contains_key("ExportedConst"));
+        assert!(out.exports.contains_key("ExportedSym"));
+        assert!(!out.exports.contains_key("pythagorean"));
+        assert!(!out.exports.contains_key("x"));
         assert_eq!(out.bindings["trig_id"], Value::Int(0));
         assert_eq!(
             arena.format_value(out.bindings["poly_d"]),
@@ -1598,9 +1742,9 @@ mod tests {
         assert_eq!(arena.format_value(out.bindings["simp"]), "5 + y");
         assert_eq!(out.bindings["sub_ok"], Value::Int(8));
 
-        // `subst` rejects unpinned bare wildcards (`a => 2`) at runtime with `UnpinnedSubstTarget`:
+        // `Substitute` rejects unpinned bare wildcards (`a => 2`) at runtime with `UnpinnedSubstTarget`:
         assert!(matches!(
-            eval_module(&mut arena, "sym x; subst(x + 1, a => 2)"),
+            eval_module(&mut arena, "sym x; Substitute(x + 1, a => 2)"),
             Err(RuntimeError::Eval(EvalError::UnpinnedSubstTarget { .. }))
         ));
 
@@ -1638,20 +1782,20 @@ mod tests {
             }
 
             // 3. Optional named parameters & dependent defaults:
-            pub fn wave(t, omega: 2, phase: 0) => cos(omega * t + phase)
-            let w0 = wave(0)
-            let w_kw = wave(x, phase: pi, omega: 3)
+            fn Wave(t, omega: 2, phase: 0) => Cos(omega * t + phase)
+            let w0 = Wave(0)
+            let w_kw = Wave(x, phase: Pi, omega: 3)
             fn step_pair(a, b: a + 1, c: a * b) => [a, b, c]
             let sp_default = step_pair(4)
             let sp_override = step_pair(4, b: 10)
 
-            // 4. Strict `0` vs `0.0` invariant across arithmetic, `==`, tensors, and `chop`:
+            // 4. Strict `0` vs `0.0` invariant across arithmetic, `==`, tensors, and `Chop`:
             let exact_annihilate = 0 * x
             let float_preserve = 0.0 * x
             let zero_neq_float_zero = (0 == 0.0)
-            let sym_eq_zero = Eq(0, 0.0)
+            let sym_eq_zero = Equal(0, 0.0)
             let mixed_mat = [[1, 0], [0.0, 2]]
-            let chopped = (0.0 * x + 1e-15 * x + 2.5) | chop(_, tol: 1e-12)
+            let chopped = (0.0 * x + 1e-15 * x + 2.5) | Chop(_, tolerance: 1e-12)
             ",
         )
         .expect("blocks, closures, defaults & strict 0 vs 0.0");
@@ -1660,7 +1804,7 @@ mod tests {
         assert_eq!(out.bindings["line_at_4"], Value::Int(19));
         assert_eq!(out.bindings["rec_sum"], Value::Int(115));
         assert_eq!(out.bindings["w0"], Value::Int(1));
-        assert_eq!(arena.format_value(out.bindings["w_kw"]), "cos(3*x + pi)");
+        assert_eq!(arena.format_value(out.bindings["w_kw"]), "Cos(3*x + Pi)");
         assert_eq!(
             arena.format_value(out.bindings["sp_default"]),
             "[4, 5, 20]"
@@ -1693,17 +1837,17 @@ mod tests {
         let out = eval_module(
             &mut arena,
             "\
-            // 1. Symbolic `piecewise` (`SPEC.md` §6) + auto-folding under `subst`:
+            // 1. Symbolic `Piecewise` (`SPEC.md` §6) + auto-folding under `Substitute`:
             sym x: Real
-            let abs_x = piecewise([
-              Ge(x, 0) => x,
-              true     => -x,
+            let abs_x = Piecewise([
+              GreaterEqual(x, 0) => x,
+              true               => -x,
             ])
-            let at_neg = abs_x | subst(_, ^x => -7)
-            let at_pos = abs_x | subst(_, ^x => 9)
+            let at_neg = abs_x | Substitute(_, ^x => -7)
+            let at_pos = abs_x | Substitute(_, ^x => 9)
 
-            // 2. Concrete lazy short-circuiting `piecewise`, `&&`, `||`:
-            let safe_recip = v => piecewise([
+            // 2. Concrete lazy short-circuiting `Piecewise`, `&&`, `||`:
+            let safe_recip = v => Piecewise([
               v != 0 => 1 / v,
               true   => 0,
             ])
@@ -1711,19 +1855,19 @@ mod tests {
             let sc_and = false && (1 / 0 == 0)
             let sc_or  = true || (1 / 0 == 0)
 
-            // 3. User symbolic constructors with canonical sorted `kwargs` & AST `.head`/`.args`/`.kwargs`:
+            // 3. User symbolic constructors with canonical sorted `kwargs` & AST `.head`/`.arguments`/`.keywordArguments`:
             sym h, f
             let e1 = h(x | f, b: 2, a: 1)
             let e2 = h(f(x), a: 1, b: 2)
             let same_dag = e1 == e2
-            let h_info = [e1.head, e1.args, e1.kwargs, with_head(f(x), sin), symbols(e1)]
+            let h_info = [e1.head, e1.arguments, e1.keywordArguments, WithHead(f(x), Sin), Symbols(e1)]
             let matched_kw = [h(u, a: 1, b: k) => [u, k]](e1)
 
-            // 4. Exact `sqrt`/`pi`/`eval_f64`, Hilbert matrix tabulation, & zero-copy `[first, ..rest]` recursion:
+            // 4. Exact `Sqrt`/`Pi`/`EvaluateFloat64`, Hilbert matrix tabulation, & zero-copy `[first, ..rest]` recursion:
             sym p: Positive
-            let exact_roots = [sqrt(9/16), sqrt(2)^2, sqrt(p^2), [sqrt(u) => u](sqrt(5))]
-            let num_trig = (sin(1)^2 + cos(1)^2) | eval_f64
-            let hilbert = tabulate([3, 3], (i, j) => 1 / (i + j - 1))
+            let exact_roots = [Sqrt(9/16), Sqrt(2)^2, Sqrt(p^2), [Sqrt(u) => u](Sqrt(5))]
+            let num_trig = (Sin(1)^2 + Cos(1)^2) | EvaluateFloat64
+            let hilbert = Tabulate([3, 3], (i, j) => 1 / (i + j - 1))
 
             fn sum_list = [
               []            => 0,
@@ -1732,12 +1876,12 @@ mod tests {
             let total_1_to_10 = 1..10 | sum_list
             ",
         )
-        .expect("piecewise, kwargs, fields, eval_f64 & tabulate");
+        .expect("Piecewise, kwargs, fields, EvaluateFloat64 & Tabulate");
 
         assert!(out.warnings.is_empty());
         assert_eq!(
             arena.format_value(out.bindings["abs_x"]),
-            "piecewise([Ge(x, 0) => x, true => -1*x])"
+            "Piecewise([GreaterEqual(x, 0) => x, true => -x])"
         );
         assert_eq!(out.bindings["at_neg"], Value::Int(7));
         assert_eq!(out.bindings["at_pos"], Value::Int(9));
@@ -1748,7 +1892,7 @@ mod tests {
         assert_eq!(out.bindings["same_dag"], Value::Bool(true));
         assert_eq!(
             arena.format_value(out.bindings["h_info"]),
-            "[\"h\", [f(x)], [[\"b\", 2], [\"a\", 1]], sin(x), [x]]"
+            "[\"h\", [f(x)], [[\"b\", 2], [\"a\", 1]], Sin(x), [x]]"
         );
         assert_eq!(arena.format_value(out.bindings["matched_kw"]), "[f(x), 2]");
         assert_eq!(
@@ -1757,7 +1901,7 @@ mod tests {
         );
 
         let Value::Float(trig_fl) = out.bindings["num_trig"] else {
-            panic!("expected Float from eval_f64");
+            panic!("expected Float from EvaluateFloat64");
         };
         assert!((trig_fl.get() - 1.0).abs() < 1e-15);
 
@@ -1773,7 +1917,7 @@ mod tests {
             RuntimeError::Eval(EvalError::SymbolicConditionInConcreteBranch)
         );
         assert_eq!(
-            eval_module(&mut arena, "sym x; if Eq(x, 0) { 1 } else { 0 }").unwrap_err(),
+            eval_module(&mut arena, "sym x; if Equal(x, 0) { 1 } else { 0 }").unwrap_err(),
             RuntimeError::Eval(EvalError::SymbolicConditionInConcreteBranch)
         );
     }
@@ -1789,7 +1933,7 @@ mod tests {
             let min64 = -9223372036854775808
             let promoted = max64 + 1
             let demoted = promoted - 1
-            let abs_min = abs(min64)
+            let abs_min = Abs(min64)
             let back_min = -abs_min
             let pow_ratio = (2 ^ 200) / (2 ^ 196)
 
@@ -1802,11 +1946,11 @@ mod tests {
               _ => 0,
             ](-juxt_huge)
 
-            // 3. Exact 100! factorial, BigRational cancellation, exact sqrt & real cbrt:
-            let fact_50 = fold(1..50, 1, (acc, k) => acc * k)
-            let preds = [is_int_lit(promoted), is_exact_int(fact_50), is_rational(fact_50 / 7)]
-            let big_sqrt = sqrt((10 ^ 100) / 9)
-            let big_cbrt = [cbrt(-27 / 64), cbrt(-(10 ^ 90)), cbrt(5)]
+            // 3. Exact 100! factorial, BigRational cancellation, exact Sqrt & real CubeRoot:
+            let fact_50 = Fold(1..50, 1, (acc, k) => acc * k)
+            let preds = [IsInteger(promoted), IsInteger(fact_50), IsRational(fact_50 / 7)]
+            let big_sqrt = Sqrt((10 ^ 100) / 9)
+            let big_cbrt = [CubeRoot(-27 / 64), CubeRoot(-(10 ^ 90)), CubeRoot(5)]
             ",
         )
         .expect("Stage 5B BigInt, Rational & exact roots");
@@ -1835,7 +1979,7 @@ mod tests {
         );
         assert_eq!(
             arena.format_value(out.bindings["big_cbrt"]),
-            "[-3/4, -1000000000000000000000000000000, cbrt(5)]"
+            "[-3/4, -1000000000000000000000000000000, CubeRoot(5)]"
         );
         assert_eq!(
             arena.format_value(out.bindings["huge"]),
@@ -1852,39 +1996,39 @@ mod tests {
             // 1. Source literal precision: <= 17 digits -> Float(53); > 17 digits -> BigFloat:
             let lit_f64 = 0.5
             let lit_pi40 = 3.1415926535897932384626433832795028841971
-            let p_lits = [prec_bits(lit_f64), prec_bits(lit_pi40), is_float(lit_pi40)]
+            let p_lits = [PrecisionBits(lit_f64), PrecisionBits(lit_pi40), IsFloat(lit_pi40)]
 
             // 2. Model A min(p1, p2) propagation across Float(53), BigFloat(p) & Exact:
-            let bf200 = bf(\"0.25\", bits: 200)
-            let bf100 = bf(\"0.125\", bits: 100)
-            let bf24  = bf(\"0.125\", bits: 24)
+            let bf200 = BigFloat(\"0.25\", bits: 200)
+            let bf100 = BigFloat(\"0.125\", bits: 100)
+            let bf24  = BigFloat(\"0.125\", bits: 24)
             let mix_bf_bf   = bf200 + bf100
             let mix_f64_200 = 0.5 + bf200
             let mix_f64_24  = 0.5 + bf24
             let mix_exact   = 1/3 + bf200
-            let mix_huge    = 0.5 * bf(\"1e1000\", bits: 200)
+            let mix_huge    = 0.5 * BigFloat(\"1e1000\", bits: 200)
             let p_mixed = [
-              prec_bits(mix_bf_bf),
-              prec_bits(mix_f64_200),
-              prec_bits(mix_f64_24),
-              prec_bits(mix_exact),
-              prec_bits(mix_huge),
+              PrecisionBits(mix_bf_bf),
+              PrecisionBits(mix_f64_200),
+              PrecisionBits(mix_f64_24),
+              PrecisionBits(mix_exact),
+              PrecisionBits(mix_huge),
             ]
 
-            // 3. Exact decimal string parsing (`0.1 + 0.2 == 0.3` to 50 digits), Ramanujan constant & Newton sqrt(2):
-            let d01 = bf(\"0.1\", digits: 50)
-            let d02 = bf(\"0.2\", digits: 50)
-            let err_03 = abs((d01 + d02) - 3/10) < bf(\"1e-49\", digits: 50)
-            let ramanujan = eval_bf(exp(pi * sqrt(163)), digits: 40)
-            let newton_sqrt2 = nest(z => (z + 2 / z) / 2, bf(1, bits: 256), 10)
-            let newton_ok = prec_bits(newton_sqrt2) == 256
-              && abs(newton_sqrt2 - eval_bf(sqrt(2), bits: 256)) < bf(\"1e-75\", bits: 256)
+            // 3. Exact decimal string parsing (`0.1 + 0.2 == 0.3` to 50 digits), Ramanujan constant & Newton Sqrt(2):
+            let d01 = BigFloat(\"0.1\", digits: 50)
+            let d02 = BigFloat(\"0.2\", digits: 50)
+            let err_03 = Abs((d01 + d02) - 3/10) < BigFloat(\"1e-49\", digits: 50)
+            let ramanujan = EvaluateBigFloat(Exp(Pi * Sqrt(163)), digits: 40)
+            let newton_sqrt2 = Nest(z => (z + 2 / z) / 2, BigFloat(1, bits: 256), 10)
+            let newton_ok = PrecisionBits(newton_sqrt2) == 256
+              && Abs(newton_sqrt2 - EvaluateBigFloat(Sqrt(2), bits: 256)) < BigFloat(\"1e-75\", bits: 256)
 
-            // 4. Strict 0 vs 0.0 on BigFloat & arbitrary-precision chop:
+            // 4. Strict 0 vs 0.0 on BigFloat & arbitrary-precision Chop:
             sym x
-            let bf_zero_mul = bf(0, bits: 200) * x
-            let bf_cancel   = bf(\"1.5\", bits: 200) * x - bf(\"1.5\", bits: 200) * x
-            let chopped     = chop(bf(\"1e-60\", bits: 256) * x + 7, bf(\"1e-50\", bits: 256))
+            let bf_zero_mul = BigFloat(0, bits: 200) * x
+            let bf_cancel   = BigFloat(\"1.5\", bits: 200) * x - BigFloat(\"1.5\", bits: 200) * x
+            let chopped     = Chop(BigFloat(\"1e-60\", bits: 256) * x + 7, BigFloat(\"1e-50\", bits: 256))
             ",
         )
         .expect("Stage 5B Model A BigFloat precision tracking");
@@ -1955,42 +2099,42 @@ mod tests {
             "
             // 1. Exact trivial identities:
             let exact_ids = [
-              sin(0), cos(0), tan(0),
-              asin(0), acos(1), atan(0), atan2(0, 5),
-              sinh(0), cosh(0), tanh(0),
-              asinh(0), acosh(1), atanh(0),
-              agm(0, 5), agm(7, 7),
+              Sin(0), Cos(0), Tan(0),
+              ArcSin(0), ArcCos(1), ArcTan(0), ArcTan2(0, 5),
+              Sinh(0), Cosh(0), Tanh(0),
+              ArcSinh(0), ArcCosh(1), ArcTanh(0),
+              Agm(0, 5), Agm(7, 7),
             ]
 
-            // 2. Symbolic lifting, rewriting & symmetry (`agm(b, a) == agm(a, b)`):
+            // 2. Symbolic lifting, rewriting & symmetry (`Agm(b, a) == Agm(a, b)`):
             sym x, y
-            let sym_agm_eq = agm(y, x) == agm(x, y)
-            let tan_rule = [tan(u) => sin(u) / cos(u)]
-            let rewritten_tan = rewrite(tan(2x) + 1, tan_rule)
+            let sym_agm_eq = Agm(y, x) == Agm(x, y)
+            let tan_rule = [Tan(u) => Sin(u) / Cos(u)]
+            let rewritten_tan = Rewrite(Tan(2x) + 1, tan_rule)
 
             // 3. f64 pipeline & roundtrips:
-            let f64_pipe = 0.5 | tan | atan
-            let f64_hyp  = cosh(0.7)^2 - sinh(0.7)^2
-            let f64_agm  = agm(1.0, sqrt(2.0))
+            let f64_pipe = 0.5 | Tan | ArcTan
+            let f64_hyp  = Cosh(0.7)^2 - Sinh(0.7)^2
+            let f64_agm  = Agm(1.0, Sqrt(2.0))
 
-            // 4. 200-bit BigFloat inverse & hyperbolic/trig/atan2/agm identities:
-            let t = bf(\"0.37\", bits: 200)
-            let u = bf(\"1.42\", bits: 200)
-            let tol = bf(\"1e-58\", bits: 200)
+            // 4. 200-bit BigFloat inverse & hyperbolic/trig/ArcTan2/Agm identities:
+            let t = BigFloat(\"0.37\", bits: 200)
+            let u = BigFloat(\"1.42\", bits: 200)
+            let tol = BigFloat(\"1e-58\", bits: 200)
             let bf_checks = [
-              abs(sin(t)^2 + cos(t)^2 - 1) < tol,
-              abs(tan(t) - sin(t) / cos(t)) < tol,
-              abs(asin(sin(t)) - t) < tol,
-              abs(acos(cos(t)) - t) < tol,
-              abs(atan(tan(t)) - t) < tol,
-              abs(atan2(bf(1, bits: 200), 1) * 4 - eval_bf(pi, bits: 200)) < tol,
-              abs(eval_bf(atan2(1, 1) * 4 - pi, bits: 200)) < tol,
-              abs(cosh(t)^2 - sinh(t)^2 - 1) < tol,
-              abs(tanh(t) - sinh(t) / cosh(t)) < tol,
-              abs(asinh(sinh(-t)) + t) < tol,
-              abs(acosh(cosh(u)) - u) < tol,
-              abs(atanh(tanh(t)) - t) < tol,
-              abs(eval_bf(agm(1, sqrt(2)) - agm((1 + sqrt(2)) / 2, sqrt(sqrt(2))), bits: 200)) < tol,
+              Abs(Sin(t)^2 + Cos(t)^2 - 1) < tol,
+              Abs(Tan(t) - Sin(t) / Cos(t)) < tol,
+              Abs(ArcSin(Sin(t)) - t) < tol,
+              Abs(ArcCos(Cos(t)) - t) < tol,
+              Abs(ArcTan(Tan(t)) - t) < tol,
+              Abs(ArcTan2(BigFloat(1, bits: 200), 1) * 4 - EvaluateBigFloat(Pi, bits: 200)) < tol,
+              Abs(EvaluateBigFloat(ArcTan2(1, 1) * 4 - Pi, bits: 200)) < tol,
+              Abs(Cosh(t)^2 - Sinh(t)^2 - 1) < tol,
+              Abs(Tanh(t) - Sinh(t) / Cosh(t)) < tol,
+              Abs(ArcSinh(Sinh(-t)) + t) < tol,
+              Abs(ArcCosh(Cosh(u)) - u) < tol,
+              Abs(ArcTanh(Tanh(t)) - t) < tol,
+              Abs(EvaluateBigFloat(Agm(1, Sqrt(2)) - Agm((1 + Sqrt(2)) / 2, Sqrt(Sqrt(2))), bits: 200)) < tol,
             ]
             ",
         )
@@ -2003,7 +2147,7 @@ mod tests {
         assert_eq!(out.bindings["sym_agm_eq"], Value::Bool(true));
         assert_eq!(
             arena.format_value(out.bindings["rewritten_tan"]),
-            "1 + sin(2*x)*(cos(2*x))^(-1)"
+            "1 + Sin(2*x)/Cos(2*x)"
         );
 
         let Value::Float(fp) = out.bindings["f64_pipe"] else {
@@ -2026,17 +2170,17 @@ mod tests {
 
         // Domain error checks on invalid real arguments:
         for bad in [
-            "asin(2.0)",
-            "acos(-1.5)",
-            "acosh(0.5)",
-            "atanh(1.0)",
-            "atanh(1)",
-            "atan2(0, 0)",
-            "atan2(0.0, 0.0)",
-            "agm(-1.0, 2.0)",
-            "asin(bf(2, bits: 128))",
-            "acosh(bf(\"0.5\", bits: 128))",
-            "atanh(bf(1, bits: 128))",
+            "ArcSin(2.0)",
+            "ArcCos(-1.5)",
+            "ArcCosh(0.5)",
+            "ArcTanh(1.0)",
+            "ArcTanh(1)",
+            "ArcTan2(0, 0)",
+            "ArcTan2(0.0, 0.0)",
+            "Agm(-1.0, 2.0)",
+            "ArcSin(BigFloat(2, bits: 128))",
+            "ArcCosh(BigFloat(\"0.5\", bits: 128))",
+            "ArcTanh(BigFloat(1, bits: 128))",
         ] {
             assert!(
                 matches!(
@@ -2054,41 +2198,41 @@ mod tests {
         let out = eval_module(
             &mut arena,
             "
-            // 1. Rounding (`floor`, `ceil`, `trunc`, Nearest-Even `round`) & Integer domain folding:
+            // 1. Rounding (`Floor`, `Ceiling`, `Truncate`, Nearest-Even `Round`) & Integer domain folding:
             sym k: Integer, r: Real
             let r_exact = [
-              floor(-7/3), ceil(-7/3), trunc(-7/3),
-              round(5/2), round(7/2), round(-5/2), round(-7/2),
+              Floor(-7/3), Ceiling(-7/3), Truncate(-7/3),
+              Round(5/2), Round(7/2), Round(-5/2), Round(-7/2),
             ]
             let r_flt = [
-              floor(-3.7), ceil(-3.7), trunc(-3.7),
-              round(2.5), round(3.5), round(-2.5),
+              Floor(-3.7), Ceiling(-3.7), Truncate(-3.7),
+              Round(2.5), Round(3.5), Round(-2.5),
             ]
-            let big_floor = floor(bf(\"1e40\", bits: 200) + bf(\"0.9\", bits: 200)) == 10 ^ 40
-            let sym_fold = [floor(2k + 1) == 2k + 1, ceil(floor(r)) == floor(r), mod(2k + 1, 1)]
+            let big_floor = Floor(BigFloat(\"1e40\", bits: 200) + BigFloat(\"0.9\", bits: 200)) == 10 ^ 40
+            let sym_fold = [Floor(2k + 1) == 2k + 1, Ceiling(Floor(r)) == Floor(r), Mod(2k + 1, 1)]
 
-            // 2. `mod` (floored, sign of y) vs `rem` (truncated, sign of x):
-            let mod_rem_ints = [mod(-7, 3), rem(-7, 3), mod(7, -3), rem(7, -3)]
-            let mod_rem_rats = [mod(-37/10, 1), rem(-37/10, 1), mod(37/10, 1)]
-            let mod_rem_f64  = [abs(mod(-3.7, 1.0) - 0.3) < 1e-15, abs(rem(-3.7, 1.0) + 0.7) < 1e-15]
+            // 2. `Mod` (floored, sign of y) vs `Remainder` (truncated, sign of x):
+            let mod_rem_ints = [Mod(-7, 3), Remainder(-7, 3), Mod(7, -3), Remainder(7, -3)]
+            let mod_rem_rats = [Mod(-37/10, 1), Remainder(-37/10, 1), Mod(37/10, 1)]
+            let mod_rem_f64  = [Abs(Mod(-3.7, 1.0) - 0.3) < 1e-15, Abs(Remainder(-3.7, 1.0) + 0.7) < 1e-15]
 
-            // 3. `real_digits` & `from_digits` roundtrips across exact Int, Rational, Hex, & BigFloat:
-            let d_int  = real_digits(-12345)
-            let d_term = real_digits(2469 / 20)
-            let rt_rat = from_digits(d_term) == 2469 / 20
-            let d_hex  = real_digits(255 / 16, base: 16)
-            let rt_hex = from_digits(d_hex, base: 16) == 255 / 16
-            let d_rep  = real_digits(2 / 3, 4)
-            let lead_z = from_digits([0, 0, 4, 2])
+            // 3. `RealDigits` & `FromDigits` roundtrips across exact Int, Rational, Hex, & BigFloat:
+            let d_int  = RealDigits(-12345)
+            let d_term = RealDigits(2469 / 20)
+            let rt_rat = FromDigits(d_term) == 2469 / 20
+            let d_hex  = RealDigits(255 / 16, base: 16)
+            let rt_hex = FromDigits(d_hex, base: 16) == 255 / 16
+            let d_rep  = RealDigits(2 / 3, 4)
+            let lead_z = FromDigits([0, 0, 4, 2])
 
             // 4. First N digits after decimal point (`at: -1`), leading zeros, `.099999` immunity & Ramanujan:
-            let bf_tenth_digits = bf(\"0.1\", digits: 20) | real_digits(_, 10, at: -1)
-            let small_pad       = bf(\"0.00012345\", digits: 10) | real_digits(_, 12, at: -1)
-            let pi_10_frac      = (eval_bf(pi, digits: 30) | real_digits(_, 10, at: -1))[1]
-            let ram_15_frac     = (eval_bf(exp(pi * sqrt(163)), digits: 70) | real_digits(_, 15, at: -1))[1]
+            let bf_tenth_digits = BigFloat(\"0.1\", digits: 20) | RealDigits(_, 10, at: -1)
+            let small_pad       = BigFloat(\"0.00012345\", digits: 10) | RealDigits(_, 12, at: -1)
+            let pi_10_frac      = (EvaluateBigFloat(Pi, digits: 30) | RealDigits(_, 10, at: -1))[1]
+            let ram_15_frac     = (EvaluateBigFloat(Exp(Pi * Sqrt(163)), digits: 70) | RealDigits(_, 15, at: -1))[1]
             ",
         )
-        .expect("Stage 5 rounding, mod/rem, real_digits & from_digits");
+        .expect("Stage 5 rounding, Mod/Remainder, RealDigits & FromDigits");
 
         assert_eq!(
             arena.format_value(out.bindings["r_exact"]),
@@ -2159,14 +2303,14 @@ mod tests {
             "[9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 2, 5, 0]"
         );
 
-        // Verify hard errors on non-terminating rational without `len` and insufficient float precision:
+        // Verify hard errors on non-terminating rational without `length` and insufficient float precision:
         for bad in [
-            "real_digits(1 / 7)",
-            "real_digits(0.5, 20)",
-            "eval_bf(exp(pi * sqrt(163)), digits: 50) | real_digits(_, 40, at: -1)",
-            "bf(\"0.00012345\", digits: 10) | real_digits(_, 14, at: -1)",
-            "real_digits(123, base: 1)",
-            "from_digits([1, 12], base: 10)",
+            "RealDigits(1 / 7)",
+            "RealDigits(0.5, 20)",
+            "EvaluateBigFloat(Exp(Pi * Sqrt(163)), digits: 50) | RealDigits(_, 40, at: -1)",
+            "BigFloat(\"0.00012345\", digits: 10) | RealDigits(_, 14, at: -1)",
+            "RealDigits(123, base: 1)",
+            "FromDigits([1, 12], base: 10)",
         ] {
             assert!(
                 matches!(
@@ -2177,11 +2321,11 @@ mod tests {
             );
         }
         assert!(matches!(
-            eval_module(&mut arena, "mod(5, 0)").unwrap_err(),
+            eval_module(&mut arena, "Mod(5, 0)").unwrap_err(),
             RuntimeError::Eval(EvalError::DivisionByZero)
         ));
         assert!(matches!(
-            eval_module(&mut arena, "rem(5.0, 0.0)").unwrap_err(),
+            eval_module(&mut arena, "Remainder(5.0, 0.0)").unwrap_err(),
             RuntimeError::Eval(EvalError::DivisionByZero)
         ));
     }
@@ -2192,92 +2336,92 @@ mod tests {
         let src = r#"
             // 1. Unicode scalar (`char`) indexing, `\u{...}` escapes, and UTF-8 byte roundtrips:
             let greek = "α + β = \u{03C0}"
-            let len_greek = len(greek)
+            let len_greek = Length(greek)
             let g1 = greek[1]
             let g_last = greek[end]
             let g_mid = greek[5..end]
             let g_empty = greek[4..2]
-            let g_rev = greek[range(end, 1, step: -1)]
+            let g_rev = greek[Range(end, 1, step: -1)]
             let g_gather = greek[[9, 1, 5]]
-            let pi_bytes = bytes("\u{03C0}")
-            let pi_from_bytes = from_bytes(pi_bytes)
+            let pi_bytes = Bytes("\u{03C0}")
+            let pi_from_bytes = FromBytes(pi_bytes)
 
-            // 2. Zero-copy `Arc<str>` substring sharing across `s[a..b]`, `take`, `drop`, `rest`, `split`, `trim`:
+            // 2. Zero-copy `Arc<str>` substring sharing across `s[a..b]`, `Take`, `Drop`, `Rest`, `Split`, `Trim`:
             let big_ascii = "  0123456789abcdefghijklmnopqrstuvwxyz  "
-            let trimmed_ascii = trim(big_ascii)
+            let trimmed_ascii = Trim(big_ascii)
             let middle_ascii = trimmed_ascii[11..20]
-            let dropped_ascii = drop(trimmed_ascii, 10) | take(_, 10)
+            let dropped_ascii = Drop(trimmed_ascii, 10) | Take(_, 10)
             let csv = "alpha,beta,gamma"
-            let csv_parts = split(csv, ",")
+            let csv_parts = Split(csv, ",")
 
             // 3. Unified 1D sequence operations across `List` and `Str`:
             let seq_ops = s => [
-                first(s),
-                last(s),
-                rest(s),
-                take(s, 3),
-                take(s, -2),
-                drop(s, 2),
-                drop(s, -2),
-                reverse(s),
-                chunk(s, 2),
+                First(s),
+                Last(s),
+                Rest(s),
+                Take(s, 3),
+                Take(s, -2),
+                Drop(s, 2),
+                Drop(s, -2),
+                Reverse(s),
+                Chunk(s, 2),
             ]
             let str_ops = seq_ops("abcde")
             let list_ops = seq_ops([10, 20, 30, 40, 50])
-            let mat_rev = reverse([[1, 2], [3, 4], [5, 6]])
+            let mat_rev = Reverse([[1, 2], [3, 4], [5, 6]])
 
             // Ragged multi-axis indexing & per-row `end` slicing over lists of strings:
             let words = ["alpha", "beta"]
             let w_char = words[2, 3]
             let w_slices = words[1..2, 2..end-1]
 
-            // Symbolic lifting & `part` / `set_part` / `update_part` on `Str`:
+            // Symbolic lifting & `Part` / `SetPart` / `UpdatePart` on `Str`:
             sym i
             let sym_idx = "hello"[i]
-            let resolved_idx = subst(sym_idx, ^i => 2)
-            let updated_word = set_part("hello", 1, "H") | update_part(_, 5, c => "!")
-            let updated_words = set_part(words, [2, 1], "B")
+            let resolved_idx = Substitute(sym_idx, ^i => 2)
+            let updated_word = SetPart("hello", 1, "H") | UpdatePart(_, 5, c => "!")
+            let updated_words = SetPart(words, [2, 1], "B")
 
-            // Combinators (`map`, `filter`, `fold`, `scan`, `zip`, `zip_with`, `pad_left`, `pad_right`, `split`):
-            let filtered_str = filter("a1b2c3", c => c != "2" && c != "b")
-            let folded_str = fold("abc", "[", (acc, c) => join(acc, c)) | join(_, "]")
-            let scanned_str = scan("abc", "", (acc, c) => join(acc, c))
-            let zipped = zip("ab", [1, 2, 3])
-            let zipped_w = zip_with("ab", "12", (a, b) => join(a, b))
-            let padded_s = [pad_left("891", 5, pad: "0"), pad_right("hi", 4, pad: ".")]
-            let padded_l = [pad_left([8, 9, 1], 5, pad: 0), pad_right([1, 2], 4, pad: 9)]
-            let ws_split = split("  one\ttwo\nthree  ")
-            let list_split = split([1, 0, 2, 3, 0, 4], 0)
-            let ch_roundtrip = chars("αβγ") | join
+            // Combinators (`Map`, `Filter`, `Fold`, `Scan`, `Zip`, `ZipWith`, `PadLeft`, `PadRight`, `Split`):
+            let filtered_str = Filter("a1b2c3", c => c != "2" && c != "b")
+            let folded_str = Fold("abc", "[", (acc, c) => Join(acc, c)) | Join(_, "]")
+            let scanned_str = Scan("abc", "", (acc, c) => Join(acc, c))
+            let zipped = Zip("ab", [1, 2, 3])
+            let zipped_w = ZipWith("ab", "12", (a, b) => Join(a, b))
+            let padded_s = [PadLeft("891", 5, padding: "0"), PadRight("hi", 4, padding: ".")]
+            let padded_l = [PadLeft([8, 9, 1], 5, padding: 0), PadRight([1, 2], 4, padding: 9)]
+            let ws_split = Split("  one\ttwo\nthree  ")
+            let list_split = Split([1, 0, 2, 3, 0, 4], 0)
+            let ch_roundtrip = Characters("αβγ") | Join
 
-            // Hoisted `is_str` & `is_list` guards:
+            // Hoisted `IsString` & `IsList` guards:
             let classify = [
-                x => "string" where is_str(x),
-                x => "list"   where is_list(x),
+                x => "string" where IsString(x),
+                x => "list"   where IsList(x),
                 _ => "other",
             ]
             let classes = [classify("hi"), classify([1, 2]), classify(42)]
 
-            // 4. Same-head `join` (`Str`, `List`, `Expr`) with strict no-coercion:
+            // 4. Same-head `Join` (`Str`, `List`, `Expr`) with strict no-coercion:
             sym f, x, y, a, b, c, d
-            let j_str_list = join(["0", "8", "9"], sep: "-")
-            let j_str_var = join("ab", "cd", "ef")
-            let j_list_list = join([[1, 2], [3, 4]], sep: [0])
-            let j_list_var = join([1, 2], [3, 4], [5])
-            let j_expr_var = join(f(a, b), f(c, d))
-            let j_expr_list = join([x + 1, y + 2])
-            let j_empty_s = join([], sep: "")
-            let j_empty_l = join([], sep: [])
+            let j_str_list = Join(["0", "8", "9"], separator: "-")
+            let j_str_var = Join("ab", "cd", "ef")
+            let j_list_list = Join([[1, 2], [3, 4]], separator: [0])
+            let j_list_var = Join([1, 2], [3, 4], [5])
+            let j_expr_var = Join(f(a, b), f(c, d))
+            let j_expr_list = Join([x + 1, y + 2])
+            let j_empty_s = Join([], separator: "")
+            let j_empty_l = Join([], separator: [])
 
             // 5. Many-Digits C04 & C10 competition pipelines preserving leading zeros:
             let many_digits = (val, k) =>
-                real_digits(val, k + 10, at: -1)
-                | first
-                | drop(_, -10)
-                | map(_, to_str)
-                | join
-            let c04_10 = eval_bf(exp(pi * sqrt(2011)), digits: 90) | many_digits(_, 10)
-            let c10_10 = eval_bf(cbrt(7 + 2^(1/5) - 5 * 8^(1/5)) + 4^(1/5) - 2^(1/5), digits: 50)
+                RealDigits(val, k + 10, at: -1)
+                | First
+                | Drop(_, -10)
+                | Map(_, ToString)
+                | Join
+            let c04_10 = EvaluateBigFloat(Exp(Pi * Sqrt(2011)), digits: 90) | many_digits(_, 10)
+            let c10_10 = EvaluateBigFloat(CubeRoot(7 + 2^(1/5) - 5 * 8^(1/5)) + 4^(1/5) - 2^(1/5), digits: 50)
                 | many_digits(_, 10)
         "#;
 
@@ -2422,13 +2566,13 @@ mod tests {
         assert_eq!(out.bindings["c04_10"], arena.intern_str("0891129268"));
         assert_eq!(out.bindings["c10_10"], arena.intern_str("0000000000"));
 
-        // 5. Strict error checks (no auto-coercion on `join`, strict bounds on `take`/`drop`/`first`/`rest`, invalid UTF-8/escapes):
+        // 5. Strict error checks (no auto-coercion on `Join`, strict bounds on `Take`/`Drop`/`First`/`Rest`, invalid UTF-8/escapes):
         for bad_type in [
-            "join([1, 2, 3])",
-            "join(\"a\", 1)",
-            "join([1], \"a\")",
-            "join(\"a\", \"b\", sep: [1])",
-            "{ sym f, g, x; join(f(x), g(x)) }",
+            "Join([1, 2, 3])",
+            "Join(\"a\", 1)",
+            "Join([1], \"a\")",
+            "Join(\"a\", \"b\", separator: [1])",
+            "{ sym f, g, x; Join(f(x), g(x)) }",
             "\"abc\"[1, 2]",
         ] {
             assert!(
@@ -2440,14 +2584,14 @@ mod tests {
             );
         }
         for bad_oob in [
-            "first(\"\")",
-            "last(\"\")",
-            "rest(\"\")",
-            "rest([])",
-            "take(\"abc\", 4)",
-            "take(\"abc\", -4)",
-            "drop([1, 2], 3)",
-            "drop([1, 2], -3)",
+            "First(\"\")",
+            "Last(\"\")",
+            "Rest(\"\")",
+            "Rest([])",
+            "Take(\"abc\", 4)",
+            "Take(\"abc\", -4)",
+            "Drop([1, 2], 3)",
+            "Drop([1, 2], -3)",
         ] {
             assert!(
                 matches!(
@@ -2458,12 +2602,12 @@ mod tests {
             );
         }
         for bad_domain in [
-            "join([])",
-            "from_bytes([256])",
-            "from_bytes([-1])",
-            "from_bytes([255, 255])",
-            "set_part(\"abc\", 2, \"xy\")",
-            "pad_left(\"a\", 3, pad: \"00\")",
+            "Join([])",
+            "FromBytes([256])",
+            "FromBytes([-1])",
+            "FromBytes([255, 255])",
+            "SetPart(\"abc\", 2, \"xy\")",
+            "PadLeft(\"a\", 3, padding: \"00\")",
         ] {
             assert!(
                 matches!(
@@ -2484,5 +2628,85 @@ mod tests {
                 "expected InvalidUnicodeEscape for `{bad_lex}`"
             );
         }
+    }
+
+    #[test]
+    fn input_form_and_full_form_round_trip_and_pretty_printing() {
+        let mut arena = DagArena::new();
+        let preamble = "sym x, y, z, v, f\n";
+        let cases = [
+            "1/3 - 2x^2",
+            "-x / (y + 1) + 3 * x / y / z",
+            "x / (y * z) - 1 / x^3",
+            "0.0 * x - 1.0 * y + 2.5",
+            "v[2..end - 1]",
+            "Piecewise([GreaterEqual(x, 0) => x, true => -x])",
+            "BigFloat(\"0.1\", bits: 100)",
+            "[[1, 2/3], [Sin(Pi / 7), f(x, alpha: 1, beta: 2)]]",
+            "[Sin, Cos, Substitute]",
+        ];
+
+        for expr_src in cases {
+            let mod_orig = format!("{preamble}let val = {expr_src}\n[val, InputForm(val), FullForm(val)]");
+            let out = eval_module(&mut arena, &mod_orig).unwrap_or_else(|e| {
+                panic!("failed evaluating `{expr_src}`: {e}");
+            });
+            let list = out.last_value.unwrap();
+            let Value::List(lid) = list else { unreachable!() };
+            let items = arena.list_children_values(lid);
+            let orig_val = items[0];
+            let Value::Str(in_sid) = items[1] else { unreachable!() };
+            let Value::Str(full_sid) = items[2] else { unreachable!() };
+            let in_str = arena.resolve_str(in_sid).to_string();
+            let full_str = arena.resolve_str(full_sid).to_string();
+
+            // Round-trip both `InputForm` and `FullForm` in the exact same symbol scope and check `==` + `PrecisionBits`:
+            let check_mod = format!(
+                "{preamble}let orig = {expr_src}\nlet fromIn = {in_str}\nlet fromFull = {full_str}\n[orig == fromIn, orig == fromFull]"
+            );
+            let check_out = eval_module(&mut arena, &check_mod).unwrap_or_else(|e| {
+                panic!("round-trip parse/eval failed for `{expr_src}`:\nInputForm: {in_str}\nFullForm: {full_str}\nError: {e}");
+            });
+            assert_eq!(
+                arena.format_value(check_out.last_value.unwrap()),
+                "[true, true]",
+                "round-trip equality failed for `{expr_src}`:\nInputForm: {in_str}\nFullForm: {full_str}"
+            );
+            let _ = orig_val;
+        }
+
+        // Verify declarative `Rule` `FullForm` & `InputForm` round-trip behavior:
+        let rule_out = eval_module(
+            &mut arena,
+            "\
+            sym x
+            let r = Sin(2a) + ^x => 2 * Sin(a) * Cos(a) where IsSymbol(a)
+            let ff = FullForm(r)
+            let inf = InputForm(r)
+            [ff, inf]
+            ",
+        )
+        .expect("rule forms");
+        let Value::List(rlid) = rule_out.last_value.unwrap() else { unreachable!() };
+        let ritems = arena.list_children_values(rlid);
+        let Value::Str(ff_sid) = ritems[0] else { unreachable!() };
+        let Value::Str(in_sid) = ritems[1] else { unreachable!() };
+        let ff_rule_str = arena.resolve_str(ff_sid).to_string();
+        let in_rule_str = arena.resolve_str(in_sid).to_string();
+        assert_eq!(
+            ff_rule_str,
+            "Add(Sin(Multiply(2, a)), ^x) => Multiply(2, Sin(a), Cos(a)) where IsSymbol(a)"
+        );
+        let rule_rt = eval_module(
+            &mut arena,
+            &format!(
+                "sym x, t\nlet r1 = {ff_rule_str}\nlet r2 = {in_rule_str}\n[Rewrite(x + Sin(2t), r1), Rewrite(x + Sin(2t), r2)]"
+            ),
+        )
+        .expect("re-parsed rules execute identically");
+        assert_eq!(
+            arena.format_value(rule_rt.last_value.unwrap()),
+            "[2*Sin(t)*Cos(t), 2*Sin(t)*Cos(t)]"
+        );
     }
 }

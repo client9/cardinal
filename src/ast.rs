@@ -43,7 +43,7 @@ pub enum Stmt {
         bindings: Vec<SymBind>,
         span: Span,
     },
-    /// `pub? fn name(...) => body (where guard)?` or `pub? fn name = expr`
+    /// `fn name(...) => body (where guard)?` or `fn name = expr`
     Fn(FnDecl),
     /// Expression statement
     Expr {
@@ -73,7 +73,6 @@ pub struct SymBind {
 /// Recursive function declaration (`FnDecl`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct FnDecl {
-    pub is_pub: bool,
     pub name: Ident,
     pub def: FnDef,
     pub span: Span,
@@ -199,7 +198,7 @@ pub enum ExprKind {
         else_branch: Option<ElseBranch>,
     },
     Block(Block),
-    /// Inline `piecewise([ guard_1 => val_1, ... ])` expression (`SPEC.md` §6).
+    /// Inline `Piecewise([ guard_1 => val_1, ... ])` expression (`SPEC.md` §6).
     Piecewise(Vec<(Expr, Expr)>),
     Rule {
         lhs: RuleLhsAst,
@@ -260,6 +259,8 @@ pub enum PatAstKind {
     Str(String),
     /// `..` or `..ident` multiset/list rest binder (`Pat::Rest`).
     Rest(Option<Ident>),
+    /// Contextual `end` inside `Index` / `[...]` patterns (`HeadId::END`).
+    End,
     /// Flattened `Add` pattern (`a + b`, `a - b`).
     Add(Vec<PatAst>),
     /// Flattened `Mul` pattern (`a * b`, `2x`, `a / b`).
@@ -323,6 +324,9 @@ pub enum CompileError {
     UnexpectedToken {
         expected: &'static str,
         found: String,
+        span: Span,
+    },
+    ImportNotSupportedYet {
         span: Span,
     },
     IntegerLiteralOverflow {
@@ -418,6 +422,7 @@ impl CompileError {
         match self {
             Self::Lex(e) => e.span(),
             Self::UnexpectedToken { span, .. }
+            | Self::ImportNotSupportedYet { span }
             | Self::IntegerLiteralOverflow { span }
             | Self::DivisionByZeroInPattern { span }
             | Self::NestingTooDeep { span }
@@ -466,6 +471,9 @@ impl fmt::Display for CompileError {
             Self::UnexpectedToken {
                 expected, found, ..
             } => write!(f, "expected {expected}, found {found}"),
+            Self::ImportNotSupportedYet { .. } => {
+                write!(f, "`import` is reserved for multi-file modules (not yet implemented)")
+            }
             Self::IntegerLiteralOverflow { .. } => {
                 write!(f, "integer literal exceeds 64-bit signed integer range")
             }
@@ -477,7 +485,7 @@ impl fmt::Display for CompileError {
             }
             Self::ChainedRangeNotAllowed { .. } => write!(
                 f,
-                "chained `a..b..c` range syntax is not supported; use `range(start, stop, step: step)` instead"
+                "chained `a..b..c` range syntax is not supported; use `Range(start, stop, step: step)` instead"
             ),
             Self::ChainedComparisonNotAllowed { .. } => write!(
                 f,
@@ -513,11 +521,11 @@ impl fmt::Display for CompileError {
             ),
             Self::RestOutsideAcOrList { .. } => write!(
                 f,
-                "`..rest` wildcard is only valid directly inside `Add` (`+`), `Mul` (`*`), or `List` (`[...]`) patterns"
+                "`..rest` wildcard is only valid directly inside `Add` (`+`), `Multiply` (`*`), or `List` (`[...]`) patterns"
             ),
             Self::MultipleRestInNode { .. } => write!(
                 f,
-                "at most one `..rest` wildcard is permitted in a single `Add`, `Mul`, or `List` pattern"
+                "at most one `..rest` wildcard is permitted in a single `Add`, `Multiply`, or `List` pattern"
             ),
             Self::TooManyPatternSlots { count, max, .. } => write!(
                 f,

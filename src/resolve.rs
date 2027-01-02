@@ -47,14 +47,17 @@ pub enum LocalKind {
     Fn,
 }
 
+/// Returns true iff `name` starts with an uppercase letter (Go-style module export rule).
+#[inline]
+pub fn is_exported_ident(name: &str) -> bool {
+    name.chars().next().is_some_and(char::is_uppercase)
+}
+
 /// Built-in prelude item available in the root lexical scope (`SPEC.md` §2.6, §3.1, §4.3, §4.4 & §6).
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum PreludeId {
     Builtin(BuiltinId),
     Pi,
-    IndexHead,
-    ListHead,
-    RangeHead,
 }
 
 impl PreludeId {
@@ -63,10 +66,7 @@ impl PreludeId {
             return Some(Self::Builtin(bid));
         }
         match name {
-            "pi" => Some(Self::Pi),
-            "Index" => Some(Self::IndexHead),
-            "List" => Some(Self::ListHead),
-            "Range" => Some(Self::RangeHead),
+            "Pi" => Some(Self::Pi),
             _ => None,
         }
     }
@@ -74,21 +74,20 @@ impl PreludeId {
     pub fn name(self) -> &'static str {
         match self {
             Self::Builtin(b) => b.name(),
-            Self::Pi => "pi",
-            Self::IndexHead => "Index",
-            Self::ListHead => "List",
-            Self::RangeHead => "Range",
+            Self::Pi => "Pi",
         }
     }
 
     /// Returns the symbolic pattern head representation if this prelude item is a valid pattern head.
     pub fn pattern_head(self) -> Option<ResolvedPatHead> {
         match self {
-            Self::Builtin(BuiltinId::SQRT) => Some(ResolvedPatHead::NamedIntrinsic("sqrt")),
+            Self::Builtin(BuiltinId::SQRT) => Some(ResolvedPatHead::NamedIntrinsic("Sqrt")),
+            Self::Builtin(BuiltinId::SUB) => Some(ResolvedPatHead::NamedIntrinsic("Subtract")),
+            Self::Builtin(BuiltinId::DIV) => Some(ResolvedPatHead::NamedIntrinsic("Divide")),
+            Self::Builtin(BuiltinId::NEG) => Some(ResolvedPatHead::NamedIntrinsic("Negate")),
+            Self::Builtin(BuiltinId::RATIONAL) => Some(ResolvedPatHead::NamedIntrinsic("Rational")),
+            Self::Builtin(BuiltinId::BF) => Some(ResolvedPatHead::NamedIntrinsic("BigFloat")),
             Self::Builtin(bid) => bid.head_id().map(ResolvedPatHead::Builtin),
-            Self::IndexHead => Some(ResolvedPatHead::Builtin(HeadId::INDEX)),
-            Self::ListHead => Some(ResolvedPatHead::Builtin(HeadId::LIST)),
-            Self::RangeHead => Some(ResolvedPatHead::Builtin(HeadId::RANGE)),
             Self::Pi => None,
         }
     }
@@ -149,7 +148,6 @@ pub enum ResolvedStmt {
     },
     Fn {
         id: LocalId,
-        is_pub: bool,
         name: String,
         value: ResolvedExpr,
         span: Span,
@@ -297,6 +295,7 @@ pub enum ResolvedPatKind {
     Bool(bool),
     Str(String),
     Rest(Option<(Slot, String)>),
+    End,
     Add(Vec<ResolvedPat>),
     Mul(Vec<ResolvedPat>),
     Pow(Box<ResolvedPat>, Box<ResolvedPat>),
@@ -516,7 +515,6 @@ impl Resolver {
                 Ok(ResolvedStmt::Sym { decls, span: *span })
             }
             Stmt::Fn(FnDecl {
-                is_pub,
                 name,
                 def,
                 span,
@@ -553,7 +551,6 @@ impl Resolver {
 
                 Ok(ResolvedStmt::Fn {
                     id,
-                    is_pub: *is_pub,
                     name: name.name.clone(),
                     value: resolved_val,
                     span: *span,
@@ -772,13 +769,28 @@ impl Resolver {
 
         if placeholder_arg_positions.is_empty() {
             let r_callee = self.resolve_expr_inner(callee)?;
+            let is_index_call = matches!(
+                r_callee.kind,
+                ResolvedExprKind::Var(VarRef::Prelude(PreludeId::Builtin(BuiltinId::INDEX)))
+            );
             let mut r_args = Vec::with_capacity(args.len());
-            for arg in args {
-                r_args.push(ResolvedCallArg {
-                    name: arg.name.as_ref().map(|id| id.name.clone()),
-                    value: self.resolve_expr_inner(&arg.value)?,
-                    span: arg.span,
-                });
+            for (idx, arg) in args.iter().enumerate() {
+                if is_index_call && idx >= 1 && arg.name.is_none() {
+                    self.in_index_depth += 1;
+                    let val_res = self.resolve_expr_inner(&arg.value);
+                    self.in_index_depth -= 1;
+                    r_args.push(ResolvedCallArg {
+                        name: None,
+                        value: val_res?,
+                        span: arg.span,
+                    });
+                } else {
+                    r_args.push(ResolvedCallArg {
+                        name: arg.name.as_ref().map(|id| id.name.clone()),
+                        value: self.resolve_expr_inner(&arg.value)?,
+                        span: arg.span,
+                    });
+                }
             }
             return Ok(ResolvedExpr::new(
                 ResolvedExprKind::Call {
@@ -1138,6 +1150,13 @@ impl Resolver {
                 };
                 Ok(ResolvedPat::new(ResolvedPatKind::Rest(bound), span))
             }
+            PatAstKind::End => {
+                if self.in_index_depth == 0 {
+                    Err(CompileError::EndOutsideIndex { span })
+                } else {
+                    Ok(ResolvedPat::new(ResolvedPatKind::End, span))
+                }
+            }
             PatAstKind::Add(items) => {
                 let r_items = self.resolve_ac_or_list_children(items, ctx)?;
                 Ok(ResolvedPat::new(ResolvedPatKind::Add(r_items), span))
@@ -1175,9 +1194,17 @@ impl Resolver {
                     }
                 }
 
+                let is_index_pat = matches!(r_head, ResolvedPatHead::Builtin(HeadId::INDEX));
                 let mut r_args = Vec::with_capacity(args.len());
-                for a in args {
-                    r_args.push(self.resolve_pat(a, false, ctx)?);
+                for (idx, a) in args.iter().enumerate() {
+                    if is_index_pat && idx >= 1 {
+                        self.in_index_depth += 1;
+                        let r = self.resolve_pat(a, false, ctx);
+                        self.in_index_depth -= 1;
+                        r_args.push(r?);
+                    } else {
+                        r_args.push(self.resolve_pat(a, false, ctx)?);
+                    }
                 }
                 let mut r_kwargs = Vec::with_capacity(kwargs.len());
                 let mut seen_keys = HashSet::new();
@@ -1202,9 +1229,15 @@ impl Resolver {
             PatAstKind::Index { target, args } => {
                 let mut all_args = Vec::with_capacity(1 + args.len());
                 all_args.push(self.resolve_pat(target, false, ctx)?);
-                for a in args {
-                    all_args.push(self.resolve_pat(a, false, ctx)?);
-                }
+                self.in_index_depth += 1;
+                let idx_res: Result<(), CompileError> = (|| {
+                    for a in args {
+                        all_args.push(self.resolve_pat(a, false, ctx)?);
+                    }
+                    Ok(())
+                })();
+                self.in_index_depth -= 1;
+                idx_res?;
                 Ok(ResolvedPat::new(
                     ResolvedPatKind::App {
                         head: ResolvedPatHead::Builtin(HeadId::INDEX),
@@ -1569,11 +1602,11 @@ mod tests {
         // 3. Multi-line statements vs multi-line pipelines:
         let prog = "\
             sym x, t\n\
-            let f = sin\n\
+            let f = Sin\n\
             (a, b) => a + b\n\
             let xs = [1, 2, 3]\n\
             [10, 20]\n\
-            x\n  | sin\n  | exp\n\
+            x\n  | Sin\n  | Exp\n\
         ";
         let out = compile_module(prog).expect("multi-line module compiles");
         assert_eq!(out.resolved.stmts.len(), 6);
@@ -1593,22 +1626,22 @@ mod tests {
             "\
             sym x, t
             fn diff(e, v) => e
-            let expr = sin(2x * t)
-            let p1 = x | sin | exp
-            let p2 = expr | diff(_, t) | subst(_, ^t => 0.5)
+            let expr = Sin(2x * t)
+            let p1 = x | Sin | Exp
+            let p2 = expr | diff(_, t) | Substitute(_, ^t => 0.5)
             let pairs = [[1, 2], [3, 4]]
-            let p3 = pairs | map(_, p => p[1]^2)
-            let multi = zip_with(_, _, (a, b) => a + b)
-            let kw_part = chop(expr, tol: _)
-            let wild_rule = expr | subst(_, [_ => 0])
+            let p3 = pairs | Map(_, p => p[1]^2)
+            let multi = ZipWith(_, _, (a, b) => a + b)
+            let kw_part = Chop(expr, tolerance: _)
+            let wild_rule = expr | Substitute(_, [_ => 0])
             ",
         )
         .expect("valid v0.4 pipelines and `_` partial applications must compile");
         assert!(out.warnings.is_empty());
 
         // Inspect `diff(_, t)` desugaring -> 1-slot `Unary` synthetic rule,
-        // `zip_with(_, _, ...)` -> 2-slot `Tuple` synthetic rule,
-        // `chop(expr, tol: _)` -> 1-slot `Unary` synthetic rule with keyword `tol`:
+        // `ZipWith(_, _, ...)` -> 2-slot `Tuple` synthetic rule,
+        // `Chop(expr, tolerance: _)` -> 1-slot `Unary` synthetic rule with keyword `tolerance`:
         let stmts = &out.resolved.stmts;
         let ResolvedStmt::Let {
             name: m_name,
@@ -1645,7 +1678,7 @@ mod tests {
                 let ResolvedExprKind::Call { args, .. } = &r.body.kind else {
                     panic!("expected Call body");
                 };
-                assert_eq!(args[1].name.as_deref(), Some("tol"));
+                assert_eq!(args[1].name.as_deref(), Some("tolerance"));
                 assert!(matches!(
                     args[1].value.kind,
                     ResolvedExprKind::Var(VarRef::PatSlot { slot: 0, .. })
@@ -1680,19 +1713,19 @@ mod tests {
 
         // 3. Hard compile errors on nested `_` and bare `_` (`SPEC.md` §3.2 & `ARCHITECTURE_HANDOFF.md` §7.3):
         assert!(matches!(
-            compile_module("let pairs = [[1, 2]]; pairs | map(_, _[1]^2)"),
+            compile_module("let pairs = [[1, 2]]; pairs | Map(_, _[1]^2)"),
             Err(CompileError::NestedPlaceholder { .. })
         ));
         assert!(matches!(
-            compile_module("Add(_, sin(_))"),
+            compile_module("Add(_, Sin(_))"),
             Err(CompileError::NestedPlaceholder { .. })
         ));
         assert!(matches!(
-            compile_module("Add(sin(_), _)"),
+            compile_module("Add(Sin(_), _)"),
             Err(CompileError::NestedPlaceholder { .. })
         ));
         assert!(matches!(
-            compile_module("sin(_)(_)"),
+            compile_module("Sin(_)(_)"),
             Err(CompileError::NestedPlaceholder { .. })
         ));
         assert!(matches!(
@@ -1708,7 +1741,7 @@ mod tests {
             Err(CompileError::BarePlaceholder { .. })
         ));
         assert!(matches!(
-            compile_expr("sin((_))"),
+            compile_expr("Sin((_))"),
             Err(CompileError::BarePlaceholder { .. })
         ));
         assert!(matches!(
@@ -1725,7 +1758,7 @@ mod tests {
             Err(CompileError::UndeclaredIdent { ref name, .. }) if name == "Sni"
         ));
         assert!(matches!(
-            compile_module("[ Sni(x) => cos(x) ]"),
+            compile_module("[ Sni(x) => Cos(x) ]"),
             Err(CompileError::UndeclaredIdent { ref name, .. }) if name == "Sni"
         ));
         assert!(matches!(
@@ -1816,12 +1849,12 @@ mod tests {
             let tail_fn = [first, ..rest] => rest
             let ac_rest = a + ..rest => rest
             let neg_coeff = -2x => x
-            let half_pow = x ^ (1 / 2) => sqrt(x)
+            let half_pow = x ^ (1 / 2) => Sqrt(x)
             let user_app = f(u, opt: 1) => u
             ",
         )
         .expect("valid v0.4 patterns");
-        // `x ^ (1 / 2) => sqrt(x)` warns that unpinned `x` shadows `sym x`:
+        // `x ^ (1 / 2) => Sqrt(x)` warns that unpinned `x` shadows `sym x`:
         assert_eq!(pat_mod.warnings.len(), 2);
 
         // Verify `-2x => x` folded `-2` into a single `ResolvedPatKind::Int(-2)` inside `Mul`:
@@ -1869,7 +1902,7 @@ mod tests {
             Err(CompileError::RestOutsideAcOrList { .. })
         ));
         assert!(matches!(
-            compile_expr("sin(..rest) => rest"),
+            compile_expr("Sin(..rest) => rest"),
             Err(CompileError::RestOutsideAcOrList { .. })
         ));
         assert!(matches!(
@@ -1906,23 +1939,29 @@ mod tests {
         let spec_showcase = "\
             sym x: Real
             let pythagorean = [
-              sin(a)^2 + cos(a)^2 => 1,
+              Sin(a)^2 + Cos(a)^2 => 1,
             ]
-            pub fn wave(t, omega: 1.0, phase: 0.0) => cos(omega * t + phase)
-            pub fn diff = [
-              (c, v)      => 0                               where is_sym(v) && free_of(c, v),
-              (v, v)      => 1                               where is_sym(v),
-              (u + w, v)  => diff(u, v) + diff(w, v)         where is_sym(v),
-              (u * w, v)  => diff(u, v) * w + u * diff(w, v) where is_sym(v),
-              (u^n, v)    => n * u^(n - 1) * diff(u, v)      where is_sym(v) && is_int_lit(n),
+            fn Wave(t, omega: 1.0, phase: 0.0) => Cos(omega * t + phase)
+            fn Diff = [
+              (c, v)      => 0                               where IsSymbol(v) && FreeOf(c, v),
+              (v, v)      => 1                               where IsSymbol(v),
+              (u + w, v)  => Diff(u, v) + Diff(w, v)         where IsSymbol(v),
+              (u * w, v)  => Diff(u, v) * w + u * Diff(w, v) where IsSymbol(v),
+              (u^n, v)    => n * u^(n - 1) * Diff(u, v)      where IsSymbol(v) && IsInteger(n),
             ]
-            let abs_x = piecewise([
-              Ge(x, 0) => x,
-              true     => -x,
+            let absX = Piecewise([
+              GreaterEqual(x, 0) => x,
+              true               => -x,
             ])
         ";
         let showcase_out = compile_module(spec_showcase).expect("SPEC.md showcase compiles cleanly");
         assert!(showcase_out.warnings.is_empty());
         assert_eq!(showcase_out.resolved.stmts.len(), 5);
+
+        // Reserved `import` keyword produces a clear error until Stage 6 modules land:
+        assert!(matches!(
+            compile_module("import \"linalg\""),
+            Err(CompileError::ImportNotSupportedYet { .. })
+        ));
     }
 }

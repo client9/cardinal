@@ -1,19 +1,19 @@
 // Arbitrary-Precision Many-Digits Showcase (Problems C01, C04 & C10)
 // Run: cardinal examples/many_digits.cdl
 
-let e = exp(1)
+let e = Exp(1)
 
 // Extract the first `k` decimal digits after `.` using 10 guard digits:
-let first_frac_digits = (val, k) =>
-  real_digits(val, k + 10, at: -1)
-  | first
-  | drop(_, -10)
-  | map(_, to_str)
-  | join
+let firstFractionDigits = (val, k) =>
+  RealDigits(val, k + 10, at: -1)
+  | First
+  | Drop(_, -10)
+  | Map(_, ToString)
+  | Join
 
-let c01 = eval_bf(sin(tan(cos(1))), digits: 40) | first_frac_digits(_, 10)
-let c04 = eval_bf(exp(pi * sqrt(2011)), digits: 100) | first_frac_digits(_, 10)
-let c10 = eval_bf(cbrt(7 + 2^(1/5) - 5 * 8^(1/5)) + 4^(1/5) - 2^(1/5), digits: 50)
-  | first_frac_digits(_, 10)
+let c01 = EvaluateBigFloat(Sin(Tan(Cos(1))), digits: 40) | firstFractionDigits(_, 10)
+let c04 = EvaluateBigFloat(Exp(Pi * Sqrt(2011)), digits: 100) | firstFractionDigits(_, 10)
+let c10 = EvaluateBigFloat(CubeRoot(7 + 2^(1/5) - 5 * 8^(1/5)) + 4^(1/5) - 2^(1/5), digits: 50)
+  | firstFractionDigits(_, 10)
 
 [c01, c04, c10]

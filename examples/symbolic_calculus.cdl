@@ -3,22 +3,22 @@
 
 sym x
 
-fn diff = [
-  (c, v)      => 0                               where is_sym(v) && free_of(c, v),
-  (v, v)      => 1                               where is_sym(v),
-  (u + w, v)  => diff(u, v) + diff(w, v)         where is_sym(v),
-  (u * w, v)  => diff(u, v) * w + u * diff(w, v) where is_sym(v),
-  (u^n, v)    => n * u^(n - 1) * diff(u, v)      where is_sym(v) && is_exact_int(n),
-  (sin(u), v) => cos(u) * diff(u, v)             where is_sym(v),
-  (cos(u), v) => -sin(u) * diff(u, v)            where is_sym(v),
+fn Diff = [
+  (c, v)      => 0                               where IsSymbol(v) && FreeOf(c, v),
+  (v, v)      => 1                               where IsSymbol(v),
+  (u + w, v)  => Diff(u, v) + Diff(w, v)         where IsSymbol(v),
+  (u * w, v)  => Diff(u, v) * w + u * Diff(w, v) where IsSymbol(v),
+  (u^n, v)    => n * u^(n - 1) * Diff(u, v)      where IsSymbol(v) && IsInteger(n),
+  (Sin(u), v) => Cos(u) * Diff(u, v)             where IsSymbol(v),
+  (Cos(u), v) => -Sin(u) * Diff(u, v)            where IsSymbol(v),
 ]
 
-let trig_simplify = [
-  sin(a)^2 + cos(a)^2 + ..rest          => 1 + rest,
-  c * sin(a)^2 + c * cos(a)^2 + ..rest  => c + rest,
+let trigSimplify = [
+  Sin(a)^2 + Cos(a)^2 + ..rest         => 1 + rest,
+  c * Sin(a)^2 + c * Cos(a)^2 + ..rest => c + rest,
 ]
 
-// Differentiate sin(2x)^2 + cos(2x)^2 + x^3 and simplify:
-let expr = sin(2x)^2 + cos(2x)^2 + x^3
-let deriv = expr | rewrite(_, trig_simplify) | diff(_, x)
-[deriv, subst(deriv, ^x => 5)]
+// Differentiate Sin(2x)^2 + Cos(2x)^2 + x^3 and simplify:
+let expr = Sin(2x)^2 + Cos(2x)^2 + x^3
+let deriv = expr | Rewrite(_, trigSimplify) | Diff(_, x)
+[deriv, Substitute(deriv, ^x => 5)]
