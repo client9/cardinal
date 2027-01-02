@@ -20,9 +20,10 @@ use crate::ast::{
     BinaryOp, Block, CallArg, CompileError, ElseBranch, Expr, ExprKind, FnDecl, FnDef, Ident,
     Module, ParamAst, PatAst, PatAstKind, RuleLhsAst, Stmt, SymBind, UnaryOp,
 };
+use crate::bignum::{self, ExactOwned, InexactOwned, NumRef};
 use crate::lexer::{tokenize, Span, Token, TokenKind};
 use crate::stack::{stack_exhausted, with_large_stack, MAX_NESTING_DEPTH};
-use crate::{BigIntVal, BigRatVal};
+use crate::BigIntVal;
 
 // Binding power levels
 const BP_NONE: u8 = 0;
@@ -1166,45 +1167,8 @@ fn expr_to_pat(expr: Expr) -> Result<PatAst, CompileError> {
             BinaryOp::Div => {
                 let lp = expr_to_pat(*lhs)?;
                 let rp = expr_to_pat(*rhs)?;
-                // Fold exact integer literal fractions (`1 / 2` -> `Rational(1, 2)`) so patterns
-                // like `x ^ (1 / 2) => sqrt(x)` match canonical `DagArena` rationals!
-                let as_bi = |k: &PatAstKind| -> Option<BigIntVal> {
-                    match k {
-                        PatAstKind::Int(i) => Some(BigIntVal::from_i64(*i)),
-                        PatAstKind::BigInt(bi) => Some(bi.clone()),
-                        _ => None,
-                    }
-                };
-                if let (Some(num_bi), Some(den_bi)) = (as_bi(&lp.kind), as_bi(&rp.kind)) {
-                    if den_bi.is_zero() {
-                        return Err(CompileError::DivisionByZeroInPattern { span });
-                    }
-                    let r = BigRatVal::from_bigint_pair(&num_bi, &den_bi)
-                        .map_err(|_| CompileError::IntegerLiteralOverflow { span })?;
-                    if r.is_integer() {
-                        let nbi = r.numerator_bigint();
-                        if let Some(iv) = nbi.try_to_i64() {
-                            return Ok(PatAst::new(PatAstKind::Int(iv), span));
-                        }
-                        return Ok(PatAst::new(PatAstKind::BigInt(nbi), span));
-                    }
-                    return Ok(PatAst::new(PatAstKind::Rational(r), span));
-                }
-                // Divide inexact literals directly: `2 * 3.0^(-1)` would round twice, unlike `2/3.0`.
-                let as_f64 = |k: &PatAstKind| -> Option<f64> {
-                    match k {
-                        PatAstKind::Int(i) => Some(*i as f64),
-                        PatAstKind::Float(v) => Some(*v),
-                        _ => None,
-                    }
-                };
-                if let (Some(num), Some(den)) = (as_f64(&lp.kind), as_f64(&rp.kind)) {
-                    if den == 0.0 {
-                        return Err(CompileError::DivisionByZeroInPattern { span });
-                    }
-                    if !matches!(lp.kind, PatAstKind::Int(0)) {
-                        return Ok(PatAst::new(PatAstKind::Float(num / den), span));
-                    }
+                if let Some(folded) = try_fold_pat_div(&lp.kind, &rp.kind, span)? {
+                    return Ok(PatAst::new(folded, span));
                 }
                 let inv_rhs = PatAst::new(
                     PatAstKind::Pow(
@@ -1327,4 +1291,61 @@ fn expr_to_pat(expr: Expr) -> Result<PatAst, CompileError> {
             span,
         }),
     }
+}
+
+fn pat_num_ref(k: &PatAstKind) -> Option<(NumRef<'_>, bool)> {
+    match k {
+        PatAstKind::Int(i) => Some((NumRef::Int(*i), true)),
+        PatAstKind::BigInt(bi) => Some((NumRef::BigInt(bi), true)),
+        PatAstKind::Rational(r) => Some((NumRef::Rat(r), true)),
+        PatAstKind::Float(f) => Some((NumRef::Float(*f), false)),
+        PatAstKind::BigFloat(bf) => Some((NumRef::BigFloat(bf), false)),
+        _ => None,
+    }
+}
+
+/// Folds `lhs / rhs` directly when both pattern operands are numeric literals (`Int`, `BigInt`,
+/// `Rational`, `Float`, `BigFloat`), matching `DagArena::div` without double rounding `lhs * rhs^(-1)`.
+fn try_fold_pat_div(
+    lhs: &PatAstKind,
+    rhs: &PatAstKind,
+    span: Span,
+) -> Result<Option<PatAstKind>, CompileError> {
+    let (Some((na, a_exact)), Some((nb, b_exact))) = (pat_num_ref(lhs), pat_num_ref(rhs)) else {
+        return Ok(None);
+    };
+    if bignum::numeric_cmp(nb, NumRef::Int(0)) == Some(std::cmp::Ordering::Equal) {
+        return Err(CompileError::DivisionByZeroInPattern { span });
+    }
+    if matches!(lhs, PatAstKind::Int(0)) {
+        return Ok(Some(PatAstKind::Int(0)));
+    }
+    if a_exact && b_exact {
+        let ex = bignum::div_exact(na, nb)
+            .map_err(|_| CompileError::DivisionByZeroInPattern { span })?;
+        return Ok(Some(match ex {
+            ExactOwned::Int(i) => PatAstKind::Int(i),
+            ExactOwned::BigInt(bi) => PatAstKind::BigInt(bi),
+            ExactOwned::Rat(r) => PatAstKind::Rational(r),
+        }));
+    }
+    let outside_f64 = |n: NumRef<'_>| match n {
+        NumRef::BigInt(_) | NumRef::Rat(_) => !bignum::exact_to_f64(n).is_normal(),
+        _ => false,
+    };
+    let use_bf = matches!(na, NumRef::BigFloat(_))
+        || matches!(nb, NumRef::BigFloat(_))
+        || outside_f64(na)
+        || outside_f64(nb);
+    if use_bf {
+        let ix = bignum::div_inexact_bf(na, nb)
+            .map_err(|_| CompileError::DivisionByZeroInPattern { span })?;
+        return Ok(Some(match ix {
+            InexactOwned::Float(f) => PatAstKind::Float(f),
+            InexactOwned::BigFloat(bf) => PatAstKind::BigFloat(bf),
+        }));
+    }
+    Ok(Some(PatAstKind::Float(
+        bignum::exact_to_f64(na) / bignum::exact_to_f64(nb),
+    )))
 }

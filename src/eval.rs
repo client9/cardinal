@@ -1048,13 +1048,28 @@ impl Evaluator {
 // 4. Concrete Condition Validation & Slot-Mask Analysis Helpers
 // ============================================================================
 
-/// Builds an `Add` pattern in the form `DagArena::add_many` stores sums: like terms merged, so that
-/// `u + u` is `2*u`.
+/// Builds an `Add` pattern in the form `DagArena::add_many` stores sums: numeric terms folded into
+/// one constant, exact `0` dropped, and like terms merged so that `u + u` is `2*u`.
 fn canonical_add_pat(arena: &mut DagArena, items: Vec<Pat>) -> Result<Pat, RuntimeError> {
     let original = Pat::add(items);
     let Pat::App { args, .. } = &original else {
         return Ok(original);
     };
+
+    let mut const_sum: Option<Value> = None;
+    let mut terms = Vec::with_capacity(args.len());
+    for arg in args {
+        match arg {
+            Pat::Lit(v) if v.is_number() => {
+                const_sum = Some(match const_sum {
+                    Some(acc) => arena.add(acc, *v)?,
+                    None => *v,
+                });
+            }
+            other => terms.push(other.clone()),
+        }
+    }
+
     let split = |term: &Pat| match term {
         Pat::App {
             head: HeadId::MUL,
@@ -1067,14 +1082,33 @@ fn canonical_add_pat(arena: &mut DagArena, items: Vec<Pat>) -> Result<Pat, Runti
         },
         _ => (Value::Int(1), term.clone()),
     };
-    let mut terms = merge_like_pats(arena, args, split, |arena, coeff, base| {
+    let unmerged_len = terms.len();
+    let mut terms = merge_like_pats(arena, &terms, split, |arena, coeff, base| {
         canonical_mul_pat(arena, vec![Pat::Lit(coeff), base])
     })?;
-    Ok(if terms.len() == 1 && args.len() > 1 {
-        terms.remove(0)
-    } else {
-        Pat::add(terms)
-    })
+
+    let Some(c) = const_sum else {
+        return Ok(if terms.len() == unmerged_len {
+            original
+        } else if terms.len() == 1 {
+            terms.remove(0)
+        } else {
+            Pat::add(terms)
+        });
+    };
+    if terms.is_empty() {
+        return Ok(Pat::Lit(c));
+    }
+    // `0 + ..rest` needs its enclosing `Add`: keep exact `0` there, and drop it everywhere else.
+    if c.is_exact_zero() && !matches!(terms.as_slice(), [Pat::Rest(_)]) {
+        return Ok(if terms.len() == 1 {
+            terms.remove(0)
+        } else {
+            Pat::add(terms)
+        });
+    }
+    terms.insert(0, Pat::Lit(c));
+    Ok(Pat::add(terms))
 }
 
 /// Merges equal patterns within a sum or product. `split` gives an item's `(weight, base)` (coefficient

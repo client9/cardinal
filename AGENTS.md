@@ -20,7 +20,7 @@ Prefer not using external libraries unless they truly add unique value. `malachi
 - **Stage 1, Stage 2 & Stage 2.5 (v0.4 Runtime Foundations): COMPLETE**
 - **Stage 3 (v0.4 Surface Compiler — Lexer, Pratt Parser & Scope/Pin/`_` Resolver): COMPLETE**
 - **Stage 4 (v0.4 AST/HIR Evaluator, Closures, Builtins & Zero-Copy Slicing): COMPLETE**
-- **Stage 5 (One-Shot CLI & `malachite` Arbitrary-Precision Numeric Tower): COMPLETE** (`45/45` unit, acceptance, doctest & CLI tests passing, zero clippy warnings):
+- **Stage 5 (One-Shot CLI & `malachite` Arbitrary-Precision Numeric Tower): COMPLETE** (`94/94` unit, acceptance, regression, doctest & CLI tests passing, zero clippy warnings):
   - **Stage 5A:** One-shot CLI (`src/bin/cardinal.rs`: `<file.cdl>`, `-e`, piped `stdin`, `--doc [topic]`, pure `last_value` `stdout`, `file:line:col` caret `stderr` diagnostics).
   - **Stage 5B:** `malachite` arbitrary-precision `BigInt`, `Rational`, and Model A `BigFloat` ($\min(p_1, p_2)$ precision propagation across `f64` at $p=53$ and `BigFloat(p)`, $>17$-digit float literals, `bf`, `eval_bf`, `prec_bits`, `16 B` `Copy` `Value`) + full elementary, rounding/modular (`floor`, `ceil`, `trunc`, `round`, `mod`, `rem`), and base-digit (`real_digits`, `from_digits`) suite.
 - **Stage 6+ (NEXT — `ARCHITECTURE_HANDOFF.md` §10):** Model C Certified Ball Arithmetic (`[mid ± rad]` adaptive `eval_bf` + optional `Ball` type), Persistent REPL, I/O + `Result` + `import`, Multi-Error LSP, and `egg` / Linear Algebra (`faer` + exact Bareiss).

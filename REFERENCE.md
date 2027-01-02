@@ -2275,9 +2275,9 @@ sym x
 symbols(val)
 ```
 
-**Returns the sorted list of distinct `Sym` atoms appearing anywhere in `val`.**
+**Returns the sorted list of distinct leaf `Sym` atoms appearing in `val`.**
 
-Uses 64-bit `sym_bloom` filters and DAG memoization.
+Collects variable/indeterminate `Sym` leaves (excluding applied function heads `f(...)`, whereas `contains` / `free_of` check both leaves and applied heads). Uses 64-bit `sym_bloom` filters and DAG memoization.
 
 **Examples:**
 
@@ -2376,9 +2376,9 @@ subst(expr, ^x => v1, ^y => v2, ...)
 subst(expr, [^x => v1, ^y => v2])
 ```
 
-**Simultaneous bottom-up substitution of pinned symbols or concrete subexpressions.**
+**Simultaneous outermost-first substitution of pinned symbols or concrete subexpressions.**
 
-Validates that every rule LHS is a concrete/pinned target (`^x`, literals, or compound patterns with zero unpinned wildcards), raising `UnpinnedSubstTarget` on bare `x => v` so forgotten `^` pins never wipe out `expr`. Runs as a single pass with no size or depth budget, and skips `piecewise` branches whose guard becomes `false`.
+Validates that every rule LHS is a concrete/pinned target (`^x`, literals, or compound patterns with zero unpinned wildcards), raising `UnpinnedSubstTarget` on bare `x => v` so forgotten `^` pins never wipe out `expr`. Matches original subtrees outermost-first without descending into replacements or re-matching rebuilt parents, runs as a single pass with no size or depth budget, and skips `piecewise` branches whose guard becomes `false`.
 
 **Examples:**
 
@@ -2673,7 +2673,7 @@ sym r: Real, z
 contains(val, sym_atom)
 ```
 
-**Returns `true` iff `sym_atom` occurs anywhere inside `val` (`O(1)` bloom-filtered fast path).**
+**Returns `true` iff `sym_atom` occurs inside `val` as a leaf or applied head (`O(1)` bloom-filtered fast path).**
 
 Second argument must evaluate to a `Sym`. Dual of `free_of`.
 

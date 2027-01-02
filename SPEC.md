@@ -31,7 +31,7 @@ Evaluates `expr` eagerly (without `x` in scope on the RHS) and binds the resulti
 ```text
 sym x, y: Real, z: Positive, k: Integer
 ```
-Allocates a fresh symbolic atom (`SymId`) with display name `"x"` and `Domain` metadata (`Complex` by default, or `Real`, `Positive`, `Integer`), binding `Value::Sym(SymId)` to `x` in the current lexical scope. Separate `sym x` declarations in distinct scopes produce distinct `SymId`s, and applying them (`f(x)`) produces distinct heads. Where a head is given by name (`with_head(e, "f")`), the first symbol declared with that name is used.
+Allocates a fresh symbolic atom (`SymId`) with display name `"x"` and `Domain` metadata (`Complex` by default, or `Real`, `Positive`, `Integer`), binding `Value::Sym(SymId)` to `x` in the current lexical scope. Separate `sym x` declarations in distinct scopes produce distinct `SymId`s, and applying them (`f(x)`) produces distinct heads (`contains` / `free_of` treat `f` as occurring in `f(x)`, while `symbols(e)` returns only leaf `Sym` atoms). Where a head is given by name (`with_head(e, "f")`), the first symbol declared with that name is used.
 
 ### 2.3 First-Class Rules (`=>`) & Lists of Rules (`[...]`)
 There is no separate `rules` keyword, `match` keyword, or `|x|` closure syntax. Instead, `=>` is a fundamental right-associative binding operator producing a first-class `Value::Rule(RuleId)`:

@@ -882,3 +882,150 @@ fn rewrite_top_down_does_not_descend_into_replacements() {
         assert_eq!(run(&format!("sym f, g, h, x, y, dx; {src}")), expected, "{src}");
     }
 }
+
+// --- Post-review fixes: compound `subst`, heads, patterns, grids, DAG flatten, and packing ---
+
+#[test]
+fn subst_matches_compound_targets_before_subexpressions() {
+    let cases = [
+        ("subst(f(x) + x, [f(^x) => y, ^x => 0])", "y"),
+        ("subst(x^2 + x, [^x^2 => y, ^x => 3])", "3 + y"),
+        ("subst(f(f(x)), [f(f(^x)) => y, f(^x) => 0])", "y"),
+        ("subst(sin(x) + cos(x) + x, [sin(^x) => y, ^x => 0])", "1 + y"),
+    ];
+    for (src, expected) in cases {
+        assert_eq!(run(&format!("sym f, x, y; {src}")), expected, "{src}");
+    }
+}
+
+#[test]
+fn head_by_name_resolves_to_symbol_even_if_interned_earlier() {
+    assert_eq!(
+        run("let e = with_head([1], \"f\"); sym f; [e == f(1), with_head(f(1), head(f(1))) == f(1)]"),
+        "[false, true]"
+    );
+    assert_eq!(
+        run("sym f, t; [free_of(f(t), f), contains(f(t), f), symbols(f(t))]"),
+        "[false, true, [t]]"
+    );
+}
+
+#[test]
+fn add_patterns_fold_numeric_literals_and_bigfloat_div_avoids_double_rounding() {
+    let cases = [
+        ("(1 + 2 + u => u)(3 + x)", "x"),
+        ("(2*(u + 1) + 3 => u)(2*x + 5)", "x"),
+        ("((u + 1)/2 + 1/2 => u)((x + 1)/2 + 1/2)", "x"),
+        ("((u + 1)/2 - 1/2 => u)((x + 1)/2 - 1/2)", "x"),
+        ("(0 + u => u)(x)", "x"),
+        (
+            "((49.00000000000000000000 / 49.00000000000000000000) * u => u)((49.00000000000000000000 / 49.00000000000000000000) * x)",
+            "x",
+        ),
+    ];
+    for (src, expected) in cases {
+        assert_eq!(run(&format!("sym x; {src}")), expected, "{src}");
+    }
+    assert!(matches!(
+        run_err("sym x; (0.0 + u => u)(x)"),
+        RuntimeError::Eval(EvalError::MatchError { .. })
+    ));
+}
+
+#[test]
+fn range_and_linspace_handle_equal_bounds_tiny_steps_and_extreme_exponents() {
+    within_seconds(10, || {
+        assert_eq!(run("range(1.0, 1.0, step: 1e-20)"), "[1.0]");
+        assert_eq!(
+            run("range(bf(1, 53), bf(1, 53), step: bf(\"1e-100\", 53))"),
+            "[1.0]"
+        );
+        assert_eq!(
+            run("range(bf(1, 53), bf(1, 200) + bf(\"1e-50\", 200), step: bf(\"1e-55\", 200))"),
+            "[1.0]"
+        );
+        assert_eq!(
+            run_err("range(bf(1, 53), bf(2, 53), step: bf(\"1e-100\", 53))"),
+            RuntimeError::Eval(EvalError::SizeLimitExceeded { max: MAX_LIST_LEN })
+        );
+        assert_eq!(
+            run("linspace(0.0, 10^(-400), 3)"),
+            "[0.0, 5.0e-401, 1.0e-400]"
+        );
+        assert_eq!(
+            run("linspace(0.0, 10^400, 3)"),
+            "[0.0, 5.0e399, 1.0e400]"
+        );
+        assert_eq!(
+            run("range(0.0, 3*10^(-400), step: 10^(-400))"),
+            "[0.0, 1.0e-400, 2.0e-400, 3.0e-400]"
+        );
+        assert_eq!(
+            run("linspace(-1e308, 1e308, 3) == [-1e308, 0.0, 1e308]"),
+            "true"
+        );
+        assert_eq!(
+            run("range(-1e308, 1e308, step: 1.5e308) == [-1e308, 0.5e308]"),
+            "true"
+        );
+    });
+}
+
+#[test]
+fn flatten_on_shared_dag_enforces_size_limit_quickly() {
+    within_seconds(10, || {
+        assert_eq!(
+            run_err("let big = nest(x => [x, x, 0.5], [1], 200); flatten(big)"),
+            RuntimeError::Eval(EvalError::SizeLimitExceeded { max: MAX_LIST_LEN })
+        );
+    });
+}
+
+#[test]
+fn eval_bf_guard_rounding_skips_dead_piecewise_and_compound_indices_reduce() {
+    assert_eq!(
+        run("sym f; let s = 1 + 1/2^66; eval_bf(piecewise([Ne(f(s), f(1)) => piecewise([Ne(f(s), f(1)) => 1]), true => 7]), 64)"),
+        "7.0"
+    );
+    let idx_cases = [
+        ("eval_f64(x[floor(pi) + 1])", "x[4]"),
+        ("eval_f64(x[2*ceil(sqrt(2)) - 1])", "x[3]"),
+        ("eval_bf(x[10^30 + floor(pi)], 53)", "x[1000000000000000000000000000003]"),
+        ("eval_f64(x[piecewise([Lt(pi, 3) => ln(-1), true => 2])])", "x[2]"),
+    ];
+    for (src, expected) in idx_cases {
+        assert_eq!(run(&format!("sym x; {src}")), expected, "{src}");
+    }
+}
+
+#[test]
+fn tabulated_and_reshaped_rulesets_and_single_chunk_matrices_stay_packed() {
+    assert_eq!(
+        run("let M = tabulate([2, 2], (i, j) => (x => x + i + j)); M[1](10)"),
+        "12"
+    );
+    assert_eq!(
+        run("let M = reshape([1 => \"a\", 2 => \"b\", 3 => \"c\", 4 => \"d\"], [2, 2]); [M[1](2), M[2](4)]"),
+        "[\"b\", \"d\"]"
+    );
+    assert_eq!(
+        run("transpose(chunk([1, 2, 3], 5))"),
+        "[[1], [2], [3]]"
+    );
+
+    // Rust `Guard::cmp(CmpOp::Eq, ...)` builder preserves strict `0` vs `0.0` separation:
+    let mut arena = DagArena::new();
+    let rule = cardinal_core::pattern::Rule::new(
+        "r",
+        cardinal_core::pattern::Pat::var("x"),
+        cardinal_core::pattern::Rhs::int(1),
+    )
+    .where_guard(cardinal_core::pattern::Guard::cmp(
+        cardinal_core::pattern::CmpOp::Eq,
+        cardinal_core::pattern::Rhs::var("x"),
+        cardinal_core::pattern::Rhs::int(0),
+    ));
+    let rv = arena.compile_rule(rule).unwrap();
+    assert_eq!(arena.call_callable(rv, &[cardinal_core::Value::Int(0)], &[]).unwrap(), cardinal_core::Value::Int(1));
+    assert!(arena.call_callable(rv, &[cardinal_core::Value::float(0.0)], &[]).is_err());
+}

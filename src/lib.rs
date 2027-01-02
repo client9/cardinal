@@ -1319,11 +1319,11 @@ impl DagArena {
     /// Resolves to the first symbol declared as `name`, or to a name-only head if there is none.
     /// Use `sym_head` when the symbol is known, since distinct symbols may share a name.
     pub fn intern_head(&mut self, name: &str) -> HeadId {
-        if let Some(&id) = self.user_heads.get(name) {
-            return id;
-        }
         if let Some(&sym) = self.first_sym_named.get(name) {
             return self.sym_head(sym);
+        }
+        if let Some(&id) = self.user_heads.get(name) {
+            return id;
         }
         let id = self.alloc_user_head(name.to_string());
         self.user_heads.insert(name.to_string(), id);
@@ -2149,21 +2149,34 @@ impl DagArena {
 
     // --- Core Numeric Arithmetic Helpers (`SPEC.md` §4.4) ---
 
+    /// True if `v` is an exact `BigInt` or `Rational` outside the normal IEEE-754 `f64` range.
+    pub(crate) fn is_exact_outside_f64(&self, v: Value) -> bool {
+        match v {
+            Value::BigInt(_) | Value::Rational(_) => {
+                !self.as_f64_lossy(v).is_some_and(f64::is_normal)
+            }
+            _ => false,
+        }
+    }
+
+    /// True if numeric grid generation (`range`, `linspace`) over `vals` can run in hardware `f64`.
+    pub(crate) fn can_use_f64_grid(&self, vals: &[Value]) -> bool {
+        vals.iter().all(|v| v.is_number())
+            && vals.iter().any(|v| matches!(v, Value::Float(_)))
+            && !vals
+                .iter()
+                .any(|&v| matches!(v, Value::BigFloat(_)) || self.is_exact_outside_f64(v))
+    }
+
     /// True if an operation on numbers `a` and `b` must run in `BigFloat` arithmetic rather than `f64`.
     ///
     /// Besides `BigFloat` operands, this covers a `Float` combined with an exact number outside the normal
     /// `f64` range: converting `10^400` or `10^(-400)` to `f64` would turn it into `inf` or `0.0`.
     fn needs_bigfloat_op(&self, a: Value, b: Value) -> bool {
-        let outside_f64 = |v: Value| match v {
-            Value::BigInt(_) | Value::Rational(_) => {
-                !self.as_f64_lossy(v).is_some_and(f64::is_normal)
-            }
-            _ => false,
-        };
         match (a.is_exact_number(), b.is_exact_number()) {
             (true, true) => false,
-            (true, false) => matches!(b, Value::BigFloat(_)) || outside_f64(a),
-            (false, true) => matches!(a, Value::BigFloat(_)) || outside_f64(b),
+            (true, false) => matches!(b, Value::BigFloat(_)) || self.is_exact_outside_f64(a),
+            (false, true) => matches!(a, Value::BigFloat(_)) || self.is_exact_outside_f64(b),
             (false, false) => matches!(a, Value::BigFloat(_)) || matches!(b, Value::BigFloat(_)),
         }
     }
@@ -3611,11 +3624,96 @@ impl DagArena {
         self.intern_raw(HeadId::PIECEWISE, flat).map(Value::Expr)
     }
 
-    /// True if an index argument is a symbol-free expression such as `floor(pi)`, which numeric
-    /// evaluation may reduce to an exact integer. Other indices are left untouched.
+    /// True if an index argument is a symbol-free expression such as `floor(pi)` or `1 + floor(pi)`,
+    /// which numeric evaluation may reduce to an exact integer. Other indices are left untouched.
     fn is_constant_index_expr(&self, v: Value) -> bool {
         matches!(v, Value::Expr(id) if self.node(id).head != HeadId::RANGE)
             && self.value_bloom(v) == 0
+    }
+
+    /// Evaluates a symbol-free index expression, keeping integer arithmetic (`1 + floor(pi)`) exact
+    /// while evaluating transcendental/rounding subexpressions via `eval_f64` (`None`) or `eval_bf` (`Some(bits)`).
+    fn eval_index_arg(&mut self, a: Value, bf_bits: Option<u64>) -> Result<Value, EvalError> {
+        if !self.is_constant_index_expr(a) {
+            return Ok(a);
+        }
+        let candidate = self.eval_exact_int_or_inexact(a, bf_bits)?;
+        Ok(if candidate.is_exact_integer() {
+            candidate
+        } else {
+            a
+        })
+    }
+
+    fn eval_exact_int_or_inexact(
+        &mut self,
+        v: Value,
+        bf_bits: Option<u64>,
+    ) -> Result<Value, EvalError> {
+        self.check_stack()?;
+        match v {
+            Value::Int(_) | Value::BigInt(_) => Ok(v),
+            Value::Expr(id) if self.kwargs_of(id).is_empty() => {
+                let head = self.node(id).head;
+                match head {
+                    HeadId::ADD | HeadId::MUL | HeadId::MOD | HeadId::REM => {
+                        let raw = self.args_of(id).to_vec();
+                        let mut evaled = Vec::with_capacity(raw.len());
+                        for child in raw {
+                            evaled.push(self.eval_exact_int_or_inexact(child, bf_bits)?);
+                        }
+                        if evaled.iter().all(|x| x.is_exact_integer()) {
+                            return self.app(head, evaled);
+                        }
+                    }
+                    HeadId::POW => {
+                        let raw = self.args_of(id).to_vec();
+                        let b = self.eval_exact_int_or_inexact(raw[0], bf_bits)?;
+                        let e = self.eval_exact_int_or_inexact(raw[1], bf_bits)?;
+                        if b.is_exact_integer()
+                            && e.is_exact_integer()
+                            && self.numeric_cmp(e, Value::Int(0)) != Some(Ordering::Less)
+                        {
+                            return self.pow(b, e);
+                        }
+                    }
+                    HeadId::PIECEWISE => {
+                        let raw = self.args_of(id).to_vec();
+                        let mut kept = Vec::new();
+                        for &[cond, val] in raw.as_chunks::<2>().0 {
+                            let c = match bf_bits {
+                                None => self.eval_f64(cond)?,
+                                Some(bits) => self.eval_bf(cond, bits)?,
+                            };
+                            if c == Value::Bool(false) {
+                                continue;
+                            }
+                            let b = self.eval_exact_int_or_inexact(val, bf_bits)?;
+                            if c == Value::Bool(true) && kept.is_empty() {
+                                return Ok(b);
+                            }
+                            kept.push((c, b));
+                            if c == Value::Bool(true) {
+                                break;
+                            }
+                        }
+                        if kept.is_empty() {
+                            kept.push((Value::Bool(false), Value::Int(0)));
+                        }
+                        return self.piecewise(kept);
+                    }
+                    _ => {}
+                }
+                match bf_bits {
+                    None => self.eval_f64(v),
+                    Some(bits) => self.eval_bf(v, bits),
+                }
+            }
+            _ => match bf_bits {
+                None => self.eval_f64(v),
+                Some(bits) => self.eval_bf(v, bits),
+            },
+        }
     }
 
     /// Coerces exact numbers, constants (`pi`), and exact math expressions (`sqrt(2)`, `sin(1)`)
@@ -3666,7 +3764,7 @@ impl DagArena {
                                 }
                                 let is_index = self.node(id).head == HeadId::INDEX;
                                 for (i, &a) in self.args_of(id).iter().enumerate().rev() {
-                                    if !is_index || i == 0 || self.is_constant_index_expr(a) {
+                                    if !is_index || i == 0 {
                                         stack.push(F64Frame::Visit(a));
                                     }
                                 }
@@ -3725,10 +3823,7 @@ impl DagArena {
                     for (i, a) in orig_args.into_iter().enumerate() {
                         new_args.push(if head == HeadId::INDEX && i > 0 {
                             // Indices stay exact: `x[1]` must not become `x[1.0]`.
-                            match memo.get(&a) {
-                                Some(&idx) if idx.is_exact_integer() => idx,
-                                _ => a,
-                            }
+                            self.eval_index_arg(a, None)?
                         } else {
                             memo[&a]
                         });
@@ -3825,7 +3920,7 @@ impl DagArena {
                                 }
                                 let is_index = self.node(id).head == HeadId::INDEX;
                                 for (i, &a) in self.args_of(id).iter().enumerate().rev() {
-                                    if !is_index || i == 0 || self.is_constant_index_expr(a) {
+                                    if !is_index || i == 0 {
                                         stack.push(BfFrame::Visit(a));
                                     }
                                 }
@@ -3869,10 +3964,7 @@ impl DagArena {
                     for (i, a) in orig_args.into_iter().enumerate() {
                         new_args.push(if head == HeadId::INDEX && i > 0 {
                             // Indices stay exact: `x[1]` must not become `x[1.0]`.
-                            match memo.get(&a) {
-                                Some(&idx) if idx.is_exact_integer() => idx,
-                                _ => a,
-                            }
+                            self.eval_index_arg(a, Some(target_bits))?
                         } else {
                             memo[&a]
                         });
@@ -3906,6 +3998,7 @@ impl DagArena {
     fn round_guard_bigfloats(&mut self, root: Value, target_bits: u64) -> Result<Value, EvalError> {
         enum RoundFrame {
             Visit(Value),
+            Piecewise(Value, PiecewiseWalk),
             PostExpr(Value, ExprId),
             PostList(Value, Vec<Value>),
         }
@@ -3926,6 +4019,10 @@ impl DagArena {
                             } else {
                                 memo.insert(cur, cur);
                             }
+                        }
+                        Value::Expr(id) if self.node(id).head == HeadId::PIECEWISE => {
+                            let walk = PiecewiseWalk::new(self.args_of(id));
+                            stack.push(RoundFrame::Piecewise(cur, walk));
                         }
                         Value::Expr(id) => {
                             stack.push(RoundFrame::PostExpr(cur, id));
@@ -3957,6 +4054,16 @@ impl DagArena {
                         }
                     }
                 }
+                RoundFrame::Piecewise(cur, mut walk) => match walk.advance(&memo) {
+                    PiecewiseStep::Need(child) => {
+                        stack.push(RoundFrame::Piecewise(cur, walk));
+                        stack.push(RoundFrame::Visit(child));
+                    }
+                    PiecewiseStep::Done(kept) => {
+                        let out = self.piecewise(kept)?;
+                        memo.insert(cur, out);
+                    }
+                },
                 RoundFrame::PostExpr(cur, id) => {
                     if memo.contains_key(&cur) {
                         continue;

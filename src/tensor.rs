@@ -3,7 +3,7 @@
 //! and Strictly Eager List/Matrix Generators & DAG Combinators (v0.3).
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use crate::matcher::CompiledRuleSet;
@@ -620,6 +620,16 @@ impl ElementsAcc {
     }
 
     #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Empty { .. } => 0,
+            Self::Ints(vec) => vec.len(),
+            Self::Floats(vec) => vec.len(),
+            Self::Values(vec) => vec.len(),
+        }
+    }
+
+    #[inline]
     fn push(&mut self, v: Value) {
         match self {
             Self::Empty { cap } => {
@@ -694,8 +704,8 @@ impl ElementsAcc {
                 Ok(arena.alloc_tensor_float(StridedBuf::new_contiguous(vec, shape.to_vec())))
             }
             Self::Values(vals) => {
-                if vals.iter().any(|v| matches!(v, Value::List(_))) {
-                    // Cells returned nested lists: group bottom-up via `reshape` / nested `make_list`.
+                if vals.iter().any(|v| matches!(v, Value::List(_) | Value::Rule(_))) {
+                    // Cells returned nested lists or rules: group bottom-up via nested `make_list`.
                     let flat_1d = arena.alloc_generic_unpacked(SliceBuf::new(vals));
                     arena.reshape_nested_cells(flat_1d, shape)
                 } else {
@@ -2685,7 +2695,10 @@ impl DagArena {
                 )))
             }
             ListBuffer::Generic(sb)
-                if !sb.as_slice().iter().any(|v| matches!(v, Value::List(_))) =>
+                if !sb
+                    .as_slice()
+                    .iter()
+                    .any(|v| matches!(v, Value::List(_) | Value::Rule(_))) =>
             {
                 if sb.len != target_n {
                     return Err(EvalError::DomainError(
@@ -2719,6 +2732,22 @@ impl DagArena {
                     return Err(EvalError::DomainError(
                         "reshape element count does not match flattened length",
                     ));
+                }
+                if new_shape.len() == 1 {
+                    return Ok(flat);
+                }
+                if new_shape.contains(&0) {
+                    return self.build_zero_dim_shape(new_shape);
+                }
+                let still_has_rules = match &self.lists[flid.0 as usize].buffer {
+                    ListBuffer::RuleSet(..) => true,
+                    ListBuffer::Generic(sb) => {
+                        sb.as_slice().iter().any(|v| matches!(v, Value::Rule(_)))
+                    }
+                    _ => false,
+                };
+                if still_has_rules {
+                    return self.reshape_nested_cells(flat, new_shape);
                 }
                 self.reshape(flat, new_shape)
             }
@@ -2838,31 +2867,37 @@ impl DagArena {
             }
         }
 
-        let mut exact_len = 0usize;
-        let mut kind = FlatKind::Empty;
-
         fn pass1_measure(
             arena: &DagArena,
             lid: ListId,
             rem_depth: Option<usize>,
-            exact_len: &mut usize,
-            kind: &mut FlatKind,
-        ) {
+            memo: &mut HashMap<(ListId, Option<usize>), (usize, FlatKind)>,
+        ) -> Result<(usize, FlatKind), EvalError> {
+            if let Some(&cached) = memo.get(&(lid, rem_depth)) {
+                return Ok(cached);
+            }
+            let mut exact_len = 0usize;
+            let mut kind = FlatKind::Empty;
+            let add_len = |cur: &mut usize, n: usize| -> Result<(), EvalError> {
+                *cur = check_list_len(cur.saturating_add(n))?;
+                Ok(())
+            };
+
             match arena.list_buffer(lid) {
                 ListBuffer::DenseInt(sb) => {
-                    *exact_len += sb.len;
+                    add_len(&mut exact_len, sb.len)?;
                     if sb.len > 0 {
                         kind.record(FlatKind::AllInt);
                     }
                 }
                 ListBuffer::DenseFloat(sb) => {
-                    *exact_len += sb.len;
+                    add_len(&mut exact_len, sb.len)?;
                     if sb.len > 0 {
                         kind.record(FlatKind::AllFloat);
                     }
                 }
                 ListBuffer::RuleSet(sb, _) => {
-                    *exact_len += sb.len;
+                    add_len(&mut exact_len, sb.len)?;
                     if sb.len > 0 {
                         kind.record(FlatKind::Mixed);
                     }
@@ -2872,13 +2907,13 @@ impl DagArena {
                     let flatten_axes = rem_depth.unwrap_or(rank).min(rank - 1);
                     if flatten_axes == rank - 1 {
                         let n = tb.numel();
-                        *exact_len += n;
+                        add_len(&mut exact_len, n)?;
                         if n > 0 {
                             kind.record(FlatKind::AllInt);
                         }
                     } else {
                         let sub_rows: usize = tb.shape[..=flatten_axes].iter().copied().product();
-                        *exact_len += sub_rows;
+                        add_len(&mut exact_len, sub_rows)?;
                         if sub_rows > 0 {
                             kind.record(FlatKind::Mixed);
                         }
@@ -2889,13 +2924,13 @@ impl DagArena {
                     let flatten_axes = rem_depth.unwrap_or(rank).min(rank - 1);
                     if flatten_axes == rank - 1 {
                         let n = tb.numel();
-                        *exact_len += n;
+                        add_len(&mut exact_len, n)?;
                         if n > 0 {
                             kind.record(FlatKind::AllFloat);
                         }
                     } else {
                         let sub_rows: usize = tb.shape[..=flatten_axes].iter().copied().product();
-                        *exact_len += sub_rows;
+                        add_len(&mut exact_len, sub_rows)?;
                         if sub_rows > 0 {
                             kind.record(FlatKind::Mixed);
                         }
@@ -2906,40 +2941,45 @@ impl DagArena {
                     match rem_depth {
                         Some(d) if d < rank - 1 => {
                             let sub_rows: usize = tb.shape[..=d].iter().copied().product();
-                            *exact_len += sub_rows;
+                            add_len(&mut exact_len, sub_rows)?;
                             if sub_rows > 0 {
                                 kind.record(FlatKind::Mixed);
                             }
                         }
                         Some(d) if d == rank - 1 => {
-                            tb.for_each_logical(|&v| {
-                                *exact_len += 1;
-                                match v {
-                                    Value::Int(_) => kind.record(FlatKind::AllInt),
-                                    Value::Float(_) => kind.record(FlatKind::AllFloat),
-                                    _ => kind.record(FlatKind::Mixed),
-                                }
+                            add_len(&mut exact_len, tb.numel())?;
+                            tb.for_each_logical(|&v| match v {
+                                Value::Int(_) => kind.record(FlatKind::AllInt),
+                                Value::Float(_) => kind.record(FlatKind::AllFloat),
+                                _ => kind.record(FlatKind::Mixed),
                             });
                         }
                         _ => {
                             let next_d = rem_depth.map(|d| d - rank);
-                            tb.for_each_logical(|&v| match v {
-                                Value::List(clid) => {
-                                    pass1_measure(arena, clid, next_d, exact_len, kind);
+                            let mut cells = Vec::with_capacity(tb.numel());
+                            tb.for_each_logical(|&v| cells.push(v));
+                            for v in cells {
+                                match v {
+                                    Value::List(clid) => {
+                                        let (cl, ck) =
+                                            pass1_measure(arena, clid, next_d, memo)?;
+                                        add_len(&mut exact_len, cl)?;
+                                        kind.record(ck);
+                                    }
+                                    Value::Int(_) => {
+                                        add_len(&mut exact_len, 1)?;
+                                        kind.record(FlatKind::AllInt);
+                                    }
+                                    Value::Float(_) => {
+                                        add_len(&mut exact_len, 1)?;
+                                        kind.record(FlatKind::AllFloat);
+                                    }
+                                    _ => {
+                                        add_len(&mut exact_len, 1)?;
+                                        kind.record(FlatKind::Mixed);
+                                    }
                                 }
-                                Value::Int(_) => {
-                                    *exact_len += 1;
-                                    kind.record(FlatKind::AllInt);
-                                }
-                                Value::Float(_) => {
-                                    *exact_len += 1;
-                                    kind.record(FlatKind::AllFloat);
-                                }
-                                _ => {
-                                    *exact_len += 1;
-                                    kind.record(FlatKind::Mixed);
-                                }
-                            });
+                            }
                         }
                     }
                 }
@@ -2947,34 +2987,42 @@ impl DagArena {
                     for &v in sb.as_slice() {
                         match (v, rem_depth) {
                             (Value::List(_), Some(0)) => {
-                                *exact_len += 1;
+                                add_len(&mut exact_len, 1)?;
                                 kind.record(FlatKind::Mixed);
                             }
                             (Value::List(clid), Some(d)) => {
-                                pass1_measure(arena, clid, Some(d - 1), exact_len, kind);
+                                let (cl, ck) = pass1_measure(arena, clid, Some(d - 1), memo)?;
+                                add_len(&mut exact_len, cl)?;
+                                kind.record(ck);
                             }
                             (Value::List(clid), None) => {
-                                pass1_measure(arena, clid, None, exact_len, kind);
+                                let (cl, ck) = pass1_measure(arena, clid, None, memo)?;
+                                add_len(&mut exact_len, cl)?;
+                                kind.record(ck);
                             }
                             (Value::Int(_), _) => {
-                                *exact_len += 1;
+                                add_len(&mut exact_len, 1)?;
                                 kind.record(FlatKind::AllInt);
                             }
                             (Value::Float(_), _) => {
-                                *exact_len += 1;
+                                add_len(&mut exact_len, 1)?;
                                 kind.record(FlatKind::AllFloat);
                             }
                             _ => {
-                                *exact_len += 1;
+                                add_len(&mut exact_len, 1)?;
                                 kind.record(FlatKind::Mixed);
                             }
                         }
                     }
                 }
             }
+
+            memo.insert((lid, rem_depth), (exact_len, kind));
+            Ok((exact_len, kind))
         }
 
-        pass1_measure(self, lid, max_depth, &mut exact_len, &mut kind);
+        let mut measure_memo = HashMap::new();
+        let (exact_len, kind) = pass1_measure(self, lid, max_depth, &mut measure_memo)?;
         if exact_len == 0 {
             return Ok(self.make_list(Vec::new()));
         }
@@ -3343,7 +3391,7 @@ impl DagArena {
             chunks.push(self.list_slice_1based_zero_copy(lid, start, end)?);
             start = start.saturating_add(size as i64);
         }
-        Ok(self.alloc_generic_unpacked(SliceBuf::new(chunks)))
+        Ok(self.make_list(chunks))
     }
 
     // --- Eager List & Matrix Generators (`SPEC.md` §4.3, Architecture §6.3) ---
@@ -3362,14 +3410,8 @@ impl DagArena {
             return self.range_int(a, b, s);
         }
 
-        // Fast single-pass unboxed `DenseFloat` path when any operand is `Float(f64)` and none is `BigFloat`:
-        if (matches!(start, Value::Float(_))
-            || matches!(stop, Value::Float(_))
-            || matches!(step, Value::Float(_)))
-            && !matches!(start, Value::BigFloat(_))
-            && !matches!(stop, Value::BigFloat(_))
-            && !matches!(step, Value::BigFloat(_))
-        {
+        // Fast single-pass unboxed `DenseFloat` path when any operand is `Float(f64)` and all fit normal `f64`:
+        if self.can_use_f64_grid(&[start, stop, step]) {
             let a = self.as_f64_lossy(start).unwrap();
             let b = self.as_f64_lossy(stop).unwrap();
             let s = self.as_f64_lossy(step).unwrap();
@@ -3381,7 +3423,15 @@ impl DagArena {
             if (s > 0.0 && a > b) || (s < 0.0 && a < b) {
                 return Ok(self.make_list(Vec::new()));
             }
-            let raw_steps = ((b - a) / s).floor();
+            if a == b {
+                return Ok(self.alloc_dense_float(SliceBuf::new(vec![a])));
+            }
+            let span = b - a;
+            let raw_steps = if span.is_finite() {
+                (span / s).floor()
+            } else {
+                (b / s - a / s).floor()
+            };
             if raw_steps >= MAX_LIST_LEN as f64 {
                 return Err(EvalError::SizeLimitExceeded { max: MAX_LIST_LEN });
             }
@@ -3390,7 +3440,14 @@ impl DagArena {
             let tol = (1e-12 * s.abs())
                 .max(4.0 * f64::EPSILON * a.abs().max(b.abs()))
                 .min(0.25 * s.abs());
-            let overshoot = |k: usize| (a + (k as f64) * s - b) * s.signum();
+            let overshoot = |k: usize| {
+                let cur = a + (k as f64) * s;
+                if !cur.is_finite() {
+                    f64::INFINITY
+                } else {
+                    (cur - b) * s.signum()
+                }
+            };
             let mut last_k = raw_steps as usize + 1;
             while last_k > 0 && overshoot(last_k) > tol {
                 last_k -= 1;
@@ -3417,40 +3474,74 @@ impl DagArena {
             ));
         }
         let s_pos = self.numeric_cmp(step, Value::Int(0)) == Some(Ordering::Greater);
-        let init_ord = self.numeric_cmp(start, stop).unwrap();
+        // Promote `start` and `stop` to the working Model A precision (`Exact` when all are exact).
+        let zero_probe = self.model_a_zero_probe(&[start, stop, step]);
+        let start_out = self.add_numbers(start, zero_probe)?;
+        let stop_out = self.add_numbers(stop, zero_probe)?;
+
+        let init_ord = self.numeric_cmp(start_out, stop_out).unwrap();
         if (s_pos && init_ord == Ordering::Greater) || (!s_pos && init_ord == Ordering::Less) {
             return Ok(self.make_list(Vec::new()));
         }
-        let neg_start = self.mul_numbers(Value::Int(-1), start)?;
-        let span = self.add_numbers(stop, neg_start)?;
+        if init_ord == Ordering::Equal {
+            return Ok(self.make_list(vec![start_out]));
+        }
+        let neg_start = self.mul_numbers(Value::Int(-1), start_out)?;
+        let span = self.add_numbers(stop_out, neg_start)?;
         let steps = self.div(span, step)?;
         if self.as_f64_lossy(steps).is_none_or(|n| n >= MAX_LIST_LEN as f64) {
             return Err(EvalError::SizeLimitExceeded { max: MAX_LIST_LEN });
         }
-        let tol = self.range_rounding_tolerance(start, stop, step)?;
+        let tol = self.range_rounding_tolerance(start_out, stop_out, step)?;
         let mut acc = ElementsAcc::with_capacity(16);
         let mut k: i64 = 0;
         loop {
             let offset = self.mul_numbers(Value::Int(k), step)?;
-            let cur = self.add_numbers(start, offset)?;
-            let ord = self.numeric_cmp(cur, stop).unwrap();
+            let cur = self.add_numbers(start_out, offset)?;
+            let ord = self.numeric_cmp(cur, stop_out).unwrap();
             if (s_pos && ord == Ordering::Greater) || (!s_pos && ord == Ordering::Less) {
                 // Overshot `stop`: still the endpoint if only rounding error carried us past it.
                 if let Some(tol) = tol {
-                    let neg_stop = self.mul_numbers(Value::Int(-1), stop)?;
+                    let neg_stop = self.mul_numbers(Value::Int(-1), stop_out)?;
                     let diff = self.add_numbers(cur, neg_stop)?;
                     let sign = Value::Int(if s_pos { 1 } else { -1 });
                     let overshoot = self.mul_numbers(sign, diff)?;
                     if self.numeric_cmp(overshoot, tol) != Some(Ordering::Greater) {
-                        acc.push(stop);
+                        check_list_len(acc.len() + 1)?;
+                        acc.push(stop_out);
                     }
                 }
                 break;
             }
+            check_list_len(acc.len() + 1)?;
             acc.push(cur);
             k = k.checked_add(1).ok_or(EvalError::IntegerOverflow)?;
         }
         Ok(acc.finish_1d(self))
+    }
+
+    /// Returns exact `0` when all `vals` are exact, or inexact `0.0` at `min(p_i)` when any is inexact.
+    fn model_a_zero_probe(&mut self, vals: &[Value]) -> Value {
+        let mut min_prec: Option<u64> = None;
+        let mut has_f64 = false;
+        for &v in vals {
+            match v {
+                Value::Float(_) => {
+                    has_f64 = true;
+                    min_prec = Some(min_prec.map_or(53, |p| p.min(53)));
+                }
+                Value::BigFloat(id) => {
+                    let p = self.bigfloat_val(id).prec();
+                    min_prec = Some(min_prec.map_or(p, |cur| cur.min(p)));
+                }
+                _ => {}
+            }
+        }
+        match min_prec {
+            None => Value::Int(0),
+            Some(53) if has_f64 => Value::float(0.0),
+            Some(p) => self.intern_bigfloat(crate::BigFloatVal::from_f64(0.0, p)),
+        }
     }
 
     /// How far a `range` element may pass `stop` through rounding alone: a few ulps of the larger bound
@@ -3523,12 +3614,7 @@ impl DagArena {
             return Ok(self.make_list(vec![start]));
         }
 
-        if (matches!(start, Value::Float(_)) || matches!(stop, Value::Float(_)))
-            && !matches!(start, Value::BigFloat(_))
-            && !matches!(stop, Value::BigFloat(_))
-            && start.is_number()
-            && stop.is_number()
-        {
+        if self.can_use_f64_grid(&[start, stop]) {
             let a = self.as_f64_lossy(start).unwrap();
             let b = self.as_f64_lossy(stop).unwrap();
             if !a.is_finite() || !b.is_finite() {
@@ -3537,14 +3623,18 @@ impl DagArena {
                 ));
             }
             let denom = (n - 1) as f64;
+            let span = b - a;
             let mut out = Vec::with_capacity(n);
-            for k in 0..n {
-                if k == n - 1 {
-                    out.push(b);
+            out.push(a);
+            for k in 1..n - 1 {
+                let t = (k as f64) / denom;
+                out.push(if span.is_finite() {
+                    a + span * t
                 } else {
-                    out.push(a + (b - a) * ((k as f64) / denom));
-                }
+                    (1.0 - t) * a + t * b
+                });
             }
+            out.push(b);
             return Ok(self.alloc_dense_float(SliceBuf::new(out)));
         }
 
@@ -3554,17 +3644,23 @@ impl DagArena {
             ));
         }
         // Exact numeric, `BigFloat`, or symbolic `start + k / (n - 1) * (stop - start)`:
-        let span = self.sub(stop, start)?;
+        let (start_out, stop_out) = if start.is_number() && stop.is_number() {
+            let zp = self.model_a_zero_probe(&[start, stop]);
+            (self.add_numbers(start, zp)?, self.add_numbers(stop, zp)?)
+        } else {
+            (start, stop)
+        };
+        let span = self.sub(stop_out, start_out)?;
         let denom_i64 = i64::try_from(n - 1).map_err(|_| EvalError::IntegerOverflow)?;
         let denom_val = Value::Int(denom_i64);
         let mut acc = ElementsAcc::with_capacity(n);
-        acc.push(start);
+        acc.push(start_out);
         for k in 1..n - 1 {
             let frac = self.div(Value::Int(k as i64), denom_val)?;
             let delta = self.mul(frac, span)?;
-            acc.push(self.add(start, delta)?);
+            acc.push(self.add(start_out, delta)?);
         }
-        acc.push(stop);
+        acc.push(stop_out);
         Ok(acc.finish_1d(self))
     }
 

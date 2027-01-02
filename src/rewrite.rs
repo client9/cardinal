@@ -348,9 +348,6 @@ struct RewriteSession<'a> {
     trace: Vec<TraceEvent>,
     stats: Vec<RuleProfileStats>,
     cand_scratch: Vec<usize>,
-    /// Simultaneous substitution: rules apply only to nodes of the input, never to a rebuilt node,
-    /// which may contain (or have collapsed to) an already substituted value.
-    input_nodes_only: bool,
 }
 
 impl<'a> RewriteSession<'a> {
@@ -378,7 +375,6 @@ impl<'a> RewriteSession<'a> {
             trace: Vec::new(),
             stats,
             cand_scratch: Vec::new(),
-            input_nodes_only: false,
         }
     }
 
@@ -476,20 +472,6 @@ impl<'a> RewriteSession<'a> {
         Ok(fired)
     }
 
-    /// Applies a rule to `rebuilt`, the result of processing the children of `curr`.
-    fn apply_to_rebuilt(
-        &mut self,
-        arena: &mut DagArena,
-        curr: Value,
-        rebuilt: Value,
-        depth: u16,
-    ) -> Result<Option<(Value, RuleId)>, RewriteError> {
-        if self.input_nodes_only && rebuilt != curr {
-            return Ok(None);
-        }
-        self.apply_once_at(arena, rebuilt, depth)
-    }
-
     /// Single iterative post-order (bottom-up) pass over the DAG with per-pass `Value` memoization.
     fn run_bottom_up_pass(
         &mut self,
@@ -571,7 +553,7 @@ impl<'a> RewriteSession<'a> {
                             v
                         };
                         let final_val = if let Some((rewritten, rid)) =
-                            self.apply_to_rebuilt(arena, curr, rebuilt, depth)?
+                            self.apply_once_at(arena, rebuilt, depth)?
                         {
                             last_rule = Some(rid);
                             rewritten
@@ -617,7 +599,7 @@ impl<'a> RewriteSession<'a> {
                     };
 
                     let final_val = if let Some((rewritten, rid)) =
-                        self.apply_to_rebuilt(arena, curr, rebuilt, depth)?
+                        self.apply_once_at(arena, rebuilt, depth)?
                     {
                         last_rule = Some(rid);
                         rewritten
@@ -650,7 +632,7 @@ impl<'a> RewriteSession<'a> {
                     };
 
                     let final_val = if let Some((rewritten, rid)) =
-                        self.apply_to_rebuilt(arena, curr, rebuilt, depth)?
+                        self.apply_once_at(arena, rebuilt, depth)?
                     {
                         last_rule = Some(rid);
                         rewritten
@@ -1099,15 +1081,15 @@ pub fn subst(arena: &mut DagArena, expr: Value, rules: Value) -> Result<Value, R
         }
     }
 
-    // Substitution is a single pass that always terminates, so unlike `rewrite*` it needs no budget.
+    // Simultaneous outermost-first substitution: matches original subtrees without descending into
+    // replacements or re-matching rebuilt parents, and always terminates in one pass.
     let unlimited = RewriteBudget {
         max_steps: usize::MAX,
         max_nodes: u32::MAX,
         max_depth: u16::MAX,
     };
     let mut session = RewriteSession::new(&rs, unlimited, None, false);
-    session.input_nodes_only = true;
-    let (out, _) = session.run_bottom_up_pass(arena, expr)?;
+    let (out, _) = session.run_top_down_pass(arena, expr)?;
     Ok(out)
 }
 

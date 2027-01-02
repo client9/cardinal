@@ -1586,8 +1586,8 @@ pub fn builtin_doc(bid: BuiltinId) -> DocEntry {
             aliases: &[],
             category: DocCategory::Rewriting,
             signatures: &["symbols(val)"],
-            summary: "Returns the sorted list of distinct `Sym` atoms appearing anywhere in `val`.",
-            details: "Uses 64-bit `sym_bloom` filters and DAG memoization.",
+            summary: "Returns the sorted list of distinct leaf `Sym` atoms appearing in `val`.",
+            details: "Collects variable/indeterminate `Sym` leaves (excluding applied function heads `f(...)`, whereas `contains` / `free_of` check both leaves and applied heads). Uses 64-bit `sym_bloom` filters and DAG memoization.",
             examples: &[
                 ("sym x, y, z\nsymbols([y + x^2, sin(x)])", "[x, y]"),
             ],
@@ -1775,7 +1775,7 @@ pub fn builtin_doc(bid: BuiltinId) -> DocEntry {
             aliases: &[],
             category: DocCategory::Rewriting,
             signatures: &["contains(val, sym_atom)"],
-            summary: "Returns `true` iff `sym_atom` occurs anywhere inside `val` (`O(1)` bloom-filtered fast path).",
+            summary: "Returns `true` iff `sym_atom` occurs inside `val` as a leaf or applied head (`O(1)` bloom-filtered fast path).",
             details: "Second argument must evaluate to a `Sym`. Dual of `free_of`.",
             examples: &[
                 ("sym x, y\n[contains(sin(x^2 + 1), x), contains(sin(x^2 + 1), y)]", "[true, false]"),
@@ -1802,8 +1802,8 @@ pub fn builtin_doc(bid: BuiltinId) -> DocEntry {
                 "subst(expr, ^x => v1, ^y => v2, ...)",
                 "subst(expr, [^x => v1, ^y => v2])",
             ],
-            summary: "Simultaneous bottom-up substitution of pinned symbols or concrete subexpressions.",
-            details: "Validates that every rule LHS is a concrete/pinned target (`^x`, literals, or compound patterns with zero unpinned wildcards), raising `UnpinnedSubstTarget` on bare `x => v` so forgotten `^` pins never wipe out `expr`. Runs as a single pass with no size or depth budget, and skips `piecewise` branches whose guard becomes `false`.",
+            summary: "Simultaneous outermost-first substitution of pinned symbols or concrete subexpressions.",
+            details: "Validates that every rule LHS is a concrete/pinned target (`^x`, literals, or compound patterns with zero unpinned wildcards), raising `UnpinnedSubstTarget` on bare `x => v` so forgotten `^` pins never wipe out `expr`. Matches original subtrees outermost-first without descending into replacements or re-matching rebuilt parents, runs as a single pass with no size or depth budget, and skips `piecewise` branches whose guard becomes `false`.",
             examples: &[
                 ("sym x, y\nsubst(x^2 + 2y, ^x => y, ^y => x)", "2*x + y^2"),
             ],

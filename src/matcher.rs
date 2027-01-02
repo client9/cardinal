@@ -400,8 +400,8 @@ impl CompiledGuard {
                     None => rhs.eval(arena, slots)?,
                 };
                 match op {
-                    CmpOp::Eq => Ok(arena.structural_eq(lv, rv)),
-                    CmpOp::Ne => Ok(!arena.structural_eq(lv, rv)),
+                    CmpOp::Eq => Ok(arena.logical_eq(lv, rv)),
+                    CmpOp::Ne => Ok(!arena.logical_eq(lv, rv)),
                     CmpOp::Lt => arena.concrete_lt(lv, rv),
                     CmpOp::Le => arena.concrete_le(lv, rv),
                     CmpOp::Gt => arena.concrete_gt(lv, rv),
